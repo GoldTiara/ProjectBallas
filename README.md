@@ -21,6 +21,10 @@ Phase 1 in progress (EE recompiler). See the architecture and roadmap in [docs/A
 | `ballas-inspect` | `tools/ballas-inspect/` | done |
 | Disc/module loader (main ELF + overlays) | `src/game/` | done |
 | Function discovery (`ballas-analyze`) | `src/analysis/`, `tools/ballas-analyze/` | done |
+| Instruction semantics (shared by interpreter and generated code) | `src/r5900/semantics.h` | done (a few unused MMI ops pending) |
+| Reference interpreter and runtime dispatch | `src/runtime/` | done |
+| C++ generator (`ballas-recomp`) | `src/recomp/`, `tools/ballas-recomp/` | done |
+| Differential tests (interpreter vs generated code) | `tests/difftest/` | done |
 
 ## Building
 
@@ -35,10 +39,10 @@ cmake --build build
 ```
 
 ```bash
-./build/ballas_tests
+ctest --test-dir build
 ```
 
-Tests use synthetic data only.
+Tests use synthetic data only. `ballas_difftest` builds a synthetic EE program, recompiles it with `ballas-recomp` during the build, and checks that the generated C++ matches the interpreter on random inputs.
 
 ## Usage
 
@@ -52,6 +56,7 @@ Other commands:
 - `ballas-inspect disasm <iso> <address> [count] [--overlay NAME] [--raw]`: disassemble the executable or an overlay (e.g. `--overlay init`).
 - `ballas-inspect stats <iso> [--overlay NAME]`: instruction histogram.
 - `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
+- `ballas-recomp <iso> -o build/generated`: generate C++ for the executable and all overlays. The output is derived from the game: keep it under `build/` and never commit or share it.
 
 ## License
 

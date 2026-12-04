@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Address -> recompiled function lookup, shared by generated code.
+//
+// Generated code calls known targets directly. Everything else (jalr, jr to
+// unresolved targets, calls into overlay space, calls into the middle of a
+// function) goes through call(), which looks the address up in the tables
+// registered by the generated code and falls back to the interpreter.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+#include "runtime/context.h"
+
+namespace ballas::rt {
+
+using RecompFn = void (*)(Context&);
+
+struct FuncEntry {
+  uint32_t addr;
+  RecompFn fn;
+};
+
+// Functions of one module, sorted by address. overlay_id 0 is the main
+// executable; others are MWo3 overlays that share one load address.
+struct ModuleTable {
+  uint32_t overlay_id;
+  uint32_t code_start, code_end;
+  const FuncEntry* funcs;
+  size_t count;
+};
+
+constexpr uint32_t kOverlayBase = 0x0088E400u;
+
+// Registers the generated tables (called once at startup).
+void register_modules(const ModuleTable* modules, size_t count);
+
+// The overlay currently loaded at kOverlayBase, read from its MWo3 header.
+uint32_t loaded_overlay(Context& c);
+
+// Recompiled function starting exactly at addr, or nullptr.
+RecompFn lookup(Context& c, uint32_t addr);
+
+// Calls the code at addr as a subroutine (ra must already hold the return
+// address). Uses the recompiled function when there is one, the interpreter
+// otherwise.
+void call(Context& c, uint32_t addr);
+
+// Statistics for diagnostics.
+struct Stats {
+  uint64_t direct = 0;       // call() resolved to recompiled code
+  uint64_t interpreted = 0;  // call() fell back to the interpreter
+};
+Stats& stats();
+
+}  // namespace ballas::rt

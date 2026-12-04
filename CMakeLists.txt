@@ -14,6 +14,8 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
+  # The EE has no fused multiply-add: never let the compiler contract a*b+c.
+  add_compile_options(-ffp-contract=off)
 endif()
 
 # Core library: ISO, ELF/overlays, R5900 decoder, disc loading, analysis.
@@ -28,6 +30,8 @@ add_library(ballas_core STATIC
   src/analysis/analyzer.cpp
   src/runtime/hooks.cpp
   src/runtime/interpreter.cpp
+  src/runtime/dispatch.cpp
+  src/recomp/emitter.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
@@ -36,6 +40,8 @@ target_link_libraries(ballas-inspect PRIVATE ballas_core)
 
 add_executable(ballas-analyze tools/ballas-analyze/main.cpp)
 target_link_libraries(ballas-analyze PRIVATE ballas_core)
+add_executable(ballas-recomp tools/ballas-recomp/main.cpp)
+target_link_libraries(ballas-recomp PRIVATE ballas_core)
 
 option(BALLAS_TESTS "Build tests" ON)
 if(BALLAS_TESTS)
@@ -43,4 +49,25 @@ if(BALLAS_TESTS)
   add_executable(ballas_tests tests/test_main.cpp)
   target_link_libraries(ballas_tests PRIVATE ballas_core)
   add_test(NAME ballas_tests COMMAND ballas_tests)
+
+  # Differential test: synthetic program -> ballas-recomp -> C++ compiled here,
+  # checked against the interpreter. Uses no game data.
+  set(DIFFTEST_GEN ${CMAKE_CURRENT_BINARY_DIR}/difftest)
+  add_executable(ballas-difftest-gen tests/difftest/gen.cpp)
+  target_link_libraries(ballas-difftest-gen PRIVATE ballas_core)
+  add_custom_command(
+    OUTPUT ${DIFFTEST_GEN}/synthetic.bin
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${DIFFTEST_GEN}
+    COMMAND ballas-difftest-gen ${DIFFTEST_GEN}/synthetic.bin
+    DEPENDS ballas-difftest-gen)
+  add_custom_command(
+    OUTPUT ${DIFFTEST_GEN}/difftest_decls.h ${DIFFTEST_GEN}/difftest_000.cpp ${DIFFTEST_GEN}/difftest_table.cpp
+    COMMAND ballas-recomp --raw ${DIFFTEST_GEN}/synthetic.bin --base 0x00100000 --entry 0x00100000
+            --prefix difftest --per-file 100000 -o ${DIFFTEST_GEN}
+    DEPENDS ballas-recomp ${DIFFTEST_GEN}/synthetic.bin)
+  add_executable(ballas_difftest tests/difftest/difftest.cpp
+                 ${DIFFTEST_GEN}/difftest_000.cpp ${DIFFTEST_GEN}/difftest_table.cpp)
+  target_include_directories(ballas_difftest PRIVATE ${DIFFTEST_GEN} tests/difftest)
+  target_link_libraries(ballas_difftest PRIVATE ballas_core)
+  add_test(NAME ballas_difftest COMMAND ballas_difftest)
 endif()

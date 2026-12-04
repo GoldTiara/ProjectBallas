@@ -117,7 +117,9 @@ User ISO ──► ballas-iso (ISO9660 reader + hash check)
 - MMI and VU0 macro translated with portable intrinsics (SIMDe or equivalent) so x86-64 and ARM64 both work.
 - VU0 micro mode and VU1: an interpreter first, then static recompilation of each identified microprogram (the set is fixed).
 - Every function goes through an override table so mods and fixes can replace any function by address.
-- Differential tests: every instruction compared against a reference interpreter, using small homebrew ELFs built with ps2sdk.
+- Instruction semantics live in one header (`src/r5900/semantics.h`): one `op_<ID>(Context&, word, pc)` per instruction. The interpreter dispatches to them; generated code calls them with constant words, so the host compiler folds field decoding. Both therefore share the exact same behaviour. Builds use `-ffp-contract=off` because the EE has no fused multiply-add.
+- Overlay code is called through `rt::call`, which picks the module from the MWo3 header currently loaded at 0x0088E400.
+- Differential tests: a deterministic synthetic program (hand-written control flow plus random straight-line code covering every implemented op) is recompiled during the build and run against the interpreter from random states; registers, VU0 state and memory must match exactly. No ps2sdk toolchain is needed.
 
 ### 4.3 Runtime
 
@@ -153,7 +155,7 @@ Stack: Vulkan 1.3 with volk + VMA, SDL3 for window, input and audio.
 | Phase | Deliverable | Done when |
 |---|---|---|
 | 0. Tooling | ISO reader, hash check, ELF/MWo3 parser, R5900 disassembler | Full ELF and overlay report generated from the ISO (**done**) |
-| 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter |
+| 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter (**done** with synthetic programs; real game code next) |
 | 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging |
 | 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work |
 | 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render |

@@ -803,9 +803,10 @@ BALLAS_OP(VOPMSUB) {
   const Reg128 s = c.vf[FS(w)], t = c.vf[FT(w)], acc = c.vacc;
   if (!FD(w)) return;
   Reg128& d = c.vf[FD(w)];
-  d.uw[0] = fout(fin(acc.uw[0]) - vin(s, 1) * vin(t, 2));
-  d.uw[1] = fout(fin(acc.uw[1]) - vin(s, 2) * vin(t, 0));
-  d.uw[2] = fout(fin(acc.uw[2]) - vin(s, 0) * vin(t, 1));
+  auto mul = [](float a, float b) { return fin(fout(a * b)); };
+  d.uw[0] = fout(fin(acc.uw[0]) - mul(vin(s, 1), vin(t, 2)));
+  d.uw[1] = fout(fin(acc.uw[1]) - mul(vin(s, 2), vin(t, 0)));
+  d.uw[2] = fout(fin(acc.uw[2]) - mul(vin(s, 0), vin(t, 1)));
 }
 
 inline void vu_unary(Context& c, uint32_t w, uint32_t (*f)(uint32_t)) {
