@@ -1,0 +1,174 @@
+# ProjectBallas: disc analysis and recompilation architecture
+
+December 4, 2026
+
+Goal: statically recompile GTA San Andreas for PS2 into a native Linux executable with a Vulkan renderer, then Windows, mods and optional bug fixes. Academic project. Hard rule: nothing from the game (executable, assets, code generated from it) goes into any repository; users supply their own ISO and everything derived from it is generated on their machine.
+
+## 1. What is on the disc
+
+The input is a single ISO (`gta.iso`, 4.52 GB, ISO 9660 + UDF bridge). Everything was read directly from the ISO without modifying it.
+
+| Item | Value |
+|---|---|
+| Volume | SAN_ANDREAS, Rockstar North, created 2005-08-24 |
+| SYSTEM.CNF | `BOOT2 = cdrom0:\SLUS_209.46;1`, `VER = 3.00`, `VMODE = NTSC` |
+| Region / version | NTSC-U (SLUS-20946), version 3.00. The dates (July/August 2005) suggest the post-"Hot Coffee" re-release; not confirmed |
+| Executable | `SLUS_209.46`, 5,684,592 bytes |
+| ELF SHA-1 | `5a4edc609864c9058ddfe9c7c4fa29a589236d32` |
+| ELF MD5 | `25028a54d4d1aac041557be7b6ca5e53` |
+| Files | 299 files in 28 directories |
+
+Contents by directory:
+
+- **Root:** the ELF, 8 `.NM` overlays, `SYSTEM.CNF`, `STREAM.INI`.
+- **SYSTEM/:** `IOPRP300.IMG` (IOP reboot image) and 8 IRX modules.
+- **MODELS/:** `GTA3.IMG`, `GTA3_1.IMG`, `GTA_INT.IMG`, `CUTSCENE.IMG`, `PLAYER.IMG`, TXDs and DFFs in RenderWare's native PS2 format, `.COL` collision, `EFFECTS.FXP`.
+- **DATA/:** `.DAT`, `.IDE`, `.IPL`, `HANDLING.CFG`, `SCRIPT/MAIN.SCM` and `SCRIPT.IMG` (mission scripts), `PATHS/CARREC.IMG`.
+- **ANIM/:** `PED.IFP`, `CUTS.IMG`. **TEXT/:** `AMERICAN.GXT`.
+- **AUDIO/:** SFX `.PAK` banks, configs and about 2.4 GB of streams (radio, cutscenes, ambience).
+- **MOVIES/:** `OPEN1.PSS` and `VCNTSC.PSS` (MPEG-2 + ADPCM, decoded by the IPU).
+
+## 2. The main executable
+
+- Little-endian MIPS ELF32, flags R5900 / eabi64 / mips3, entry point `0x00100008`.
+- Built with **Metrowerks CodeWarrior** (`MW MIPS C Compiler 2.4.1.01`), not GCC. That changes the prologue patterns, jump tables and conventions the recompiler must recognize.
+- **Stripped** (empty `.symtab`). Function discovery must be heuristic.
+- One main segment at `0x00100000`: 0x56B900 bytes in the file, 0x78E400 in memory (about 2.2 MB of BSS).
+- **8 empty segments at `0x0088E400`**, one per overlay. Each one's memory size matches its `.NM` file.
+
+Approximate instruction counts (linear sweep over a segment that mixes code and data, so these are estimates):
+
+| Category | Count | Implication |
+|---|---|---|
+| 32-bit words in the segment | 1,420,864 | Code + data mixed |
+| Distinct JAL targets | ~7,300 | Order of magnitude of the function count |
+| FPU (COP1) | ~250,000 | The R5900 FPU is not IEEE: no inf/NaN, denormals flushed, different rounding |
+| LQ / SQ (128-bit) | ~44,600 | 128-bit registers are mandatory |
+| MMI (integer SIMD) | ~2,000 | Needs translation to host SIMD |
+| COP2 / VU0 macro | ~1,400 (+ ~1,000 lqc2/sqc2) | Translation to SSE/NEON |
+| VCALLMS | 24 | The game also runs **VU0 microprograms**, not only macro mode |
+| LD / SD (64-bit) | ~39,600 | Common in memcpy and structs |
+
+### `.NM` overlays
+
+All share a 0x40-byte header with magic `MWo3` (CodeWarrior overlay format): magic, id, load address (always `0x0088E400`), text size, data size, BSS size, two pointers (probably the static constructor table) and the name. Field details are in `src/elf/mwo3.h`.
+
+| Id | File | Likely purpose |
+|---|---|---|
+| 1 | MPEG.NM | PSS video (IPU) |
+| 2 | CREDITS.NM | Credits |
+| 3 | INIT.NM | Initialization |
+| 4 | CLOTHES.NM | Clothes changes |
+| 5 | JPEG.NM | JPEG decoding |
+| 6 | FILELOAD.NM | File loading |
+| 7 | MC.NM | Memory card (saves) |
+| 8 | CUTSCENE.NM | Cutscenes |
+
+Since all 8 share the same address, the recompiler must emit each overlay as a separate module, and the runtime dispatches calls into `0x0088E400+` according to the overlay currently loaded.
+
+### IOP modules
+
+- `IOPRP300.IMG`: SYSMEM, LOADCORE, SIFCMD, SIFMAN, THREADMAN, IOMAN, MODLOAD, FILEIO, CDVDMAN, CDVDFSV, LOADFILE, TIMEMANI, ROMDRV, EESYNC, SYSCLIB, STDIO.
+- Standard Sony modules: SIO2MAN, PADMAN, MCMAN, MCSERV, LIBSD, SDRDRV.
+- **Rockstar's own:** `CDSTREAM.IRX` (disc streaming, `cdvd_stream` v1.01) and `IOPAUDIO.IRX` (audio engine, `iop_audio` v1.03, uses libsd, cdvdman and cdstream). Neither is publicly documented; they are the hardest part on the IOP side.
+
+## 3. Prior art
+
+- **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** (ran-j): static recompiler from PS2 ELF to C++, with an analyzer that writes a TOML config, a runtime and an IRX executor with HLE fallbacks. Supports MMI and VU0 macro; GS and VU are stubs and the project calls itself experimental. Inspired by N64Recomp and XenonRecomp. Used as a reference only.
+- **[N64Recomp](https://github.com/N64Recomp/N64Recomp) + [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime)**: the model to follow. Simple, reliable recompiler; separate runtime; functions overridable by mods. Zelda64Recomp is the mature example.
+- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)**: the same idea for Xbox 360; useful for how it makes recompiled functions easy to hook and how it handles SIMD (VMX).
+- **[PCSX2](https://github.com/PCSX2/pcsx2)**: the reference for hardware behavior (EE, VU, VIF, GIF, GS, SPU2, IOP, IPU) and for the GS hardware renderer, which already has a Vulkan backend. GPL-3, compatible with this project.
+- **[gta-reversed](https://github.com/gta-reversed/gta-reversed)**: function-by-function reverse engineering of the **PC** version of GTA SA. Same game source, different compiler, so it helps name PS2 functions and structures by comparison.
+- **[re3](https://github.com/halpz/re3)** and **[librw](https://github.com/aap/librw)** (aap, MIT): RenderWare reimplementation that already reads native PS2 DFF/TXD. Basis for asset loading in the high-level renderer.
+- **[vcs-ps2-binsync](https://www.github.com/GTAmodding/vcs-ps2-binsync)**: example of function mapping in a Rockstar PS2 binary (Vice City Stories).
+
+No public decompilation or recompilation project for the PS2 version of SA was found.
+
+## 4. Proposed architecture
+
+Principle: the repository holds only tools, runtime and metadata (addresses, function boundaries, names). C++ generated from the ELF is derived from the game, so it is generated at build time from the user's ISO after the hash is verified. None of it is committed.
+
+```
+User ISO ──► ballas-iso (ISO9660 reader + hash check)
+               │
+               ├─► ELF + MWo3 overlays ──► ballas-analyze ──► function map (TOML, committed)
+               │                                              │
+               │                          ballas-recomp ◄─────┘
+               │                                │  generated C++ (build/, never committed)
+               │                                ▼
+               └─► assets (read on demand from the ISO at runtime)
+                                                │
+   runtime: EE memory, HLE kernel, DMAC/INTC, SIF, VIF/VU/GIF, GS→Vulkan, IOP, SPU2, IPU
+```
+
+### 4.1 Loader and analysis
+
+- In-house ISO reader (ISO 9660 is enough; the runtime reads sectors straight from the file, no extraction).
+- ELF parser and `MWo3` overlay header parser.
+- Symbol-less function discovery: JAL targets, CodeWarrior prologue/epilogue patterns, jump tables (`jr` fed by a table `lw`), function pointers in data (C++ vtables), and optional import of a Ghidra map.
+- Detection of VU0/VU1 microprograms embedded in the ELF (looking for VIF `MPG` packets in DMA chains).
+
+### 4.2 EE recompiler (MIPS R5900)
+
+- C++20 output, one host function per game function, with a context holding 32 128-bit GPRs, HI/LO and HI1/LO1, FPU, VU0 and SA.
+- Delay slots and branch-likely resolved at generation time.
+- Indirect calls (`jalr`) through an address → function table, with an interpreter fallback (also useful for code the analyzer missed).
+- FPU: PS2-compatible mode (inf/NaN clamping, denormal flush) on by default; can be relaxed per function later when safe.
+- MMI and VU0 macro translated with portable intrinsics (SIMDe or equivalent) so x86-64 and ARM64 both work.
+- VU0 micro mode and VU1: an interpreter first, then static recompilation of each identified microprogram (the set is fixed).
+- Every function goes through an override table so mods and fixes can replace any function by address.
+- Differential tests: every instruction compared against a reference interpreter, using small homebrew ELFs built with ps2sdk.
+
+### 4.3 Runtime
+
+- Memory: 32 MB RDRAM with mirrors (cached, uncached, uncached-accelerated), 16 KB scratchpad, mapped hardware registers.
+- HLE EE kernel: threads (host fibers, as in N64ModernRuntime), semaphores, alarms, INTC and DMAC handlers, syscalls.
+- DMAC, INTC, timers and VSYNC driven by a simple event scheduler paced by the host frame.
+- SIF: RPC between EE and IOP.
+
+### 4.4 Graphics (Vulkan)
+
+Two levels, in this order:
+
+1. **Accurate baseline (low level):** DMAC → VIF1 → VU1 → GIF → GS translated to Vulkan (primitives, 4 MB local VRAM, CLUTs, blending, alpha test, render-to-texture). This gets everything on screen, including HUD and effects, and serves as the correctness reference. PCSX2's hardware renderer is the main reference.
+2. **High level (later):** hook RenderWare and game render functions (atomics, Im2D/Im3D) and draw with our own Vulkan renderer, using librw-style geometry and texture loading. This enables real widescreen, high resolution without artifacts, longer draw distance and graphics mods.
+
+Stack: Vulkan 1.3 with volk + VMA, SDL3 for window, input and audio.
+
+### 4.5 IOP
+
+- R3000A interpreter running the original IRX modules read from the ISO (the R3000 is simple and slow, so interpretation is fine) alongside HLE of the IOPRP300 system modules.
+- HLE at the host boundary: CDVDMAN and CDSTREAM read sectors from the ISO; PADMAN uses gamepads via SDL3; MCMAN/MCSERV store saves as files.
+- Audio: run IOPAUDIO, LIBSD and SDRDRV for real on top of an SPU2 emulation (reference: PCSX2's SPU2). This avoids reverse engineering Rockstar's protocol up front. Audio HLE can come later.
+- Video: the MPEG.NM overlay uses the IPU. Simple option: IPU HLE backed by an MPEG-2 decoder (libmpeg2 or FFmpeg).
+
+### 4.6 Mods and fixes
+
+- Function override by address, with names from the function map (helped by gta-reversed).
+- Bug fixes as options in a config file, off by default to keep original behavior.
+- Replaceable assets through an overrides directory next to the ISO.
+
+## 5. Roadmap
+
+| Phase | Deliverable | Done when |
+|---|---|---|
+| 0. Tooling | ISO reader, hash check, ELF/MWo3 parser, R5900 disassembler | Full ELF and overlay report generated from the ISO (**done**) |
+| 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter |
+| 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging |
+| 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work |
+| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render |
+| 5. Audio | SPU2 + IOPAUDIO, radio streams | Menu sound and in-car radio |
+| 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes |
+| 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution |
+| 8. Windows | clang-cl/MSVC build | Parity with Linux |
+| 9. Mods and fixes | Hook API, optional fixes | First documented mods and fixes |
+
+Phases 0 and 1 carry most of the technical risk, and both can progress without any graphics.
+
+## 6. Decisions
+
+- **License:** GPL-3.0-or-later (decided 2026-12-04).
+- **Recompiler:** our own, with PS2Recomp as reference only (decided 2026-12-04).
+- **Language and build:** C++20, CMake, clang. Python for analysis scripts (decided 2026-12-04).
+- **Function map:** addresses and names are committed (metadata, not game code), keeping only what is needed.
+- **Repository language:** English for code, docs and git history.

@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------
+# NEVER commit game files or anything derived from them.
+# Users supply their own ISO; everything produced from it stays local.
+# ---------------------------------------------------------------
+
+# Disc images
+*.iso
+*.ISO
+*.cue
+*.mdf
+*.nrg
+*.chd
+
+# PS2 executables and modules
+SLUS_*
+SLES_*
+SCUS_*
+SCES_*
+*.elf
+*.ELF
+*.NM
+*.nm
+*.IRX
+*.irx
+
+# Game assets
+*.IMG
+*.img
+*.dff
+*.DFF
+*.txd
+*.TXD
+*.col
+*.COL
+*.ifp
+*.IFP
+*.gxt
+*.GXT
+*.scm
+*.SCM
+*.pak
+*.PAK
+*.pss
+*.PSS
+*.ipl
+*.IPL
+*.ide
+*.IDE
+
+# Extraction and recompiler output (generated from the ISO)
+/game/
+/extracted/
+/generated/
+/dump/
+
+# Build
+/build/
+/out/
+compile_commands.json
+.cache/
+
+# Editors
+.vscode/
+.idea/
+*.swp
