@@ -38,6 +38,10 @@ struct Hooks {
   virtual bool cop0_condition(Context& c);             // BC0F/BC0T (DMA idle)
   virtual uint32_t cop0_count(Context& c);
   virtual void unimplemented(Context& c, uint32_t pc, uint32_t word);
+  // Called periodically while guest code runs (the interpreter every few
+  // thousand instructions, generated code on backward branches), so time and
+  // interrupts advance in loops that make no syscalls. It may switch threads.
+  virtual void poll(Context& c);
 };
 
 struct Context {

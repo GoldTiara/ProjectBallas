@@ -3,11 +3,16 @@
 
 #include "r5900/disasm.h"
 #include "r5900/semantics.h"
+#include "runtime/dispatch.h"
 #include "runtime/memory.h"
 
 namespace ballas {
 
 using r5900::Op;
+
+namespace {
+constexpr uint32_t kPollInterval = 8192;  // instructions between Hooks::poll calls
+}
 
 int interpret_step(Context& c) {
   const uint32_t pc = c.pc;
@@ -53,14 +58,27 @@ int interpret_step(Context& c) {
     sem::execute(c, slot.op, slot_w, slot_pc);
   }
   c.pc = taken ? target : pc + 8;
+  if (taken && rt::has_overrides()) {
+    if (const rt::Override* o = rt::find_override(c, target)) {
+      (*o)(c);
+      c.pc = c.gpr[31].uw[0];  // returns through ra, like the replaced function
+    }
+  }
   return 2;
 }
 
 RunResult interpret(Context& c, uint32_t stop_pc, uint64_t max_steps) {
   uint64_t steps = 0;
+  uint32_t until_poll = kPollInterval;
   while (c.pc != stop_pc) {
     if (steps >= max_steps) return {StopReason::StepLimit, steps};
     steps += uint64_t(interpret_step(c));
+    if (--until_poll == 0) {
+      until_poll = kPollInterval;
+      const uint32_t pc = c.pc;  // pc is not part of the saved thread state
+      c.hooks->poll(c);
+      c.pc = pc;
+    }
   }
   return {StopReason::Returned, steps};
 }

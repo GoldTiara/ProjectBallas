@@ -27,12 +27,15 @@ add_library(ballas_core STATIC
   src/elf/mwo3.cpp
   src/r5900/disasm.cpp
   src/game/disc.cpp
+  src/game/patches.cpp
   src/analysis/analyzer.cpp
   src/runtime/hooks.cpp
   src/runtime/interpreter.cpp
   src/runtime/dispatch.cpp
   src/recomp/emitter.cpp
   src/ee/kernel.cpp
+  src/ee/sif.cpp
+  src/iop/hle_servers.cpp
   src/host/fiber_posix.cpp
 )
 target_include_directories(ballas_core PUBLIC src)

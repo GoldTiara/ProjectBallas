@@ -41,6 +41,8 @@ void Hooks::vu0_callms(Context&, uint32_t addr) {
   std::fprintf(stderr, "[vu0] microprogram call at 0x%x not implemented\n", addr);
 }
 
+void Hooks::poll(Context&) {}
+
 bool Hooks::cop0_condition(Context&) { return true; }
 
 uint32_t Hooks::cop0_count(Context& c) { return c.cop0[9] += 1000; }

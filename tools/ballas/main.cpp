@@ -2,11 +2,12 @@
 //
 // ballas: runs the game from the user's own disc image.
 //
-//   ballas <game.iso> [--trace-syscalls]
+//   ballas <game.iso> [--trace-syscalls] [--trace-sif]
 //
 // Phase 2 (minimal runtime): the main executable is loaded into emulated
 // RDRAM and started under the HLE kernel. Code runs through the recompiled
 // functions when the build includes them, otherwise through the interpreter.
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -16,6 +17,8 @@
 #include "common/versions.h"
 #include "ee/kernel.h"
 #include "game/disc.h"
+#include "game/patches.h"
+#include "iop/hle_servers.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
 
@@ -25,20 +28,36 @@ using namespace ballas;
 void ballas_recomp_register();
 #endif
 
+namespace {
+// SIGUSR1 prints where the EE is, for diagnosing hangs (kill -USR1 <pid>).
+Context* g_ctx = nullptr;
+ee::Kernel* g_kernel = nullptr;
+void dump_state(int) {
+  if (!g_ctx) return;
+  const Context& c = *g_ctx;
+  std::fprintf(stderr, "[ballas] pc=%08x ra=%08x sp=%08x v0=%08x a0=%08x a1=%08x\n", c.pc, c.gpr[31].uw[0],
+               c.gpr[29].uw[0], c.gpr[2].uw[0], c.gpr[4].uw[0], c.gpr[5].uw[0]);
+  if (g_kernel) g_kernel->dump_threads();
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   std::string iso;
-  bool trace = false;
+  bool trace = false, trace_sif = false;
+  game::PatchOptions patches;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace-syscalls") trace = true;
+    else if (a == "--trace-sif") trace_sif = true;
+    else if (a == "--play-movies") patches.skip_movies = false;
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
-      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls]\n");
+      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies]\n");
       return 2;
     }
   }
   if (iso.empty()) {
-    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls]\n");
+    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies]\n");
     return 2;
   }
 
@@ -49,7 +68,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   const KnownVersion* ver = find_known_version(disc.elf_sha1);
-  if (!ver) std::fprintf(stderr, "warning: unknown executable version (sha1 %s)\n", disc.elf_sha1.c_str());
+  if (!ver) {
+    std::fprintf(stderr, "warning: unknown executable version (sha1 %s): game patches disabled\n", disc.elf_sha1.c_str());
+    patches = {};
+    patches.skip_movies = false;
+  }
 
   // Emulated memory.
   std::vector<uint8_t> rdram(kRdramSize), scratch(kScratchSize);
@@ -65,12 +88,18 @@ int main(int argc, char** argv) {
 
   auto ctx = std::make_unique<Context>();
   Context& c = *ctx;
+  g_ctx = &c;
+  std::signal(SIGUSR1, dump_state);
   c.reset();
   c.rdram = rdram.data();
   c.scratch = scratch.data();
 
   ee::Kernel kernel(c);
+  g_kernel = &kernel;
   kernel.trace_syscalls = trace;
+  kernel.sif().trace = trace_sif;
+  iop::install_hle_servers(kernel.sif(), disc.image);
+  game::install_patches(patches);
   c.hooks = &kernel;
 
 #ifdef BALLAS_HAVE_GENERATED

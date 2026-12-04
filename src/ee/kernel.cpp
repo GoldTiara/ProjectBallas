@@ -19,8 +19,15 @@ enum : uint32_t { V0 = 2, V1 = 3, A0 = 4, A1 = 5, A2 = 6, A3 = 7, T0 = 8, GP = 2
 
 constexpr uint64_t kHsyncPerSecond = 15734;  // NTSC
 constexpr uint64_t kHsyncPerFrame = 262;     // one field
+constexpr uint64_t kBusClock = 147456000;    // EE bus clock, Hz
+constexpr uint64_t kCyclesPerHsync = kBusClock / kHsyncPerSecond;
 constexpr uint32_t kMemSize = 32u << 20;
 constexpr uint32_t kInterruptStackTop = 0x000A0000;  // kernel area, unused by games
+// COP0 Status for user threads: CU0-2, EDI, EIE, IM2/IM3, user mode, IE.
+// libkernel reads it to tell thread context (IE set) from handler context.
+constexpr uint32_t kThreadStatus = 0x70030C11;
+// Handlers run with interrupts masked (IE and EIE clear).
+constexpr uint32_t kHandlerStatus = kThreadStatus & ~0x10001u;
 constexpr uint32_t kThreadContextSize = 0x2A0;       // reserved at the top of each stack
 constexpr uint32_t kSyscallTable = 0x80000400;       // user-installed syscall handlers
 constexpr uint32_t kSyscallTableEntries = 0x100;
@@ -28,6 +35,27 @@ constexpr uint32_t kSyscallTableEntries = 0x100;
 // INTC causes.
 constexpr int kIntcVblankStart = 2;
 constexpr int kIntcVblankEnd = 3;
+constexpr int kIntcTimer0 = 9;  // TIM0-TIM3 are causes 9-12
+
+// Timer MODE bits.
+constexpr uint32_t kTmZret = 1u << 6, kTmCue = 1u << 7, kTmCmpe = 1u << 8, kTmOvfe = 1u << 9;
+constexpr uint32_t kTmEquf = 1u << 10, kTmOvff = 1u << 11;
+
+uint64_t timer_divider(uint32_t mode) {
+  switch (mode & 3) {
+    case 0: return 1;
+    case 1: return 16;
+    case 2: return 256;
+    default: return kCyclesPerHsync;  // H-BLANK
+  }
+}
+
+int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// Number of t in (from, to] with t = r (mod m).
+int64_t hits(int64_t from, int64_t to, int64_t m, int64_t r) {
+  return floor_div(to - r, m) - floor_div(from - r, m);
+}
 
 // Error codes returned by the kernel (negative KE_* values).
 constexpr int64_t kError = -1;
@@ -95,7 +123,7 @@ const char* syscall_name(int n) {
 
 }  // namespace
 
-Kernel::Kernel(Context& c) : c_(c) {}
+Kernel::Kernel(Context& c) : c_(c), sif_(c) {}
 Kernel::~Kernel() = default;
 
 // ---------------------------------------------------------------------------
@@ -116,6 +144,7 @@ int Kernel::run(uint32_t entry, const std::string& boot_path) {
   t->state = ThreadState::Ready;
   t->ready_seq = ready_seq_++;
   std::memset(&t->regs, 0, sizeof t->regs);
+  t->regs.status = kThreadStatus;
   const int id = t->id;
   threads_[id] = std::move(t);
   boot_path_ = boot_path;
@@ -147,6 +176,7 @@ void Kernel::save_regs(ThreadRegs& r) {
   std::memcpy(r.fpr, c_.fpr, sizeof r.fpr);
   r.facc = c_.facc;
   r.fcr31 = c_.fcr31;
+  r.status = c_.cop0[12];
 }
 
 void Kernel::load_regs(const ThreadRegs& r) {
@@ -157,6 +187,7 @@ void Kernel::load_regs(const ThreadRegs& r) {
   std::memcpy(c_.fpr, r.fpr, sizeof r.fpr);
   c_.facc = r.facc;
   c_.fcr31 = r.fcr31;
+  c_.cop0[12] = r.status;
 }
 
 void Kernel::make_ready(Thread& t) {
@@ -221,10 +252,135 @@ void Kernel::block_current(WaitKind kind, int id) {
 // Time and interrupts
 // ---------------------------------------------------------------------------
 
+void Kernel::dump_threads() const {
+  static const char* kState[] = {"dormant", "ready", "waiting", "suspended", "wait-suspended"};
+  static const char* kWait[] = {"", " sleep", " sema"};
+  for (const auto& [id, t] : threads_) {
+    std::fprintf(stderr, "[kernel] thread %d%s prio %d %s%s", id, id == current_ ? "*" : "", t->priority,
+                 kState[int(t->state)], kWait[int(t->wait)]);
+    if (t->wait == WaitKind::Sema) std::fprintf(stderr, " %d", t->wait_id);
+    std::fprintf(stderr, " pc=%08x ra=%08x\n", id == current_ ? c_.pc : t->regs.gpr[31].uw[0] /* saved */,
+                 id == current_ ? c_.gpr[31].uw[0] : t->regs.gpr[31].uw[0]);
+  }
+  for (const auto& [id, s] : semas_)
+    std::fprintf(stderr, "[kernel] sema %d count %d/%d waiters %zu\n", id, s.count, s.max_count, s.waiters.size());
+}
+
 uint64_t Kernel::now_hsync() const {
   const auto dt = std::chrono::steady_clock::now() - start_time_;
   const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
   return us * kHsyncPerSecond / 1000000 + idle_hsync_;
+}
+
+uint64_t Kernel::now_cycles() const {
+  if (in_interrupt_) return handler_cycles_;
+  const auto dt = std::chrono::steady_clock::now() - start_time_;
+  const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
+  return us * (kBusClock / 1000000) + idle_hsync_ * kCyclesPerHsync;
+}
+
+// ---------------------------------------------------------------------------
+// EE timers
+// ---------------------------------------------------------------------------
+
+int64_t Kernel::timer_ticks(const EeTimer& t, uint64_t now) const {
+  if (!(t.mode & kTmCue) || now < t.base_cycle) return t.base_count;
+  return t.base_count + int64_t((now - t.base_cycle) / timer_divider(t.mode));
+}
+
+uint32_t Kernel::timer_count(const EeTimer& t, uint64_t now) const {
+  const int64_t ticks = timer_ticks(t, now);
+  if ((t.mode & kTmZret) && t.comp) return uint32_t(ticks % int64_t(t.comp));
+  return uint32_t(ticks & 0xFFFF);
+}
+
+void Kernel::timer_rebase(EeTimer& t, uint64_t now, uint32_t count) {
+  t.base_cycle = now;
+  t.base_count = count;
+  t.checked = count;
+}
+
+void Kernel::update_timer(EeTimer& t, uint64_t now) {
+  if (!(t.mode & kTmCue)) return;
+  const int64_t ticks = timer_ticks(t, now);
+  if (ticks <= t.checked) return;
+  if ((t.mode & kTmZret) && t.comp) {
+    if (hits(t.checked, ticks, t.comp, 0) > 0) {
+      t.mode |= kTmEquf;
+      t.pending |= (t.mode & kTmCmpe) != 0;
+    }
+  } else {
+    if (hits(t.checked, ticks, 0x10000, t.comp & 0xFFFF) > 0) {
+      t.mode |= kTmEquf;
+      t.pending |= (t.mode & kTmCmpe) != 0;
+    }
+    if (hits(t.checked, ticks, 0x10000, 0) > 0) {
+      t.mode |= kTmOvff;
+      t.pending |= (t.mode & kTmOvfe) != 0;
+    }
+  }
+  t.checked = ticks;
+}
+
+void Kernel::poll_timers(uint64_t now) {
+  for (int i = 0; i < 4; ++i) {
+    EeTimer& t = timers_[i];
+    update_timer(t, now);
+    if (t.pending && !in_interrupt_) {
+      t.pending = false;
+      raise_intc(kIntcTimer0 + i);
+    }
+  }
+}
+
+uint64_t Kernel::next_timer_event(uint64_t now) const {
+  uint64_t best = UINT64_MAX;
+  for (const EeTimer& t : timers_) {
+    if (!(t.mode & kTmCue) || !(t.mode & (kTmCmpe | kTmOvfe))) continue;
+    const int64_t cur = std::max(timer_ticks(t, now), t.checked);
+    int64_t next = INT64_MAX;
+    auto next_hit = [&](int64_t m, int64_t r) { return cur + 1 + ((r - (cur + 1)) % m + m) % m; };
+    if ((t.mode & kTmZret) && t.comp) {
+      if (t.mode & kTmCmpe) next = next_hit(t.comp, 0);
+    } else {
+      if (t.mode & kTmCmpe) next = std::min(next, next_hit(0x10000, t.comp & 0xFFFF));
+      if (t.mode & kTmOvfe) next = std::min(next, next_hit(0x10000, 0));
+    }
+    if (next == INT64_MAX) continue;
+    best = std::min(best, t.base_cycle + uint64_t(next - t.base_count) * timer_divider(t.mode));
+  }
+  return best;
+}
+
+uint64_t Kernel::timer_read(uint32_t reg) {
+  EeTimer& t = timers_[(reg >> 11) & 3];
+  const uint64_t now = now_cycles();
+  update_timer(t, now);
+  switch (reg & 0x7F0) {
+    case 0x00: return timer_count(t, now);
+    case 0x10: return t.mode;
+    case 0x20: return t.comp;
+    case 0x30: return t.hold;
+    default: return 0;
+  }
+}
+
+void Kernel::timer_write(uint32_t reg, uint32_t value) {
+  EeTimer& t = timers_[(reg >> 11) & 3];
+  const uint64_t now = now_cycles();
+  update_timer(t, now);  // events up to now are kept before any rebase
+  switch (reg & 0x7F0) {
+    case 0x00: timer_rebase(t, now, value & 0xFFFF); break;
+    case 0x10: {
+      const uint32_t count = timer_count(t, now);
+      const uint32_t flags = (t.mode & (kTmEquf | kTmOvff)) & ~(value & (kTmEquf | kTmOvff));
+      t.mode = (value & 0x3FF) | flags;
+      timer_rebase(t, now, count);
+      break;
+    }
+    case 0x20: t.comp = value & 0xFFFF; break;
+    case 0x30: t.hold = value & 0xFFFF; break;
+  }
 }
 
 void Kernel::poll_events(bool idle) {
@@ -234,6 +390,8 @@ void Kernel::poll_events(bool idle) {
     // Nothing can run: jump straight to the next event.
     uint64_t next = next_vblank_;
     for (const auto& [id, a] : alarms_) next = std::min(next, a.due_hsync);
+    const uint64_t timer = next_timer_event(now_cycles());
+    if (timer != UINT64_MAX) next = std::min(next, (timer + kCyclesPerHsync - 1) / kCyclesPerHsync);
     if (next > now) {
       idle_hsync_ += next - now;
       now = next;
@@ -242,12 +400,20 @@ void Kernel::poll_events(bool idle) {
   while (now >= next_vblank_) {
     next_vblank_ += kHsyncPerFrame;
     ++stats_.vblanks;
+    gs_csr_ = (gs_csr_ ^ 0x2000) | 0x8;  // FIELD toggles, VSINT is raised
     if (vsync_flag_ptr_) {
       mem::write<uint32_t>(c_, vsync_flag_ptr_, 1);
-      if (vsync_csr_ptr_) mem::write<uint64_t>(c_, vsync_csr_ptr_, hw_regs_[0x12001000]);
+      if (vsync_csr_ptr_) mem::write<uint64_t>(c_, vsync_csr_ptr_, gs_csr_);
     }
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
+  }
+  poll_timers(now_cycles());
+  // SIF packets from the virtual IOP arrive as SIF0 (DMAC channel 5) completions.
+  // They are delivered at the end of the syscall that sent the request, since
+  // libsif may busy-wait on their effects without making another syscall.
+  if (sif_.has_pending()) {
+    while (sif_.deliver_one()) raise_dmac(5);
   }
   // Alarms (one-shot).
   for (auto it = alarms_.begin(); it != alarms_.end();) {
@@ -267,13 +433,24 @@ void Kernel::raise_intc(int cause) {
   }
 }
 
+void Kernel::raise_dmac(int channel) {
+  if (!(dmac_mask_ & (1u << channel))) return;
+  for (const Handler& h : std::vector<Handler>(dmac_handlers_)) {
+    if (h.cause != channel || !h.enabled) continue;
+    ++stats_.interrupts;
+    run_handler(h.func, h.gp, uint32_t(channel), h.arg, 0);
+  }
+}
+
 void Kernel::run_handler(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2) {
   ThreadRegs saved;
   save_regs(saved);
   const bool was = in_interrupt_;
+  if (!was) handler_cycles_ = now_cycles();
   in_interrupt_ = true;
   c_.gpr[GP].sd[0] = sem::sext32(gp);
   c_.gpr[SP].sd[0] = sem::sext32(kInterruptStackTop - 0x100);
+  c_.cop0[12] = kHandlerStatus;
   c_.gpr[A0].sd[0] = sem::sext32(a0);
   c_.gpr[A1].sd[0] = sem::sext32(a1);
   c_.gpr[A2].sd[0] = sem::sext32(a2);
@@ -302,6 +479,12 @@ void Kernel::syscall(Context& c, uint32_t pc) {
     poll_events(false);
     if (need_resched_) reschedule();
   }
+}
+
+void Kernel::poll(Context&) {
+  if (in_interrupt_) return;
+  poll_events(false);
+  if (need_resched_) reschedule();
 }
 
 int64_t Kernel::dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t t0) {
@@ -574,23 +757,33 @@ int64_t Kernel::dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_
       std::fprintf(stderr, "[ee print] %s", s.c_str());
       return 0;
     }
-    case 0x7c: return 0;          // Deci2Call: no debugger
+    case 0x7c: {  // Deci2Call: no debugger attached, but kputs (0x10) goes to the console
+      if (a0 == 0x10) {
+        const uint32_t str = mem::read<uint32_t>(c_, a1);
+        std::string text;
+        for (uint32_t p = str; text.size() < 1024; ++p) {
+          const char ch = char(mem::read<uint8_t>(c_, p));
+          if (!ch) break;
+          text += ch;
+        }
+        std::fprintf(stderr, "[tty] %s", text.c_str());
+        return 0;
+      }
+      return kError;
+    }
     case 0x7d: return 0;          // PSMode
     case 0x7e: return 0;          // MachineType: retail
     case 0x7f: return kMemSize;   // GetMemorySize
     case 0x63: case 0x67: return c_.cop0[a0 & 31];  // GetCop0
 
-    // SIF (EE <-> IOP). Not connected yet: report and pretend success.
-    case 0x76: return kError;  // SifDmaStat: transfer finished
-    case 0x77: case 0x78:
-      std::fprintf(stderr, "[kernel] SifSetDma(0x%08x, %u) ignored (no IOP yet)\n", a0, a1);
-      return 1;
-    case 0x79: hw_regs_[0x1000F200 + a0 * 0x10] = a1; return 1;  // SifSetReg
-    case 0x7a: {  // SifGetReg
-      // SMFLAG (4): report the IOP as booted with SIF and SIFCMD initialised.
-      if (a0 == 4) return 0x10000 | 0x20000 | 0x40000;
-      return int64_t(int32_t(uint32_t(hw_regs_[0x1000F200 + (a0 & 0xFF) * 0x10])));
+    // SIF (EE <-> IOP), answered by the virtual IOP.
+    case 0x76: return sif_.dma_stat(a0);
+    case 0x77: {
+      return sif_.set_dma(a0, a1);
     }
+    case 0x78: return 0;  // SifSetDChain: SIF0 receive is always armed
+    case 0x79: sif_.set_reg(a0, a1); return 1;
+    case 0x7a: return sif_.get_reg(a0);
 
     default: {
       const char* name = syscall_name(n);
@@ -629,6 +822,7 @@ int Kernel::start_thread(int id, uint32_t arg) {
   std::memset(&t.regs, 0, sizeof t.regs);
   t.regs.gpr[A0].sd[0] = sem::sext32(arg);
   t.regs.gpr[GP].sd[0] = sem::sext32(t.gp);
+  t.regs.status = kThreadStatus;
   t.regs.gpr[SP].sd[0] = sem::sext32(t.stack + t.stack_size - kThreadContextSize);
   t.priority = t.init_priority;
   t.wakeup_count = 0;
@@ -711,17 +905,137 @@ int Kernel::signal_sema(int id, bool from_isr) {
 // Hardware registers (placeholder until the DMAC/GS/VIF models exist)
 // ---------------------------------------------------------------------------
 
+namespace {
+// DMAC channel register blocks: CHCR at +0x00, MADR +0x10, QWC +0x20, TADR +0x30.
+int dma_channel(uint32_t phys) {
+  switch (phys & ~0xFFu) {
+    case 0x10008000: return 0;  // VIF0
+    case 0x10009000: return 1;  // VIF1
+    case 0x1000A000: return 2;  // GIF
+    case 0x1000B000: return 3;  // IPU_FROM
+    case 0x1000B400: return 4;  // IPU_TO
+    case 0x1000C000: return 5;  // SIF0
+    case 0x1000C400: return 6;  // SIF1
+    case 0x1000C800: return 7;  // SIF2
+    case 0x1000D000: return 8;  // SPR_FROM
+    case 0x1000D400: return 9;  // SPR_TO
+    default: return -1;
+  }
+}
+constexpr uint32_t kDStat = 0x1000E010;
+constexpr uint32_t kGsCsr = 0x12001000;
+constexpr uint32_t kGifMode = 0x10003010;
+constexpr uint32_t kGifStat = 0x10003020;
+constexpr uint32_t kVif1Fifo = 0x10005000;
+
+// Payload size in words of an UNPACK VIFcode.
+uint32_t unpack_words(uint32_t code, uint32_t cl, uint32_t wl) {
+  const uint32_t vl = (code >> 24) & 3, vn = (code >> 26) & 3;
+  uint32_t num = (code >> 16) & 0xFF;
+  if (num == 0) num = 256;
+  uint32_t elements = num;
+  if (wl > cl && wl != 0) elements = cl * (num / wl) + std::min(num % wl, cl);  // fill mode
+  const uint32_t bits = (32u >> vl) * (vn + 1);
+  return (elements * bits + 31) / 32;
+}
+}  // namespace
+
+void Kernel::vif1_fifo_word(uint32_t w) {
+  if (vif1_skip_) {
+    --vif1_skip_;
+    return;
+  }
+  const uint32_t cmd = (w >> 24) & 0x7F, imm = w & 0xFFFF;
+  switch (cmd) {
+    case 0x01: vif1_cl_ = imm & 0xFF; vif1_wl_ = (imm >> 8) & 0xFF; break;  // STCYCL
+    case 0x06: path3_vif_mask_ = (imm & 0x8000) != 0; break;                // MSKPATH3
+    case 0x20: vif1_skip_ = 1; break;                                       // STMASK
+    case 0x30: case 0x31: vif1_skip_ = 4; break;                            // STROW/STCOL
+    case 0x4A: vif1_skip_ = (((w >> 16) & 0xFF) ? ((w >> 16) & 0xFF) : 256) * 2; break;  // MPG
+    case 0x50: case 0x51: vif1_skip_ = (imm ? imm : 0x10000) * 4; break;    // DIRECT/DIRECTHL
+    default:
+      if (cmd >= 0x60) vif1_skip_ = unpack_words(w, vif1_cl_, vif1_wl_);  // UNPACK
+      break;
+  }
+}
+
+uint32_t Kernel::gif_stat() {
+  // No GIF model yet. M3P mirrors the masks; FQC shows a full FIFO for a few
+  // reads after a path 3 transfer starts, then the FIFO is empty and idle.
+  uint32_t v = 0;
+  if (gif_fifo_reads_) {
+    --gif_fifo_reads_;
+    v |= 16u << 24;            // FQC
+    v |= (3u << 10) | (1u << 9);  // APATH = path 3, OPH
+  }
+  if (gif_mode_ & 1) v |= 1;                                // M3R
+  if (path3_vif_mask_ || (gif_mode_ & 1)) v |= 2;          // M3P
+  return v;
+}
+
 uint64_t Kernel::mmio_read(Context&, uint32_t phys, int bytes) {
-  const uint32_t reg = phys & ~7u;
+  const uint32_t reg = bytes == 8 ? phys & ~7u : phys & ~3u;
+  if (reg >= 0x10000000 && reg < 0x10002000) return timer_read(reg);
+  if (reg == kGifStat) return gif_stat();
+  if (reg == kGsCsr) {
+    // Code that polls CSR (waiting for a field or VSINT) makes no syscalls,
+    // so time has to advance here.
+    poll_events(false);
+    return gs_csr_;
+  }
+  const uint64_t v = hw_regs_[reg];
   if (hw_log_count_[reg]++ < 4 && hw_log_total_++ < 2000)
-    std::fprintf(stderr, "[hw] read%d  %08x -> %llx\n", bytes * 8, phys, (unsigned long long)hw_regs_[reg]);
-  return hw_regs_[reg];
+    std::fprintf(stderr, "[hw] read%d  %08x -> %llx\n", bytes * 8, phys, (unsigned long long)v);
+  return v;
 }
 
 void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
-  const uint32_t reg = phys & ~7u;
+  const uint32_t reg = bytes == 8 ? phys & ~7u : phys & ~3u;
   if (hw_log_count_[reg]++ < 4 && hw_log_total_++ < 2000)
     std::fprintf(stderr, "[hw] write%d %08x <- %llx\n", bytes * 8, phys, (unsigned long long)value);
+
+  if (reg >= 0x10000000 && reg < 0x10002000) {
+    timer_write(reg, uint32_t(value));
+    return;
+  }
+  if ((reg & ~0xFu) == kVif1Fifo) {
+    // 128-bit FIFO writes arrive as two 64-bit halves, low first.
+    if (bytes == 8) {
+      vif1_fifo_word(uint32_t(value));
+      vif1_fifo_word(uint32_t(value >> 32));
+    } else {
+      vif1_fifo_word(uint32_t(value));
+    }
+    return;
+  }
+  if (reg == kGifMode) gif_mode_ = uint32_t(value);
+  if (reg == kGsCsr) {
+    // Flag bits 0-4 are cleared by writing 1. RESET (bit 9) is not kept.
+    gs_csr_ &= ~(value & 0x1F);
+    return;
+  }
+  if (reg == kDStat) {
+    // Status bits (0-15) are cleared by writing 1; mask bits (16-31) are toggled.
+    const uint32_t old = uint32_t(hw_regs_[reg]), v = uint32_t(value);
+    hw_regs_[reg] = ((old & 0xFFFF) & ~(v & 0xFFFF)) | ((old ^ v) & 0xFFFF0000u);
+    return;
+  }
+  const int ch = dma_channel(reg);
+  if (ch >= 0 && (reg & 0xFF) == 0 && (value & 0x100)) {
+    // A transfer was started. There is no GIF/VIF/IPU model yet, so it
+    // completes immediately: STR clears, QWC drains, the channel's D_STAT bit
+    // is set and its handlers run.
+    ++stats_.dma_transfers;
+    hw_regs_[reg] = value & ~0x100ull;
+    hw_regs_[reg + 0x20] = 0;
+    hw_regs_[kDStat] |= 1u << ch;
+    if (ch == 2) {
+      gs_csr_ |= 0x2;  // the GS reports FINISH once a path 3 transfer ends
+      gif_fifo_reads_ = 4;
+    }
+    if (!in_interrupt_) raise_dmac(ch);
+    return;
+  }
   hw_regs_[reg] = value;
 }
 

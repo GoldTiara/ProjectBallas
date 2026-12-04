@@ -11,6 +11,11 @@ namespace ballas::rt {
 
 namespace {
 std::vector<ModuleTable> g_modules;
+struct OverrideEntry {
+  uint32_t overlay_id, addr;
+  Override fn;
+};
+std::vector<OverrideEntry> g_overrides;
 Stats g_stats;
 
 RecompFn find_in(const ModuleTable& m, uint32_t addr) {
@@ -44,7 +49,29 @@ RecompFn lookup(Context& c, uint32_t addr) {
   return nullptr;
 }
 
+void add_override(uint32_t overlay_id, uint32_t addr, Override fn) {
+  g_overrides.push_back({overlay_id, addr & 0x1FFFFFFFu, std::move(fn)});
+}
+
+bool has_overrides() { return !g_overrides.empty(); }
+
+const Override* find_override(Context& c, uint32_t addr) {
+  addr &= 0x1FFFFFFFu;
+  for (const OverrideEntry& o : g_overrides) {
+    if (o.addr != addr) continue;
+    if (o.overlay_id != 0 && o.overlay_id != loaded_overlay(c)) continue;
+    return &o.fn;
+  }
+  return nullptr;
+}
+
 void call(Context& c, uint32_t addr) {
+  if (!g_overrides.empty()) {
+    if (const Override* o = find_override(c, addr)) {
+      (*o)(c);
+      return;
+    }
+  }
   if (RecompFn fn = lookup(c, addr)) {
     ++g_stats.direct;
     fn(c);

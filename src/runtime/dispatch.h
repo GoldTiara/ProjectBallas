@@ -9,6 +9,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "runtime/context.h"
 
@@ -45,6 +46,15 @@ RecompFn lookup(Context& c, uint32_t addr);
 // address). Uses the recompiled function when there is one, the interpreter
 // otherwise.
 void call(Context& c, uint32_t addr);
+
+// Native replacements for game functions (high-level emulation of a whole
+// function, or a skip). An override wins over recompiled code and over the
+// interpreter. It runs with the caller's registers and returns through ra.
+// overlay_id 0 means the main executable.
+using Override = std::function<void(Context&)>;
+void add_override(uint32_t overlay_id, uint32_t addr, Override fn);
+const Override* find_override(Context& c, uint32_t addr);
+bool has_overrides();
 
 // Statistics for diagnostics.
 struct Stats {

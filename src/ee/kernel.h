@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "ee/sif.h"
 #include "host/fiber.h"
 #include "runtime/context.h"
 
@@ -32,6 +33,7 @@ struct ThreadRegs {
   uint32_t sa = 0;
   uint32_t fpr[32] = {};
   uint32_t facc = 0, fcr31 = 0;
+  uint32_t status = 0;  // COP0 Status (EI/DI are per thread)
 };
 
 enum class ThreadState { Dormant, Ready, Waiting, Suspended, WaitSuspended };
@@ -65,6 +67,17 @@ struct Handler {
   bool enabled = true;
 };
 
+// One of the four EE timers (T0-T3). The count is derived from the cycle
+// clock: count = base_count + (now - base_cycle) / divider, kept unwrapped so
+// compare/overflow events between two polls can be found exactly.
+struct EeTimer {
+  uint32_t mode = 0, comp = 0, hold = 0;
+  uint64_t base_cycle = 0;
+  int64_t base_count = 0;
+  int64_t checked = 0;  // unwrapped count up to which events were found
+  bool pending = false;  // interrupt latched, not delivered yet
+};
+
 struct Alarm {
   int id = 0;
   uint64_t due_hsync = 0;
@@ -86,15 +99,21 @@ class Kernel : public Hooks {
   uint64_t mmio_read(Context& c, uint32_t phys, int bytes) override;
   void mmio_write(Context& c, uint32_t phys, uint64_t value, int bytes) override;
   void breakpoint(Context& c, uint32_t pc, uint32_t code) override;
+  void poll(Context& c) override;
 
   // Statistics shown at exit.
   struct Stats {
-    uint64_t syscalls = 0, switches = 0, vblanks = 0, interrupts = 0;
+    uint64_t syscalls = 0, switches = 0, vblanks = 0, interrupts = 0, dma_transfers = 0;
   };
   const Stats& stats() const { return stats_; }
 
   // Verbose syscall logging.
   bool trace_syscalls = false;
+
+  Sif& sif() { return sif_; }
+
+  // Prints every thread's state (for diagnosing hangs).
+  void dump_threads() const;
 
  private:
   // Scheduling.
@@ -111,8 +130,25 @@ class Kernel : public Hooks {
   // Time and interrupts.
   void poll_events(bool idle);
   void raise_intc(int cause);
+  void raise_dmac(int channel);
   void run_handler(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2);
   uint64_t now_hsync() const;
+  uint64_t now_cycles() const;  // EE bus clock (147.456 MHz)
+
+  // EE timers.
+  int64_t timer_ticks(const EeTimer& t, uint64_t now) const;  // unwrapped
+  uint32_t timer_count(const EeTimer& t, uint64_t now) const;
+  void timer_rebase(EeTimer& t, uint64_t now, uint32_t count);
+  void update_timer(EeTimer& t, uint64_t now);  // finds events, latches the interrupt
+  void poll_timers(uint64_t now);
+  uint64_t next_timer_event(uint64_t now) const;  // in cycles, UINT64_MAX if none
+  uint64_t timer_read(uint32_t reg);
+  void timer_write(uint32_t reg, uint32_t value);
+
+  // VIF1 FIFO: only VIFcodes are decoded (payloads skipped) to track
+  // MSKPATH3, which games wait on through GIF_STAT.M3P.
+  void vif1_fifo_word(uint32_t w);
+  uint32_t gif_stat();
 
   // Syscalls.
   int64_t dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t t0);
@@ -127,6 +163,7 @@ class Kernel : public Hooks {
 
   Context& c_;
   Stats stats_;
+  Sif sif_;
 
   std::map<int, std::unique_ptr<Thread>> threads_;
   std::vector<std::unique_ptr<host::Fiber>> dead_fibers_;
@@ -146,6 +183,19 @@ class Kernel : public Hooks {
   int next_handler_id_ = 1;
   uint32_t intc_mask_ = 0, dmac_mask_ = 0;
 
+  EeTimer timers_[4];
+
+  uint32_t vif1_skip_ = 0;        // payload words left of the current VIFcode
+  uint32_t vif1_cl_ = 1, vif1_wl_ = 1;
+  bool path3_vif_mask_ = false;   // MSKPATH3
+  uint32_t gif_mode_ = 0;         // GIF_MODE (M3R in bit 0)
+  // GIF transfers complete instantly, but some code waits for the FIFO to
+  // fill after starting one: GIF_STAT reports data for a few reads.
+  uint32_t gif_fifo_reads_ = 0;
+  // The clock stops while a handler runs: handlers are far slower here than
+  // on hardware, and they program compare values only a few ticks ahead.
+  uint64_t handler_cycles_ = 0;
+
   std::map<int, Alarm> alarms_;
   int next_alarm_id_ = 1;
 
@@ -153,6 +203,9 @@ class Kernel : public Hooks {
   uint32_t heap_end_ = 0;
   uint32_t vsync_flag_ptr_ = 0, vsync_csr_ptr_ = 0;
   uint64_t gs_imr_ = 0xFF00;
+  // GS CSR: FINISH (bit 1) and VSINT (bit 3) flags, FIELD (bit 13), and the
+  // revision/id in bits 16-31.
+  uint64_t gs_csr_ = 0x551B0000;
 
   std::chrono::steady_clock::time_point start_time_;
   uint64_t next_vblank_ = 0;  // in hsync units
