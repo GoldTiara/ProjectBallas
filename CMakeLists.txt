@@ -32,6 +32,8 @@ add_library(ballas_core STATIC
   src/runtime/interpreter.cpp
   src/runtime/dispatch.cpp
   src/recomp/emitter.cpp
+  src/ee/kernel.cpp
+  src/host/fiber_posix.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
@@ -42,6 +44,22 @@ add_executable(ballas-analyze tools/ballas-analyze/main.cpp)
 target_link_libraries(ballas-analyze PRIVATE ballas_core)
 add_executable(ballas-recomp tools/ballas-recomp/main.cpp)
 target_link_libraries(ballas-recomp PRIVATE ballas_core)
+
+# The game runner. Set BALLAS_GENERATED_DIR to a directory produced by
+# `ballas-recomp <iso> -o <dir>` (under build/, never committed) to link the
+# recompiled code; without it the runner uses the interpreter.
+set(BALLAS_GENERATED_DIR "" CACHE PATH "Output directory of ballas-recomp to link into ballas")
+add_executable(ballas tools/ballas/main.cpp)
+target_link_libraries(ballas PRIVATE ballas_core)
+if(BALLAS_GENERATED_DIR)
+  file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
+  add_library(ballas_generated STATIC ${BALLAS_GENERATED_SOURCES})
+  target_include_directories(ballas_generated PRIVATE ${BALLAS_GENERATED_DIR})
+  target_link_libraries(ballas_generated PRIVATE ballas_core)
+  target_compile_options(ballas_generated PRIVATE -w)
+  target_link_libraries(ballas PRIVATE ballas_generated)
+  target_compile_definitions(ballas PRIVATE BALLAS_HAVE_GENERATED=1)
+endif()
 
 option(BALLAS_TESTS "Build tests" ON)
 if(BALLAS_TESTS)

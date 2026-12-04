@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// High-level emulation of the EE kernel (the BIOS part that games call with
+// `syscall`): threads, semaphores, interrupt/DMA handler registration, alarms
+// and the boot-time setup calls made by crt0.
+//
+// Every EE thread runs on its own host fiber. The EE register file lives in a
+// single Context; switching threads saves/restores the registers a real
+// thread switch would (GPRs, HI/LO, SA, FPU) and swaps fibers. Switches only
+// happen inside syscalls, so generated code never sees one mid-function.
+//
+// Interrupts (VBLANK, alarms) are delivered at syscalls and while every thread
+// is waiting. Handlers run on the current fiber with their own register frame
+// and stack, like the kernel's interrupt dispatcher.
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "host/fiber.h"
+#include "runtime/context.h"
+
+namespace ballas::ee {
+
+// Registers saved across a thread switch.
+struct ThreadRegs {
+  Reg128 gpr[32];
+  Reg128 hi, lo;
+  uint32_t sa = 0;
+  uint32_t fpr[32] = {};
+  uint32_t facc = 0, fcr31 = 0;
+};
+
+enum class ThreadState { Dormant, Ready, Waiting, Suspended, WaitSuspended };
+enum class WaitKind { None, Sleep, Sema };
+
+struct Thread {
+  int id = 0;
+  uint32_t entry = 0, stack = 0, stack_size = 0, gp = 0;
+  int init_priority = 0, priority = 0;
+  ThreadState state = ThreadState::Dormant;
+  WaitKind wait = WaitKind::None;
+  int wait_id = 0;
+  int wakeup_count = 0;
+  uint64_t ready_seq = 0;  // FIFO order among threads of equal priority
+  ThreadRegs regs;
+  std::unique_ptr<host::Fiber> fiber;
+  bool started_fiber = false;
+};
+
+struct Semaphore {
+  int id = 0;
+  int count = 0, max_count = 0, init_count = 0;
+  uint32_t attr = 0, option = 0;
+  std::vector<int> waiters;  // thread ids, FIFO
+};
+
+struct Handler {
+  int id = 0;
+  int cause = 0;  // INTC cause or DMAC channel
+  uint32_t func = 0, arg = 0, gp = 0;
+  bool enabled = true;
+};
+
+struct Alarm {
+  int id = 0;
+  uint64_t due_hsync = 0;
+  uint16_t time = 0;
+  uint32_t func = 0, arg = 0, gp = 0;
+};
+
+class Kernel : public Hooks {
+ public:
+  explicit Kernel(Context& c);
+  ~Kernel() override;
+
+  // Runs the program from its ELF entry point until it exits.
+  // boot_path is passed to main() as argv[0].
+  int run(uint32_t entry, const std::string& boot_path);
+
+  // Hooks.
+  void syscall(Context& c, uint32_t pc) override;
+  uint64_t mmio_read(Context& c, uint32_t phys, int bytes) override;
+  void mmio_write(Context& c, uint32_t phys, uint64_t value, int bytes) override;
+  void breakpoint(Context& c, uint32_t pc, uint32_t code) override;
+
+  // Statistics shown at exit.
+  struct Stats {
+    uint64_t syscalls = 0, switches = 0, vblanks = 0, interrupts = 0;
+  };
+  const Stats& stats() const { return stats_; }
+
+  // Verbose syscall logging.
+  bool trace_syscalls = false;
+
+ private:
+  // Scheduling.
+  Thread* current() { return threads_.at(current_).get(); }
+  void save_regs(ThreadRegs& r);
+  void load_regs(const ThreadRegs& r);
+  void make_ready(Thread& t);
+  void reschedule();  // may switch fibers
+  void block_current(WaitKind kind, int id);
+  Thread* pick_next();
+  void switch_to(Thread& next);
+  void thread_main(int id);
+
+  // Time and interrupts.
+  void poll_events(bool idle);
+  void raise_intc(int cause);
+  void run_handler(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2);
+  uint64_t now_hsync() const;
+
+  // Syscalls.
+  int64_t dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t t0);
+  int create_thread(uint32_t param);
+  int start_thread(int id, uint32_t arg);
+  void exit_thread();
+  [[noreturn]] void request_exit(int code);
+  int sleep_thread();
+  int wakeup_thread(int id, bool from_isr);
+  int wait_sema(int id);
+  int signal_sema(int id, bool from_isr);
+
+  Context& c_;
+  Stats stats_;
+
+  std::map<int, std::unique_ptr<Thread>> threads_;
+  std::vector<std::unique_ptr<host::Fiber>> dead_fibers_;
+  std::unique_ptr<host::Fiber> home_;
+  int current_ = 0;
+  int next_thread_id_ = 1;
+  uint64_t ready_seq_ = 0;
+  bool in_interrupt_ = false;
+  bool need_resched_ = false;
+  int exit_code_ = 0;
+  bool exited_ = false;
+
+  std::map<int, Semaphore> semas_;
+  int next_sema_id_ = 1;
+
+  std::vector<Handler> intc_handlers_, dmac_handlers_;
+  int next_handler_id_ = 1;
+  uint32_t intc_mask_ = 0, dmac_mask_ = 0;
+
+  std::map<int, Alarm> alarms_;
+  int next_alarm_id_ = 1;
+
+  std::string boot_path_;
+  uint32_t heap_end_ = 0;
+  uint32_t vsync_flag_ptr_ = 0, vsync_csr_ptr_ = 0;
+  uint64_t gs_imr_ = 0xFF00;
+
+  std::chrono::steady_clock::time_point start_time_;
+  uint64_t next_vblank_ = 0;  // in hsync units
+  uint64_t idle_hsync_ = 0;   // time skipped while idle (fast-forward)
+
+  // Simple register file for hardware registers not modelled yet.
+  std::map<uint32_t, uint64_t> hw_regs_;
+  std::map<uint32_t, uint32_t> hw_log_count_;
+  uint32_t hw_log_total_ = 0;
+};
+
+}  // namespace ballas::ee
