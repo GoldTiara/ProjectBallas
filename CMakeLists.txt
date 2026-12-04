@@ -26,6 +26,7 @@ add_library(ballas_core STATIC
   src/r5900/disasm.cpp
   src/game/disc.cpp
   src/analysis/analyzer.cpp
+  src/runtime/hooks.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
