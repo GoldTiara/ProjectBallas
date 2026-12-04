@@ -362,6 +362,10 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
   // report success (nonzero).
   sif.add_server(0x65686580, "game audio 2", [other = silent("game audio 2")](Call& c) -> Bytes {
     if (c.function == 0) return words({1, 0, 0, 0});
+    // fn 1 is the per-frame exchange: the EE sends its sound slot table and
+    // gets the driver's view of it back. Echoing it keeps every requested
+    // sound "accepted" until audio is emulated.
+    if (c.function == 1) return c.data;
     return other(c);
   });
   // The game's own IOP audio driver also streams disc data for the EE.

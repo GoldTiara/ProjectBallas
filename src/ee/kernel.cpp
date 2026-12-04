@@ -944,6 +944,7 @@ int Kernel::signal_sema(int id, bool from_isr) {
       }
     }
   } else {
+    if (s.count >= s.max_count) return int(kError);  // full, as the BIOS reports
     ++s.count;
   }
   (void)from_isr;
