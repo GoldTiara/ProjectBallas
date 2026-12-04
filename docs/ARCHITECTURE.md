@@ -51,7 +51,7 @@ Approximate instruction counts (linear sweep over a segment that mixes code and 
 
 ### `.NM` overlays
 
-All share a 0x40-byte header with magic `MWo3` (CodeWarrior overlay format): magic, id, load address (always `0x0088E400`), text size, data size, BSS size, two pointers (probably the static constructor table) and the name. Field details are in `src/elf/mwo3.h`.
+All share a 0x40-byte header with magic `MWo3` (CodeWarrior overlay format): magic, id, load address (always `0x0088E400`), text size, data size, BSS size, the static constructor table bounds and the name. The whole file, header included, is loaded at `0x0088E400`, so text starts at `0x0088E440`; the ELF reserves exactly header + text + data + BSS for each overlay. Field details are in `src/elf/mwo3.h`.
 
 | Id | File | Likely purpose |
 |---|---|---|

@@ -16,7 +16,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
 endif()
 
-# Phase 0 core library: ISO, ELF/overlays, R5900 disassembler.
+# Core library: ISO, ELF/overlays, R5900 decoder, disc loading, analysis.
 add_library(ballas_core STATIC
   src/common/sha1.cpp
   src/common/file.cpp
@@ -24,11 +24,16 @@ add_library(ballas_core STATIC
   src/elf/elf.cpp
   src/elf/mwo3.cpp
   src/r5900/disasm.cpp
+  src/game/disc.cpp
+  src/analysis/analyzer.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
 add_executable(ballas-inspect tools/ballas-inspect/main.cpp)
 target_link_libraries(ballas-inspect PRIVATE ballas_core)
+
+add_executable(ballas-analyze tools/ballas-analyze/main.cpp)
+target_link_libraries(ballas-analyze PRIVATE ballas_core)
 
 option(BALLAS_TESTS "Build tests" ON)
 if(BALLAS_TESTS)

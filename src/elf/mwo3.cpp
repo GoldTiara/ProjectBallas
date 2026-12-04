@@ -20,10 +20,11 @@ bool parse(std::span<const uint8_t> d, Overlay& o, std::string* error) {
   o.text_size = rd32le(h + 0x0C);
   o.data_size = rd32le(h + 0x10);
   o.bss_size = rd32le(h + 0x14);
-  o.ptr_a = rd32le(h + 0x18);
-  o.ptr_b = rd32le(h + 0x1C);
+  o.ctors_start = rd32le(h + 0x18);
+  o.ctors_end = rd32le(h + 0x1C);
   o.name = fixed_str(h + 0x20, 0x20);
-  if (uint64_t(kHeaderSize) + o.body_size() > d.size()) return fail("truncated overlay body");
+  if (o.file_size() > d.size()) return fail("truncated overlay body");
+  if (o.ctors_end < o.ctors_start) return fail("invalid constructor table");
   return true;
 }
 

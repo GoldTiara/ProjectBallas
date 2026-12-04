@@ -10,7 +10,7 @@ Supported version: **SLUS-20946 (NTSC-U) v3.00**, executable SHA-1 `5a4edc609864
 
 ## Status
 
-Phase 0 (analysis tooling). See the architecture and roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Phase 1 in progress (EE recompiler). See the architecture and roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Component | Location | Status |
 |---|---|---|
@@ -19,6 +19,8 @@ Phase 0 (analysis tooling). See the architecture and roadmap in [docs/ARCHITECTU
 | `.NM` overlay parser (CodeWarrior MWo3 format) | `src/elf/mwo3.*` | done |
 | R5900 decoder/disassembler (MIPS III, MMI, COP0, COP1, COP2/VU0 macro) | `src/r5900/` | done |
 | `ballas-inspect` | `tools/ballas-inspect/` | done |
+| Disc/module loader (main ELF + overlays) | `src/game/` | done |
+| Function discovery (`ballas-analyze`) | `src/analysis/`, `tools/ballas-analyze/` | done |
 
 ## Building
 
@@ -49,6 +51,7 @@ Other commands:
 - `ballas-inspect ls <iso> [dir]`: list files on the disc.
 - `ballas-inspect disasm <iso> <address> [count] [--overlay NAME] [--raw]`: disassemble the executable or an overlay (e.g. `--overlay init`).
 - `ballas-inspect stats <iso> [--overlay NAME]`: instruction histogram.
+- `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
 
 ## License
 

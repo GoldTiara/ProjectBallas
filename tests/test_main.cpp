@@ -176,6 +176,8 @@ static void test_iso() {
 
 static void test_mwo3() {
   std::vector<uint8_t> b(0x40 + 0x20, 0);
+  put32(b, 0x18, 0x0088E460);
+  put32(b, 0x1C, 0x0088E468);
   std::memcpy(b.data(), "MWo3", 4);
   put32(b, 0x04, 3);
   put32(b, 0x08, 0x0088E400);
@@ -185,7 +187,8 @@ static void test_mwo3() {
   std::memcpy(&b[0x20], "test.nm", 8);
   mwo3::Overlay ov;
   CHECK(mwo3::parse(b, ov));
-  CHECK(ov.id == 3 && ov.load_addr == 0x0088E400 && ov.body_size() == 0x20 && ov.mem_size() == 0x120);
+  CHECK(ov.id == 3 && ov.load_addr == 0x0088E400 && ov.file_size() == 0x60 && ov.mem_size() == 0x160);
+  CHECK(ov.text_start() == 0x0088E440 && ov.text_end() == 0x0088E458 && ov.ctor_count() == 2);
   CHECK_EQ(ov.name, "test.nm");
   b.resize(0x50);  // truncated body
   CHECK(!mwo3::parse(b, ov));
