@@ -55,6 +55,7 @@ SCES_*
 
 # Build
 /build/
+/build-*/
 /out/
 compile_commands.json
 .cache/
