@@ -27,6 +27,7 @@ add_library(ballas_core STATIC
   src/game/disc.cpp
   src/analysis/analyzer.cpp
   src/runtime/hooks.cpp
+  src/runtime/interpreter.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 

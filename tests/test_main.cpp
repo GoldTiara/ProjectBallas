@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Phase 0 tests. Synthetic data only: no game files.
+// Unit tests. Synthetic data only: no game files.
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +13,9 @@
 #include "elf/mwo3.h"
 #include "iso/iso9660.h"
 #include "r5900/disasm.h"
+#include "r5900/semantics.h"
+#include "runtime/interpreter.h"
+#include "runtime/memory.h"
 
 using namespace ballas;
 
@@ -194,12 +197,200 @@ static void test_mwo3() {
   CHECK(!mwo3::parse(b, ov));
 }
 
+// ---------------------------------------------------------------------------
+// Instruction semantics and the reference interpreter
+// ---------------------------------------------------------------------------
+namespace enc {
+constexpr uint32_t I(uint32_t op, uint32_t rs, uint32_t rt, uint32_t imm) {
+  return (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF);
+}
+constexpr uint32_t R(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t sa, uint32_t fn) {
+  return (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | fn;
+}
+constexpr uint32_t MMI(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t sa, uint32_t fn) {
+  return (0x1Cu << 26) | R(rs, rt, rd, sa, fn);
+}
+constexpr uint32_t COP1S(uint32_t ft, uint32_t fs, uint32_t fd, uint32_t fn) {
+  return (0x11u << 26) | (0x10u << 21) | (ft << 16) | (fs << 11) | (fd << 6) | fn;
+}
+constexpr uint32_t ADDIU(uint32_t rt, uint32_t rs, int imm) { return I(0x09, rs, rt, uint32_t(imm)); }
+constexpr uint32_t LUI(uint32_t rt, uint32_t imm) { return I(0x0F, 0, rt, imm); }
+constexpr uint32_t ADDU(uint32_t rd, uint32_t rs, uint32_t rt) { return R(rs, rt, rd, 0, 0x21); }
+constexpr uint32_t BNE(uint32_t rs, uint32_t rt, int off) { return I(0x05, rs, rt, uint32_t(off)); }
+constexpr uint32_t BEQL(uint32_t rs, uint32_t rt, int off) { return I(0x14, rs, rt, uint32_t(off)); }
+constexpr uint32_t JAL(uint32_t target) { return (0x03u << 26) | ((target >> 2) & 0x03FFFFFF); }
+constexpr uint32_t JR(uint32_t rs) { return R(rs, 0, 0, 0, 0x08); }
+constexpr uint32_t NOP = 0;
+}  // namespace enc
+
+struct TestCpu {
+  std::vector<uint8_t> ram = std::vector<uint8_t>(kRdramSize);
+  std::vector<uint8_t> spr = std::vector<uint8_t>(kScratchSize);
+  Hooks hooks;
+  Context c;
+  TestCpu() {
+    c.reset();
+    c.rdram = ram.data();
+    c.scratch = spr.data();
+    c.hooks = &hooks;
+  }
+  void run1(uint32_t w) { sem::execute(c, r5900::decode(w, 0x1000).op, w, 0x1000); }
+  void load(uint32_t addr, std::initializer_list<uint32_t> words) {
+    for (uint32_t w : words) { mem::write<uint32_t>(c, addr, w); addr += 4; }
+  }
+};
+
+static void test_semantics_integer() {
+  TestCpu t;
+  auto& g = t.c.gpr;
+  g[2].ud[1] = 0x1122334455667788ull;  // upper half must survive 64-bit writes
+  t.run1(enc::ADDIU(2, 0, -1));
+  CHECK(g[2].sd[0] == -1 && g[2].ud[1] == 0x1122334455667788ull);
+  t.run1(enc::LUI(3, 0x8000));
+  CHECK(g[3].ud[0] == 0xFFFFFFFF80000000ull);
+  t.run1(enc::ADDIU(0, 0, 5));
+  CHECK(g[0].ud[0] == 0);
+
+  // MULT also writes LO to rd on the R5900.
+  g[4].sd[0] = -3; g[5].sd[0] = 7;
+  t.run1(enc::R(4, 5, 6, 0, 0x18));
+  CHECK(g[6].sd[0] == -21 && t.c.lo.sd[0] == -21 && t.c.hi.sd[0] == -1);
+
+  // DIV by zero and INT_MIN / -1 do not trap.
+  g[4].sd[0] = 9; g[5].sd[0] = 0;
+  t.run1(enc::R(4, 5, 0, 0, 0x1A));
+  CHECK(t.c.lo.sd[0] == -1 && t.c.hi.sd[0] == 9);
+  g[4].sd[0] = -9;
+  t.run1(enc::R(4, 5, 0, 0, 0x1A));
+  CHECK(t.c.lo.sd[0] == 1 && t.c.hi.sd[0] == -9);
+  g[4].sd[0] = INT32_MIN; g[5].sd[0] = -1;
+  t.run1(enc::R(4, 5, 0, 0, 0x1A));
+  CHECK(t.c.lo.sd[0] == INT32_MIN && t.c.hi.sd[0] == 0);
+  g[4].sd[0] = 9; g[5].sd[0] = 0;
+  t.run1(enc::R(4, 5, 0, 0, 0x1B));  // DIVU
+  CHECK(t.c.lo.sd[0] == -1 && t.c.hi.sd[0] == 9);
+}
+
+static void test_semantics_unaligned() {
+  TestCpu t;
+  auto& g = t.c.gpr;
+  for (uint32_t i = 0; i < 32; ++i) t.ram[0x2000 + i] = uint8_t(0x10 + i);
+  for (uint32_t off = 0; off < 8; ++off) {
+    g[4].sd[0] = 0x2000 + off;
+    // lwr t0, 0(a0); lwl t0, 3(a0) loads an unaligned word.
+    t.run1(enc::I(0x26, 4, 8, 0));
+    t.run1(enc::I(0x22, 4, 8, 3));
+    uint32_t want;
+    std::memcpy(&want, &t.ram[0x2000 + off], 4);
+    CHECK(g[8].sd[0] == int64_t(int32_t(want)));
+    // ldr t1, 0(a0); ldl t1, 7(a0) loads an unaligned doubleword.
+    t.run1(enc::I(0x1B, 4, 9, 0));
+    t.run1(enc::I(0x1A, 4, 9, 7));
+    uint64_t want64;
+    std::memcpy(&want64, &t.ram[0x2000 + off], 8);
+    CHECK(g[9].ud[0] == want64);
+  }
+  for (uint32_t off = 0; off < 8; ++off) {
+    std::memset(&t.ram[0x3000], 0xEE, 32);
+    g[4].sd[0] = 0x3000 + off;
+    g[8].ud[0] = 0xA1A2A3A4u;
+    g[9].ud[0] = 0xB1B2B3B4B5B6B7B8ull;
+    t.run1(enc::I(0x2E, 4, 8, 0));   // swr
+    t.run1(enc::I(0x2A, 4, 8, 3));   // swl
+    uint32_t got;
+    std::memcpy(&got, &t.ram[0x3000 + off], 4);
+    CHECK(got == 0xA1A2A3A4u);
+    CHECK(off == 0 || t.ram[0x3000 + off - 1] == 0xEE);
+    CHECK(t.ram[0x3000 + off + 4] == 0xEE);
+    t.run1(enc::I(0x2D, 4, 9, 0));   // sdr
+    t.run1(enc::I(0x2C, 4, 9, 7));   // sdl
+    uint64_t got64;
+    std::memcpy(&got64, &t.ram[0x3000 + off], 8);
+    CHECK(got64 == 0xB1B2B3B4B5B6B7B8ull);
+    CHECK(t.ram[0x3000 + off + 8] == 0xEE);
+  }
+}
+
+static void test_semantics_mmi() {
+  TestCpu t;
+  auto& g = t.c.gpr;
+  g[4].uw[0] = 1; g[4].uw[1] = 2; g[4].uw[2] = 3; g[4].uw[3] = 4;
+  g[5].uw[0] = 5; g[5].uw[1] = 6; g[5].uw[2] = 7; g[5].uw[3] = 0xFFFFFFFF;
+  t.run1(enc::MMI(4, 5, 6, 0x12, 0x08));  // pextlw a2, a0, a1
+  CHECK(g[6].uw[0] == 5 && g[6].uw[1] == 1 && g[6].uw[2] == 6 && g[6].uw[3] == 2);
+  t.run1(enc::MMI(4, 5, 7, 0x0E, 0x09));  // pcpyld a3, a0, a1
+  CHECK(g[7].ud[0] == g[5].ud[0] && g[7].ud[1] == g[4].ud[0]);
+  t.run1(enc::MMI(4, 5, 8, 0x10, 0x28));  // padduw: saturates
+  CHECK(g[8].uw[0] == 6 && g[8].uw[3] == 0xFFFFFFFF);
+  // qfsrv with SA = 4 bytes: {a0 (high), a1 (low)} >> 32.
+  t.c.sa = 32;
+  t.run1(enc::MMI(4, 5, 10, 0x1B, 0x28));  // qfsrv t2, a0, a1
+  CHECK(g[10].uw[0] == 6 && g[10].uw[1] == 7 && g[10].uw[2] == 0xFFFFFFFF && g[10].uw[3] == 1);
+  g[11].sd[0] = 3;
+  t.run1(enc::I(0x01, 11, 0x18, 1));  // mtsab a3, 1  -> ((3 ^ 1) & 15) * 8
+  CHECK(t.c.sa == 16);
+}
+
+static void test_semantics_fpu() {
+  TestCpu t;
+  auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+  t.c.fpr[1] = bits(1.0f);
+  t.c.fpr[2] = 0;
+  t.run1(enc::COP1S(2, 1, 3, 0x03));  // div.s f3, f1, f2
+  CHECK(t.c.fpr[3] == 0x7F7FFFFFu);
+  t.c.fpr[1] = 0x7F7FFFFFu;
+  t.run1(enc::COP1S(1, 1, 4, 0x00));  // add.s f4, f1, f1 overflows to +FLT_MAX
+  CHECK(t.c.fpr[4] == 0x7F7FFFFFu);
+  t.c.fpr[5] = 0x00000001u;  // denormal reads as zero
+  t.c.fpr[6] = bits(2.0f);
+  t.run1(enc::COP1S(6, 5, 7, 0x02));  // mul.s
+  CHECK(t.c.fpr[7] == 0);
+  t.c.fpr[8] = bits(-2.5f);
+  t.run1(enc::COP1S(0, 8, 9, 0x24));  // cvt.w.s truncates
+  CHECK(int32_t(t.c.fpr[9]) == -2);
+}
+
+static void test_interpreter() {
+  TestCpu t;
+  using namespace enc;
+  // sum = 0; for (i = 10; i != 0; --i) sum += i;   then call a leaf that adds 100.
+  t.load(0x100000, {
+      ADDU(8, 31, 0),         // t0 = ra
+      ADDIU(2, 0, 0),         // v0 = 0
+      ADDIU(4, 0, 10),        // a0 = 10
+      ADDU(2, 2, 4),          // loop: v0 += a0
+      ADDIU(4, 4, -1),        //       a0 -= 1
+      BNE(4, 0, -3),          //       bne a0, zero, loop
+      NOP,
+      BEQL(0, 4, 2),          // taken (a0 == 0): delay slot runs
+      ADDIU(2, 2, 1000),
+      NOP,
+      BEQL(2, 0, 2),          // not taken: delay slot nullified
+      ADDIU(2, 2, 5000),
+      JAL(0x100100),
+      NOP,
+      JR(8),                  // return through the saved ra
+      NOP,
+  });
+  // Leaf at 0x100100: v0 += 100 in the delay slot of the return.
+  t.load(0x100100, {JR(31), ADDIU(2, 2, 100)});
+  const RunResult r = interpret_call(t.c, 0x100000, 1000);
+  CHECK(r.reason == StopReason::Returned);
+  CHECK(t.c.gpr[2].sd[0] == 55 + 1000 + 100);
+  CHECK(interpret_call(t.c, 0x10000C, 3).reason == StopReason::StepLimit);
+}
+
 int main() {
   test_sha1();
   test_disasm();
   test_all_ops_reachable();
   test_iso();
   test_mwo3();
+  test_semantics_integer();
+  test_semantics_unaligned();
+  test_semantics_mmi();
+  test_semantics_fpu();
+  test_interpreter();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -971,6 +971,70 @@ BALLAS_OP(CTC2) { vu_ctrl_write(c, RD(w), rt32(c, w)); }
 BALLAS_OP(LQC2) { if (FT(w)) mem::read128(c, ea(c, w), c.vf[FT(w)]); }
 BALLAS_OP(SQC2) { mem::write128(c, ea(c, w), c.vf[FT(w)]); }
 
+// ---------------------------------------------------------------------------
+// Not implemented yet (not used by the supported game). They report through
+// Hooks::unimplemented so a missing op is never silently ignored.
+// ---------------------------------------------------------------------------
+#define BALLAS_UNIMPL(name) BALLAS_OP(name) { unimpl(c, w, pc); }
+BALLAS_UNIMPL(PDIVBW)
+BALLAS_UNIMPL(PDIVUW)
+BALLAS_UNIMPL(PDIVW)
+BALLAS_UNIMPL(PHMADH)
+BALLAS_UNIMPL(PHMSBH)
+BALLAS_UNIMPL(PMADDH)
+BALLAS_UNIMPL(PMADDUW)
+BALLAS_UNIMPL(PMADDW)
+BALLAS_UNIMPL(PMFHL_LH)
+BALLAS_UNIMPL(PMFHL_SH)
+BALLAS_UNIMPL(PMFHL_SLW)
+BALLAS_UNIMPL(PMSUBH)
+BALLAS_UNIMPL(PMSUBW)
+BALLAS_UNIMPL(PMULTH)
+BALLAS_UNIMPL(INVALID)
+
+// Control-flow ops are executed by the caller (interpreter or generated code),
+// never through op_*; reaching one of these means a caller bug.
+BALLAS_UNIMPL(J) BALLAS_UNIMPL(JAL) BALLAS_UNIMPL(JR) BALLAS_UNIMPL(JALR) BALLAS_UNIMPL(ERET)
+BALLAS_UNIMPL(BEQ) BALLAS_UNIMPL(BEQL) BALLAS_UNIMPL(BNE) BALLAS_UNIMPL(BNEL)
+BALLAS_UNIMPL(BLEZ) BALLAS_UNIMPL(BLEZL) BALLAS_UNIMPL(BGTZ) BALLAS_UNIMPL(BGTZL)
+BALLAS_UNIMPL(BLTZ) BALLAS_UNIMPL(BLTZL) BALLAS_UNIMPL(BLTZAL) BALLAS_UNIMPL(BLTZALL)
+BALLAS_UNIMPL(BGEZ) BALLAS_UNIMPL(BGEZL) BALLAS_UNIMPL(BGEZAL) BALLAS_UNIMPL(BGEZALL)
+BALLAS_UNIMPL(BC0F) BALLAS_UNIMPL(BC0FL) BALLAS_UNIMPL(BC0T) BALLAS_UNIMPL(BC0TL)
+BALLAS_UNIMPL(BC1F) BALLAS_UNIMPL(BC1FL) BALLAS_UNIMPL(BC1T) BALLAS_UNIMPL(BC1TL)
+BALLAS_UNIMPL(BC2F) BALLAS_UNIMPL(BC2FL) BALLAS_UNIMPL(BC2T) BALLAS_UNIMPL(BC2TL)
+#undef BALLAS_UNIMPL
+
+// Condition of a conditional branch; true for anything else.
+inline bool branch_taken(Context& c, r5900::Op op, uint32_t w) {
+  using r5900::Op;
+  switch (op) {
+    case Op::BEQ: case Op::BEQL: return br_BEQ(c, w);
+    case Op::BNE: case Op::BNEL: return br_BNE(c, w);
+    case Op::BLEZ: case Op::BLEZL: return br_BLEZ(c, w);
+    case Op::BGTZ: case Op::BGTZL: return br_BGTZ(c, w);
+    case Op::BLTZ: case Op::BLTZL: case Op::BLTZAL: case Op::BLTZALL: return br_BLTZ(c, w);
+    case Op::BGEZ: case Op::BGEZL: case Op::BGEZAL: case Op::BGEZALL: return br_BGEZ(c, w);
+    case Op::BC0F: case Op::BC0FL: return br_BC0F(c, w);
+    case Op::BC0T: case Op::BC0TL: return br_BC0T(c, w);
+    case Op::BC1F: case Op::BC1FL: return br_BC1F(c, w);
+    case Op::BC1T: case Op::BC1TL: return br_BC1T(c, w);
+    case Op::BC2F: case Op::BC2FL: return br_BC2F(c, w);
+    case Op::BC2T: case Op::BC2TL: return br_BC2T(c, w);
+    default: return true;
+  }
+}
+
+// Executes one non-control instruction.
+inline void execute(Context& c, r5900::Op op, uint32_t w, uint32_t pc) {
+  switch (op) {
+#define X(ID, MN, FMT, FLAGS) \
+    case r5900::Op::ID: op_##ID(c, w, pc); return;
+#include "r5900/ops.inc"
+#undef X
+    default: unimpl(c, w, pc); return;
+  }
+}
+
 #undef BALLAS_OP
 
 }  // namespace ballas::sem
