@@ -1,6 +1,6 @@
 # ProjectBallas
 
-Static recompilation of **GTA San Andreas for PlayStation 2** into a native executable (Linux first, with a Vulkan renderer; Windows later). Academic project.
+Static recompilation of **GTA San Andreas for PlayStation 2** into a native executable (Linux first, with a Vulkan renderer; Windows later).
 
 ## Legal notice
 
