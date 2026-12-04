@@ -129,6 +129,8 @@ class Kernel : public Hooks {
 
   // Time and interrupts.
   void poll_events(bool idle);
+  bool interrupts_enabled() const;
+  void deliver_pending();
   void raise_intc(int cause);
   void raise_dmac(int channel);
   void run_handler(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2);
@@ -192,6 +194,10 @@ class Kernel : public Hooks {
   // GIF transfers complete instantly, but some code waits for the FIFO to
   // fill after starting one: GIF_STAT reports data for a few reads.
   uint32_t gif_fifo_reads_ = 0;
+  // DMAC completions raised while a handler runs (handlers chain transfers),
+  // delivered once it returns.
+  uint32_t dmac_pending_ = 0;
+  uint32_t intc_pending_ = 0;
   // The clock stops while a handler runs: handlers are far slower here than
   // on hardware, and they program compare values only a few ticks ahead.
   uint64_t handler_cycles_ = 0;

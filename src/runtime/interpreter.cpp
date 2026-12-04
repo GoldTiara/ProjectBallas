@@ -10,10 +10,6 @@ namespace ballas {
 
 using r5900::Op;
 
-namespace {
-constexpr uint32_t kPollInterval = 8192;  // instructions between Hooks::poll calls
-}
-
 int interpret_step(Context& c) {
   const uint32_t pc = c.pc;
   const uint32_t w = mem::read<uint32_t>(c, pc);
@@ -69,12 +65,11 @@ int interpret_step(Context& c) {
 
 RunResult interpret(Context& c, uint32_t stop_pc, uint64_t max_steps) {
   uint64_t steps = 0;
-  uint32_t until_poll = kPollInterval;
   while (c.pc != stop_pc) {
     if (steps >= max_steps) return {StopReason::StepLimit, steps};
     steps += uint64_t(interpret_step(c));
-    if (--until_poll == 0) {
-      until_poll = kPollInterval;
+    if (--c.poll_countdown == 0) {
+      c.poll_countdown = rt::kPollInterval;
       const uint32_t pc = c.pc;  // pc is not part of the saved thread state
       c.hooks->poll(c);
       c.pc = pc;

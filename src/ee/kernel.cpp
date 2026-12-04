@@ -236,7 +236,11 @@ void Kernel::reschedule() {
       return;
     }
     // Every thread is waiting: let time pass until an interrupt wakes one.
+    // The idle loop runs with interrupts enabled whatever the last thread had.
+    const uint32_t status = c_.cop0[12];
+    c_.cop0[12] = kThreadStatus;
     poll_events(true);
+    c_.cop0[12] = status;
   }
 }
 
@@ -261,6 +265,21 @@ void Kernel::dump_threads() const {
     if (t->wait == WaitKind::Sema) std::fprintf(stderr, " %d", t->wait_id);
     std::fprintf(stderr, " pc=%08x ra=%08x\n", id == current_ ? c_.pc : t->regs.gpr[31].uw[0] /* saved */,
                  id == current_ ? c_.gpr[31].uw[0] : t->regs.gpr[31].uw[0]);
+    // Likely return addresses on the stack (words that point into code
+    // right after a jal), as a rough backtrace.
+    const uint32_t sp = id == current_ ? c_.gpr[SP].uw[0] : t->regs.gpr[SP].uw[0];
+    std::fprintf(stderr, "[kernel]   stack:");
+    int shown = 0;
+    for (uint32_t a = sp; a < sp + 0x800 && shown < 12; a += 4) {
+      if (!mem::host_ptr(c_, a)) break;
+      const uint32_t v = mem::read<uint32_t>(c_, a);
+      if (v < 0x00100008 || v >= 0x008A6000 || (v & 3)) continue;
+      const uint32_t call = mem::read<uint32_t>(c_, v - 8);
+      if ((call >> 26) != 3 && (call & 0xFC00003F) != 9) continue;  // jal / jalr
+      std::fprintf(stderr, " %08x", v);
+      ++shown;
+    }
+    std::fprintf(stderr, "\n");
   }
   for (const auto& [id, s] : semas_)
     std::fprintf(stderr, "[kernel] sema %d count %d/%d waiters %zu\n", id, s.count, s.max_count, s.waiters.size());
@@ -409,6 +428,7 @@ void Kernel::poll_events(bool idle) {
     raise_intc(kIntcVblankEnd);
   }
   poll_timers(now_cycles());
+  deliver_pending();
   // SIF packets from the virtual IOP arrive as SIF0 (DMAC channel 5) completions.
   // They are delivered at the end of the syscall that sent the request, since
   // libsif may busy-wait on their effects without making another syscall.
@@ -424,8 +444,33 @@ void Kernel::poll_events(bool idle) {
   }
 }
 
+bool Kernel::interrupts_enabled() const {
+  // Interrupts reach the guest only between instructions of thread code that
+  // has them enabled (Status.EIE and IE); otherwise they stay pending, as the
+  // INTC/DMAC status bits do on hardware.
+  return !in_interrupt_ && (c_.cop0[12] & 0x10001u) == 0x10001u;
+}
+
+void Kernel::deliver_pending() {
+  while (interrupts_enabled() && (intc_pending_ || dmac_pending_)) {
+    if (intc_pending_) {
+      const int cause = __builtin_ctz(intc_pending_);
+      intc_pending_ &= intc_pending_ - 1;
+      raise_intc(cause);
+    } else {
+      const int ch = __builtin_ctz(dmac_pending_);
+      dmac_pending_ &= dmac_pending_ - 1;
+      raise_dmac(ch);
+    }
+  }
+}
+
 void Kernel::raise_intc(int cause) {
   if (!(intc_mask_ & (1u << cause))) return;
+  if (!interrupts_enabled()) {
+    intc_pending_ |= 1u << cause;
+    return;
+  }
   for (const Handler& h : std::vector<Handler>(intc_handlers_)) {
     if (h.cause != cause || !h.enabled) continue;
     ++stats_.interrupts;
@@ -435,6 +480,10 @@ void Kernel::raise_intc(int cause) {
 
 void Kernel::raise_dmac(int channel) {
   if (!(dmac_mask_ & (1u << channel))) return;
+  if (!interrupts_enabled()) {
+    dmac_pending_ |= 1u << channel;
+    return;
+  }
   for (const Handler& h : std::vector<Handler>(dmac_handlers_)) {
     if (h.cause != channel || !h.enabled) continue;
     ++stats_.interrupts;
@@ -1033,7 +1082,7 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
       gs_csr_ |= 0x2;  // the GS reports FINISH once a path 3 transfer ends
       gif_fifo_reads_ = 4;
     }
-    if (!in_interrupt_) raise_dmac(ch);
+    raise_dmac(ch);
     return;
   }
   hw_regs_[reg] = value;

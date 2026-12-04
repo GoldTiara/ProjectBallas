@@ -68,6 +68,7 @@ struct Context {
   uint32_t cop0[32];
 
   uint32_t pc = 0;  // only meaningful at dispatch boundaries
+  uint32_t poll_countdown = 8192;  // steps/backward branches until Hooks::poll
 
   uint8_t* rdram = nullptr;    // 32 MB
   uint8_t* scratch = nullptr;  // 16 KB

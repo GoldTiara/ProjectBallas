@@ -358,6 +358,12 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
     };
   };
   sif.add_server(0x80000701, "sdrdrv", silent("sdrdrv"));
+  // Second server of the game's audio driver. fn 0 is its init and must
+  // report success (nonzero).
+  sif.add_server(0x65686580, "game audio 2", [other = silent("game audio 2")](Call& c) -> Bytes {
+    if (c.function == 0) return words({1, 0, 0, 0});
+    return other(c);
+  });
   // The game's own IOP audio driver also streams disc data for the EE.
   //   fn 1 (channel, ee_dest, lsn, sectors): start a read; nonzero = accepted
   //   fn 2 (channel): last error, 0 = none

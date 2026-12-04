@@ -56,6 +56,16 @@ void add_override(uint32_t overlay_id, uint32_t addr, Override fn);
 const Override* find_override(Context& c, uint32_t addr);
 bool has_overrides();
 
+// Called by generated code on backward branches: every few thousand of them
+// it gives the host a chance to deliver interrupts and switch threads.
+constexpr uint32_t kPollInterval = 8192;
+inline void backedge(Context& c) {
+  if (--c.poll_countdown == 0) {
+    c.poll_countdown = kPollInterval;
+    c.hooks->poll(c);
+  }
+}
+
 // Statistics for diagnostics.
 struct Stats {
   uint64_t direct = 0;       // call() resolved to recompiled code

@@ -132,7 +132,8 @@ class Generator {
     (void)f;
     const uint32_t pc = in.pc;
     auto jump = [&](uint32_t target) -> std::string {
-      if (in_fn(target)) return "goto " + label(target) + ";";
+      // Backward branches poll, so loops without syscalls still see time pass.
+      if (in_fn(target)) return std::string(target <= pc ? "rt::backedge(c); " : "") + "goto " + label(target) + ";";
       return call_expr(m, target) + " return;";  // tail call
     };
     std::string o = "  {\n";
