@@ -9,6 +9,7 @@
 #include "r5900/semantics.h"
 #include "runtime/dispatch.h"
 #include "runtime/memory.h"
+#include "vu/vu0_micro.h"
 
 namespace ballas::ee {
 
@@ -530,6 +531,10 @@ void Kernel::syscall(Context& c, uint32_t pc) {
   }
 }
 
+void Kernel::vu0_callms(Context&, uint32_t addr) {
+  vu::vu0_run(c_, addr);
+}
+
 void Kernel::poll(Context&) {
   if (in_interrupt_) return;
   poll_events(false);
@@ -977,6 +982,9 @@ constexpr uint32_t kGsCsr = 0x12001000;
 constexpr uint32_t kGifMode = 0x10003010;
 constexpr uint32_t kGifStat = 0x10003020;
 constexpr uint32_t kVif1Fifo = 0x10005000;
+constexpr uint32_t kVif0Fifo = 0x10004000;
+constexpr uint32_t kVu0Micro = 0x11000000;  // 4 KB, EE-mapped
+constexpr uint32_t kVu0Data = 0x11004000;   // 4 KB, EE-mapped
 
 // Payload size in words of an UNPACK VIFcode.
 uint32_t unpack_words(uint32_t code, uint32_t cl, uint32_t wl) {
@@ -989,6 +997,119 @@ uint32_t unpack_words(uint32_t code, uint32_t cl, uint32_t wl) {
   return (elements * bits + 31) / 32;
 }
 }  // namespace
+
+uint32_t Kernel::dma_qword_addr(uint32_t addr) const {
+  // Bit 31 selects the scratchpad.
+  return (addr & 0x80000000u) ? 0x70000000u | (addr & 0x3FF0) : addr & 0x01FFFFF0u;
+}
+
+template <typename Sink>
+uint64_t Kernel::dma_walk(uint32_t base, uint32_t chcr, Sink sink, bool whole_tag) {
+  uint64_t moved = 0;
+  auto data = [&](uint32_t addr, uint32_t qwc) {
+    for (uint32_t i = 0; i < qwc; ++i) {
+      uint32_t q[4];
+      const uint32_t a = dma_qword_addr(addr) + i * 16;
+      for (int k = 0; k < 4; ++k) q[k] = mem::read<uint32_t>(c_, a + uint32_t(k) * 4);
+      sink(q, 4);
+    }
+    moved += qwc;
+  };
+  const uint32_t mode = (chcr >> 2) & 3;
+  if (mode == 0) {  // normal
+    data(uint32_t(hw_regs_[base + 0x10]), uint32_t(hw_regs_[base + 0x20]) & 0xFFFF);
+    return moved;
+  }
+  if (mode != 1) {
+    std::fprintf(stderr, "[dma] channel at %08x: mode %u not supported\n", base, mode);
+    return 0;
+  }
+  const bool tte = (chcr >> 6) & 1, tie = (chcr >> 7) & 1;
+  // Normal-mode data left in QWC is sent before the first tag.
+  if (uint32_t qwc = uint32_t(hw_regs_[base + 0x20]) & 0xFFFF) data(uint32_t(hw_regs_[base + 0x10]), qwc);
+  uint32_t tadr = uint32_t(hw_regs_[base + 0x30]);
+  uint32_t asr[2];
+  int asp = 0;
+  for (int guard = 0; guard < 1 << 20; ++guard) {
+    const uint32_t ta = dma_qword_addr(tadr);
+    uint32_t tag[4];
+    for (int k = 0; k < 4; ++k) tag[k] = mem::read<uint32_t>(c_, ta + uint32_t(k) * 4);
+    const uint32_t qwc = tag[0] & 0xFFFF, id = (tag[0] >> 28) & 7, addr = tag[1];
+    const bool irq = tag[0] >> 31;
+    if (tte) {
+      if (whole_tag) sink(tag, 4);  // the scratchpad takes the whole tag
+      else sink(tag + 2, 2);        // the VIF takes the upper half
+    }
+    bool end = false;
+    switch (id) {
+      case 0: data(addr, qwc); end = true; break;                        // refe
+      case 1: data(tadr + 16, qwc); tadr = tadr + 16 + qwc * 16; break;  // cnt
+      case 2: data(tadr + 16, qwc); tadr = addr; break;                  // next
+      case 3: case 4: data(addr, qwc); tadr += 16; break;                // ref/refs
+      case 5:                                                            // call
+        data(tadr + 16, qwc);
+        if (asp < 2) asr[asp++] = tadr + 16 + qwc * 16;
+        tadr = addr;
+        break;
+      case 6:  // ret
+        data(tadr + 16, qwc);
+        if (asp > 0) tadr = asr[--asp];
+        else end = true;
+        break;
+      default: data(tadr + 16, qwc); end = true; break;  // end
+    }
+    if (end || (irq && tie)) break;
+  }
+  hw_regs_[base + 0x30] = tadr;
+  return moved;
+}
+
+// Scratchpad DMA. SADR (base + 0x80) is the scratchpad offset; MADR and the
+// tags address main memory. Channel 9 (to SPR) walks a source chain like the
+// VIF channels; channel 8 (from SPR) reads destination-chain tags from the
+// scratchpad stream itself.
+void Kernel::dma_spr(int ch, uint32_t base, uint32_t chcr) {
+  uint32_t sadr = uint32_t(hw_regs_[base + 0x80]) & 0x3FF0;
+  if (ch == 9) {
+    dma_walk(base, chcr, [&](const uint32_t* words, int n) {
+      std::memcpy(c_.scratch + sadr, words, size_t(n) * 4);
+      sadr = (sadr + uint32_t(n) * 4) & 0x3FFF;
+    }, true);
+    hw_regs_[base + 0x80] = sadr;
+    return;
+  }
+  auto copy_out = [&](uint32_t madr, uint32_t qwc) {
+    for (uint32_t i = 0; i < qwc; ++i) {
+      const uint32_t a = dma_qword_addr(madr) + i * 16;
+      for (int k = 0; k < 4; ++k) {
+        uint32_t w;
+        std::memcpy(&w, c_.scratch + ((sadr + uint32_t(k) * 4) & 0x3FFF), 4);
+        mem::write<uint32_t>(c_, a + uint32_t(k) * 4, w);
+      }
+      sadr = (sadr + 16) & 0x3FF0;
+    }
+  };
+  const uint32_t mode = (chcr >> 2) & 3;
+  uint32_t madr = uint32_t(hw_regs_[base + 0x10]);
+  if (uint32_t qwc = uint32_t(hw_regs_[base + 0x20]) & 0xFFFF) {
+    copy_out(madr, qwc);
+    madr += qwc * 16;
+  }
+  if (mode == 1) {
+    for (int guard = 0; guard < 1 << 16; ++guard) {
+      uint32_t tag[4];
+      std::memcpy(tag, c_.scratch + sadr, 16);
+      sadr = (sadr + 16) & 0x3FF0;
+      const uint32_t qwc = tag[0] & 0xFFFF, id = (tag[0] >> 28) & 7;
+      madr = tag[1];
+      copy_out(madr, qwc);
+      madr += qwc * 16;
+      if (id == 7 || ((tag[0] >> 31) && ((chcr >> 7) & 1))) break;  // end, or IRQ with TIE
+    }
+  }
+  hw_regs_[base + 0x10] = madr;
+  hw_regs_[base + 0x80] = sadr;
+}
 
 void Kernel::vif1_fifo_word(uint32_t w) {
   if (vif1_skip_) {
@@ -1027,6 +1148,12 @@ uint64_t Kernel::mmio_read(Context&, uint32_t phys, int bytes) {
   const uint32_t reg = bytes == 8 ? phys & ~7u : phys & ~3u;
   if (reg >= 0x10000000 && reg < 0x10002000) return timer_read(reg);
   if (reg == kGifStat) return gif_stat();
+  if ((phys & ~0xFFFu) == kVu0Micro || (phys & ~0xFFFu) == kVu0Data) {
+    const uint8_t* mem = (phys & ~0xFFFu) == kVu0Micro ? c_.vu0_micro : c_.vu0_mem;
+    uint64_t v = 0;
+    std::memcpy(&v, mem + (phys & 0xFFF), size_t(bytes));
+    return v;
+  }
   if (reg == kGsCsr) {
     // Code that polls CSR (waiting for a field or VSINT) makes no syscalls,
     // so time has to advance here.
@@ -1046,6 +1173,16 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
 
   if (reg >= 0x10000000 && reg < 0x10002000) {
     timer_write(reg, uint32_t(value));
+    return;
+  }
+  if ((phys & ~0xFFFu) == kVu0Micro || (phys & ~0xFFFu) == kVu0Data) {
+    uint8_t* mem = (phys & ~0xFFFu) == kVu0Micro ? c_.vu0_micro : c_.vu0_mem;
+    std::memcpy(mem + (phys & 0xFFF), &value, size_t(bytes));
+    return;
+  }
+  if ((reg & ~0xFu) == kVif0Fifo) {
+    vif0_.write_word(uint32_t(value));
+    if (bytes == 8) vif0_.write_word(uint32_t(value >> 32));
     return;
   }
   if ((reg & ~0xFu) == kVif1Fifo) {
@@ -1076,6 +1213,13 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     // completes immediately: STR clears, QWC drains, the channel's D_STAT bit
     // is set and its handlers run.
     ++stats_.dma_transfers;
+    if (ch == 0) {
+      // VIF0 is modelled: feed it the transfer.
+      dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
+        for (int i = 0; i < n; ++i) vif0_.write_word(words[i]);
+      });
+    }
+    if (ch == 8 || ch == 9) dma_spr(ch, reg, uint32_t(value));
     hw_regs_[reg] = value & ~0x100ull;
     hw_regs_[reg + 0x20] = 0;
     hw_regs_[kDStat] |= 1u << ch;

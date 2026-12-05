@@ -116,7 +116,7 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
   sif.add_server(0x80000595, "cdvdfsv ncmd", [cd](Call& c) -> Bytes {
     switch (c.function) {
       case 0x01: case 0x03: {  // Read / DvdRead(lsn, count, dest, mode)
-        const uint32_t lsn = arg32(c, 0), count = arg32(c, 1), dest = arg32(c, 2) & 0x1FFFFFFF;
+        const uint32_t lsn = arg32(c, 0), count = arg32(c, 1), dest = mem::phys_addr(arg32(c, 2));
         if (cd->trace) std::fprintf(stderr, "[cdvd] read lsn %u count %u -> %08x\n", lsn, count, dest);
         cd->read_to_ee(lsn, count, dest);
         return words({0});
@@ -141,7 +141,7 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
         switch (cmd) {
           case 1: cd->stream_pos = sector; cd->streaming = true; return words({1});   // start
           case 2:                                                                        // read
-            cd->read_to_ee(cd->stream_pos, count, dest & 0x1FFFFFFF);
+            cd->read_to_ee(cd->stream_pos, count, mem::phys_addr(dest));
             cd->stream_pos += count;
             return words({count});
           case 3: cd->streaming = false; return words({1});        // stop

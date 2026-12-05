@@ -16,10 +16,17 @@
 
 namespace ballas::mem {
 
+// Physical address of a virtual one. The 0x2/0x3 segments are RDRAM mirrors
+// (uncached and uncached accelerated): masking 0x3xxxxxxx with 0x1FFFFFFF
+// alone would land in the hardware register range.
+inline uint32_t phys_addr(uint32_t addr) {
+  return (addr >> 28) == 3 ? addr & 0x0FFFFFFFu : addr & 0x1FFFFFFFu;
+}
+
 // Returns a host pointer for a fast-path access, or nullptr for MMIO.
 inline uint8_t* host_ptr(Context& c, uint32_t addr) {
   if ((addr & 0xFFFFC000u) == 0x70000000u) return c.scratch + (addr & (kScratchSize - 1));
-  const uint32_t phys = addr & 0x1FFFFFFFu;
+  const uint32_t phys = phys_addr(addr);
   if (phys < kRdramSize) return c.rdram + phys;
   return nullptr;
 }
@@ -31,7 +38,7 @@ inline T read(Context& c, uint32_t addr) {
     std::memcpy(&v, p, sizeof(T));
     return v;
   }
-  return static_cast<T>(c.hooks->mmio_read(c, addr & 0x1FFFFFFFu, int(sizeof(T))));
+  return static_cast<T>(c.hooks->mmio_read(c, phys_addr(addr), int(sizeof(T))));
 }
 
 template <typename T>
@@ -40,7 +47,7 @@ inline void write(Context& c, uint32_t addr, T v) {
     std::memcpy(p, &v, sizeof(T));
     return;
   }
-  c.hooks->mmio_write(c, addr & 0x1FFFFFFFu, static_cast<uint64_t>(v), int(sizeof(T)));
+  c.hooks->mmio_write(c, phys_addr(addr), static_cast<uint64_t>(v), int(sizeof(T)));
 }
 
 inline void read128(Context& c, uint32_t addr, Reg128& out) {
@@ -49,7 +56,7 @@ inline void read128(Context& c, uint32_t addr, Reg128& out) {
     std::memcpy(&out, p, 16);
     return;
   }
-  c.hooks->mmio_read128(c, addr & 0x1FFFFFFFu, out);
+  c.hooks->mmio_read128(c, phys_addr(addr), out);
 }
 
 inline void write128(Context& c, uint32_t addr, const Reg128& v) {
@@ -58,7 +65,7 @@ inline void write128(Context& c, uint32_t addr, const Reg128& v) {
     std::memcpy(p, &v, 16);
     return;
   }
-  c.hooks->mmio_write128(c, addr & 0x1FFFFFFFu, v);
+  c.hooks->mmio_write128(c, phys_addr(addr), v);
 }
 
 }  // namespace ballas::mem

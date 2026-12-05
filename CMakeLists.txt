@@ -28,6 +28,8 @@ add_library(ballas_core STATIC
   src/r5900/disasm.cpp
   src/game/disc.cpp
   src/game/patches.cpp
+  src/vu/vif0.cpp
+  src/vu/vu0_micro.cpp
   src/analysis/analyzer.cpp
   src/runtime/hooks.cpp
   src/runtime/interpreter.cpp

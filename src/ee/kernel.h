@@ -23,6 +23,7 @@
 #include "ee/sif.h"
 #include "host/fiber.h"
 #include "runtime/context.h"
+#include "vu/vif0.h"
 
 namespace ballas::ee {
 
@@ -100,6 +101,7 @@ class Kernel : public Hooks {
   void mmio_write(Context& c, uint32_t phys, uint64_t value, int bytes) override;
   void breakpoint(Context& c, uint32_t pc, uint32_t code) override;
   void poll(Context& c) override;
+  void vu0_callms(Context& c, uint32_t addr) override;
 
   // Statistics shown at exit.
   struct Stats {
@@ -152,6 +154,13 @@ class Kernel : public Hooks {
   void vif1_fifo_word(uint32_t w);
   uint32_t gif_stat();
 
+  // Walks a DMA transfer (normal or source chain) and hands the data to
+  // sink(words, count): whole quadwords, or tag halves when TTE is set. Returns the number of quadwords moved.
+  template <typename Sink>
+  uint64_t dma_walk(uint32_t base, uint32_t chcr, Sink sink, bool whole_tag = false);
+  void dma_spr(int ch, uint32_t base, uint32_t chcr);  // scratchpad channels 8/9
+  uint32_t dma_qword_addr(uint32_t addr) const;
+
   // Syscalls.
   int64_t dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t t0);
   int create_thread(uint32_t param);
@@ -186,6 +195,7 @@ class Kernel : public Hooks {
   uint32_t intc_mask_ = 0, dmac_mask_ = 0;
 
   EeTimer timers_[4];
+  vu::Vif0 vif0_{c_};
 
   uint32_t vif1_skip_ = 0;        // payload words left of the current VIFcode
   uint32_t vif1_cl_ = 1, vif1_wl_ = 1;

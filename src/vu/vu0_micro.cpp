@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "vu/vu0_micro.h"
+
+#include <cstdio>
+#include <cstring>
+
+#include "r5900/disasm.h"
+#include "r5900/semantics.h"
+
+namespace ballas::vu {
+
+namespace {
+
+// Macro-mode (COP2) encoding of a micro instruction that shares its layout:
+// every upper instruction, and the lower instructions of the 0x40 group.
+constexpr uint32_t kCop2Co = 0x4A000000u;
+
+constexpr uint32_t kMicroMask = 0xFFF;  // 4 KB of micro memory
+constexpr uint32_t kDataMask = 0xFFF;   // 4 KB of data memory
+constexpr uint64_t kMaxPairs = 1u << 24;  // guard against runaway programs
+
+uint32_t fs_(uint32_t w) { return (w >> 11) & 31; }
+uint32_t ft_(uint32_t w) { return (w >> 16) & 31; }
+uint32_t dest_(uint32_t w) { return (w >> 21) & 15; }
+bool lane(uint32_t dest, int i) { return (dest >> (3 - i)) & 1; }  // x is bit 3
+int32_t imm11(uint32_t w) { return int32_t(w << 21) >> 21; }
+uint32_t imm15(uint32_t w) { return ((w >> 10) & 0x7800) | (w & 0x7FF); }
+uint32_t imm12(uint32_t w) { return ((w >> 10) & 0x800) | (w & 0x7FF); }
+
+uint16_t vi(const Context& c, uint32_t r) { return c.vi[r & 15]; }
+void set_vi(Context& c, uint32_t r, uint32_t v) {
+  if (r & 15) c.vi[r & 15] = uint16_t(v);
+}
+
+uint8_t* qword(Context& c, uint32_t qaddr) { return c.vu0_mem + ((qaddr * 16) & kDataMask); }
+
+void run_macro(Context& c, uint32_t w, uint32_t pc) {
+  const uint32_t m = kCop2Co | (w & 0x01FFFFFFu);
+  const r5900::Insn in = r5900::decode(m, pc);
+  sem::execute(c, in.op, m, pc);
+}
+
+// MAC flags (Z in bits 0-3, S in 4-7; x is the highest bit of each group)
+// and the matching status bits, from the lanes an instruction wrote.
+void update_flags(Context& c, const Reg128& r, uint32_t dest) {
+  uint32_t mac = 0;
+  for (int i = 0; i < 4; ++i) {
+    if (!lane(dest, i)) continue;
+    const uint32_t bit = 3 - i;
+    if ((r.uw[i] & 0x7FFFFFFF) == 0) mac |= 1u << bit;
+    if (r.uw[i] & 0x80000000u) mac |= 1u << (bit + 4);
+  }
+  c.vmac = mac;
+  uint32_t st = c.vstatus & 0xFF0;  // keep sticky and divide flags
+  if (mac & 0x0F) st |= 0x01 | 0x40;
+  if (mac & 0xF0) st |= 0x02 | 0x80;
+  c.vstatus = st;
+}
+
+// Upper instruction. Returns the VF register it writes (0 if none).
+uint32_t upper_dest(uint32_t w) {
+  const uint32_t funct = w & 0x3F;
+  if (funct < 0x3C) return (w >> 6) & 31;  // fd
+  const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
+  switch (op) {
+    case 0x10: case 0x11: case 0x12: case 0x13:  // ITOF0/4/12/15
+    case 0x14: case 0x15: case 0x16: case 0x17:  // FTOI0/4/12/15
+    case 0x1D:                                   // ABS
+      return ft_(w);
+    default:
+      return 0;  // ACC, CLIP, NOP
+  }
+}
+
+bool upper_sets_flags(uint32_t w) {
+  const uint32_t funct = w & 0x3F;
+  if (funct < 0x3C) {
+    const bool minmax = (funct >= 0x10 && funct <= 0x17) || funct == 0x1D || funct == 0x1F || funct == 0x2B ||
+                        funct == 0x2F;
+    return !minmax;
+  }
+  const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
+  // ACC forms of ADD/SUB/MADD/MSUB/MUL and OPMULA.
+  return op < 0x10 || (op >= 0x18 && op <= 0x1C) || (op >= 0x20 && op <= 0x2E && op != 0x1D);
+}
+
+struct Branch {
+  bool taken = false;
+  uint32_t target = 0;
+};
+
+void lower(Context& c, uint32_t w, uint32_t pc, Branch& br) {
+  const uint32_t op = w >> 25;
+  const uint32_t is = fs_(w), it = ft_(w);
+  switch (op) {
+    case 0x00: {  // LQ
+      if (!it) return;
+      Reg128 m;
+      std::memcpy(&m, qword(c, uint32_t(vi(c, is) + imm11(w))), 16);
+      for (int i = 0; i < 4; ++i)
+        if (lane(dest_(w), i)) c.vf[it].uw[i] = m.uw[i];
+      return;
+    }
+    case 0x01: {  // SQ vf[fs] -> (vi[it] + imm)
+      uint8_t* p = qword(c, uint32_t(vi(c, it) + imm11(w)));
+      Reg128 m;
+      std::memcpy(&m, p, 16);
+      for (int i = 0; i < 4; ++i)
+        if (lane(dest_(w), i)) m.uw[i] = c.vf[is].uw[i];
+      std::memcpy(p, &m, 16);
+      return;
+    }
+    case 0x04: {  // ILW
+      const uint8_t* p = qword(c, uint32_t(vi(c, is) + imm11(w)));
+      for (int i = 0; i < 4; ++i)
+        if (lane(dest_(w), i)) {
+          uint16_t v;
+          std::memcpy(&v, p + i * 4, 2);
+          set_vi(c, it, v);
+          break;
+        }
+      return;
+    }
+    case 0x05: {  // ISW
+      uint8_t* p = qword(c, uint32_t(vi(c, is) + imm11(w)));
+      const uint32_t v = vi(c, it);
+      for (int i = 0; i < 4; ++i)
+        if (lane(dest_(w), i)) std::memcpy(p + i * 4, &v, 4);
+      return;
+    }
+    case 0x08: set_vi(c, it, vi(c, is) + imm15(w)); return;  // IADDIU
+    case 0x09: set_vi(c, it, vi(c, is) - imm15(w)); return;  // ISUBIU
+    case 0x10: set_vi(c, 1, (c.vclip & 0xFFFFFF) == (w & 0xFFFFFF)); return;  // FCEQ
+    case 0x11: c.vclip = w & 0xFFFFFF; return;                                // FCSET
+    case 0x12: set_vi(c, 1, (c.vclip & w & 0xFFFFFF) != 0); return;           // FCAND
+    case 0x13: set_vi(c, 1, ((c.vclip | w) & 0xFFFFFF) == 0xFFFFFF); return;  // FCOR
+    case 0x14: set_vi(c, it, (c.vstatus & 0xFFF) == imm12(w)); return;        // FSEQ
+    case 0x15: c.vstatus = (c.vstatus & 0x3F) | (imm12(w) & 0xFC0); return;   // FSSET
+    case 0x16: set_vi(c, it, c.vstatus & imm12(w)); return;                   // FSAND
+    case 0x17: set_vi(c, it, (c.vstatus | imm12(w)) & 0xFFF); return;         // FSOR
+    case 0x18: set_vi(c, it, (c.vmac & 0xFFFF) == vi(c, is)); return;         // FMEQ
+    case 0x1A: set_vi(c, it, c.vmac & vi(c, is)); return;                     // FMAND
+    case 0x1B: set_vi(c, it, (c.vmac | vi(c, is)) & 0xFFFF); return;          // FMOR
+    case 0x1C: set_vi(c, it, c.vclip & 0xFFF); return;                        // FCGET
+    case 0x20:  // B
+      br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      return;
+    case 0x21:  // BAL
+      set_vi(c, it, (pc + 16) / 8);
+      br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      return;
+    case 0x24: br = {true, vi(c, is) * 8u}; return;  // JR
+    case 0x25: {                                     // JALR
+      const uint32_t target = vi(c, is) * 8u;
+      set_vi(c, it, (pc + 16) / 8);
+      br = {true, target};
+      return;
+    }
+    case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F: {
+      const int16_t a = int16_t(vi(c, is)), b = int16_t(vi(c, it));
+      bool t = false;
+      switch (op) {
+        case 0x28: t = a == b; break;  // IBEQ (it, is)
+        case 0x29: t = a != b; break;  // IBNE
+        case 0x2C: t = a < 0; break;   // IBLTZ
+        case 0x2D: t = a > 0; break;   // IBGTZ
+        case 0x2E: t = a <= 0; break;  // IBLEZ
+        case 0x2F: t = a >= 0; break;  // IBGEZ
+      }
+      if (t) br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      return;
+    }
+    case 0x40: {
+      const uint32_t funct = w & 0x3F;
+      if (funct >= 0x3C) {
+        const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
+        switch (ext) {
+          case 0x68: case 0x69:  // XTOP/XITOP: VU1 only, read 0 on VU0
+            set_vi(c, it, 0);
+            return;
+          case 0x6C: return;  // XGKICK (VU1 only)
+          case 0x7F: return;  // WAITP
+          case 0x64:          // MFP
+          case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
+          case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D: case 0x7E:
+            // The EFU (P register) exists only on VU1.
+            std::fprintf(stderr, "[vu0] EFU instruction %08x at %04x (VU1 only)\n", w, pc);
+            return;
+          default: break;
+        }
+      }
+      run_macro(c, w, pc);
+      return;
+    }
+    default:
+      std::fprintf(stderr, "[vu0] unknown lower instruction %08x at %04x\n", w, pc);
+      return;
+  }
+}
+
+}  // namespace
+
+uint64_t vu0_run(Context& c, uint32_t start) {
+  uint32_t pc = start & kMicroMask & ~7u;
+  Branch pending;          // branch taken by the previous pair (delay slot)
+  bool end_next = false;   // E bit seen: run one more pair
+  uint64_t pairs = 0;
+  // Flags take 4 cycles to become visible: the lower instruction of a pair
+  // reads the MAC/status/clip values produced 4 pairs earlier.
+  struct Flags {
+    uint32_t mac, status, clip;
+  };
+  constexpr int kLatency = 4;
+  Flags hist[kLatency];
+  for (Flags& f : hist) f = {c.vmac, c.vstatus, c.vclip};
+  for (;;) {
+    uint32_t lo_w, up_w;
+    std::memcpy(&lo_w, c.vu0_micro + pc, 4);
+    std::memcpy(&up_w, c.vu0_micro + pc + 4, 4);
+    ++pairs;
+
+    const bool ibit = up_w & 0x80000000u;
+    const bool ebit = up_w & 0x40000000u;
+
+    // Upper first, keeping what the lower instruction must see.
+    const uint32_t ud = upper_dest(up_w);
+    const Reg128 before = c.vf[ud];
+    run_macro(c, up_w, pc + 4);
+    c.vf[0] = Reg128{};
+    c.vf[0].f[3] = 1.0f;
+    if (upper_sets_flags(up_w)) update_flags(c, ud ? c.vf[ud] : c.vacc, dest_(up_w));
+    const Reg128 after = c.vf[ud];
+
+    const Flags latest{c.vmac, c.vstatus, c.vclip};
+    const Flags visible = hist[pairs % kLatency];  // produced kLatency pairs ago
+    hist[pairs % kLatency] = latest;
+
+    Branch br;
+    if (ibit) {
+      std::memcpy(&c.vi_reg, &lo_w, 4);  // the lower word is the I immediate
+    } else {
+      if (ud) c.vf[ud] = before;
+      c.vmac = visible.mac;
+      c.vstatus = visible.status;
+      c.vclip = visible.clip;
+      lower(c, lo_w, pc, br);
+      // FCSET/FSSET write the flag registers directly.
+      const Flags written{c.vmac, c.vstatus, c.vclip};
+      c.vmac = latest.mac;
+      c.vstatus = written.status != visible.status ? written.status : latest.status;
+      c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
+      if (c.vstatus != latest.status || c.vclip != latest.clip)
+        for (Flags& f : hist) f.status = c.vstatus, f.clip = c.vclip;
+      if (ud) c.vf[ud] = after;  // the upper result wins
+      c.vi[0] = 0;
+    }
+
+    if (end_next) break;
+    if (ebit) end_next = true;
+    if (pending.taken) {
+      pc = pending.target & kMicroMask;
+      pending = {};
+    } else {
+      pc = (pc + 8) & kMicroMask;
+    }
+    if (br.taken) pending = br;
+    if (pairs >= kMaxPairs) {
+      std::fprintf(stderr, "[vu0] microprogram at %04x did not end after %llu pairs\n", start,
+                   (unsigned long long)pairs);
+      break;
+    }
+  }
+  c.vu0_tpc = (pc + 8) & kMicroMask;
+  return pairs;
+}
+
+}  // namespace ballas::vu

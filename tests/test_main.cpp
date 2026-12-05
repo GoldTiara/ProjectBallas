@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -16,6 +17,8 @@
 #include "r5900/semantics.h"
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
+#include "vu/vif0.h"
+#include "vu/vu0_micro.h"
 
 using namespace ballas;
 
@@ -36,6 +39,54 @@ static void check_eq(const std::string& got, const std::string& want, int line) 
 
 static std::string dis(uint32_t w, uint32_t pc = 0x00100000) {
   return r5900::format(r5900::decode(w, pc));
+}
+
+static void test_memory_mirrors() {
+  using ballas::mem::phys_addr;
+  CHECK(phys_addr(0x0066D6C0) == 0x0066D6C0);
+  CHECK(phys_addr(0x2066D6C0) == 0x0066D6C0);  // uncached
+  CHECK(phys_addr(0x3066D6C0) == 0x0066D6C0);  // uncached accelerated
+  CHECK(phys_addr(0x8066D6C0) == 0x0066D6C0);  // kseg0
+  CHECK(phys_addr(0xA066D6C0) == 0x0066D6C0);  // kseg1
+  CHECK(phys_addr(0x12001000) == 0x12001000);  // GS registers stay MMIO
+}
+
+static void test_vu0_micro() {
+  auto ctx = std::make_unique<Context>();
+  Context& c = *ctx;
+  ballas::vu::Vif0 vif(c);
+  // Upload with MPG at pair 2: a branch over a pair, a delay slot, then E.
+  const uint32_t lower_nop = 0x8000033C, upper_nop = 0x000002FF;
+  const uint32_t vadd = 0x01E00000 | (2u << 16) | (1u << 11) | (3u << 6) | 0x28;  // ADD.xyzw vf3, vf1, vf2
+  const uint32_t prog[] = {
+      0x10000000 | (1u << 16) | 5, vadd,              // IADDIU vi1, vi0, 5 | ADD vf3
+      0x40000000 | 2, upper_nop,                      // B +2: target is pc + 8 + 2*8 (skips a pair)
+      0x10000000 | (2u << 16) | 7, upper_nop,         // delay slot: IADDIU vi2, vi0, 7
+      0x10000000 | (3u << 16) | 9, upper_nop,         // skipped
+      0x02000000 | 0x01E00000 | (3u << 11) | (1u << 16) | 0, upper_nop | 0x40000000,  // SQ vf3, 0(vi1) | E
+      lower_nop, upper_nop,                           // runs after E
+  };
+  vif.write_word(0x4A000000 | (6u << 16) | 2);  // MPG 6 pairs at pair 2
+  for (uint32_t w : prog) vif.write_word(w);
+  // UNPACK V4-32 one quadword to address 0, used as vf1 input by hand below.
+  c.vf[1].f[0] = 1; c.vf[1].f[1] = 2; c.vf[1].f[2] = 3; c.vf[1].f[3] = 4;
+  c.vf[2].f[0] = 10; c.vf[2].f[1] = 20; c.vf[2].f[2] = 30; c.vf[2].f[3] = 40;
+  vif.write_word(0x14000002);  // MSCAL pair 2
+  CHECK(c.vi[1] == 5);
+  CHECK(c.vi[2] == 7);
+  CHECK(c.vi[3] == 0);
+  float out[4];
+  std::memcpy(out, c.vu0_mem + 5 * 16, 16);
+  CHECK(out[0] == 11 && out[1] == 22 && out[2] == 33 && out[3] == 44);
+  CHECK((c.vmac & 0xF0u) == 0);  // no negative lanes
+  // UNPACK V4-16 signed into address 1.
+  vif.write_word(0x01000101);                  // STCYCL cl=1 wl=1
+  vif.write_word(0x6D000000 | (1u << 16) | 1);  // UNPACK V4-16, num 1, addr 1
+  vif.write_word(0xFFFE0001);
+  vif.write_word(0x00030002);
+  int32_t q[4];
+  std::memcpy(q, c.vu0_mem + 16, 16);
+  CHECK(q[0] == 1 && q[1] == -2 && q[2] == 2 && q[3] == 3);
 }
 
 static void test_sha1() {
@@ -389,6 +440,8 @@ int main() {
   test_semantics_integer();
   test_semantics_unaligned();
   test_semantics_mmi();
+  test_memory_mirrors();
+  test_vu0_micro();
   test_semantics_fpu();
   test_interpreter();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);

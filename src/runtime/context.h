@@ -64,6 +64,8 @@ struct Context {
   uint32_t vstatus = 0, vmac = 0, vclip = 0;
   uint32_t vu0_ctrl[32];  // other control registers (FBRST, VPU-STAT, CMSAR...)
   alignas(16) uint8_t vu0_mem[4096];  // VU0 data memory
+  alignas(16) uint8_t vu0_micro[4096];  // VU0 micro (program) memory
+  uint32_t vu0_tpc = 0;                  // where an interrupted microprogram resumes
 
   uint32_t cop0[32];
 
@@ -85,6 +87,7 @@ struct Context {
     std::memset(vu0_ctrl, 0, sizeof vu0_ctrl);
     std::memset(cop0, 0, sizeof cop0);
     std::memset(vu0_mem, 0, sizeof vu0_mem);
+    std::memset(vu0_micro, 0, sizeof vu0_micro);
     std::memset(&vi, 0, sizeof vi);
     vq = vp = vi_reg = 0;
     vr = vstatus = vmac = vclip = 0;
