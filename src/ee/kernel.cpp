@@ -202,7 +202,7 @@ void Kernel::make_ready(Thread& t) {
 Thread* Kernel::pick_next() {
   Thread* best = nullptr;
   for (auto& [id, t] : threads_) {
-    if (t->state != ThreadState::Ready) continue;
+    if (t->state != ThreadState::Ready || t->spins) continue;
     if (!best || t->priority < best->priority ||
         (t->priority == best->priority && t->ready_seq < best->ready_seq))
       best = t.get();
@@ -863,6 +863,20 @@ int64_t Kernel::dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_
 // Thread syscalls
 // ---------------------------------------------------------------------------
 
+// True when the code at entry is nothing but nops and a branch back to entry
+// (with a nop in its delay slot): an idle thread that only burns time.
+static bool is_spin_loop(Context& c, uint32_t entry) {
+  for (uint32_t a = entry; a < entry + 64 * 4; a += 4) {
+    if (!mem::host_ptr(c, a)) return false;
+    const uint32_t w = mem::read<uint32_t>(c, a);
+    if (w == 0) continue;
+    const bool branch_always = (w >> 16) == 0x1000;  // beq zero, zero
+    const uint32_t target = a + 4 + uint32_t(int32_t(int16_t(w & 0xFFFF)) * 4);
+    return branch_always && target == entry && mem::read<uint32_t>(c, a + 4) == 0;
+  }
+  return false;
+}
+
 int Kernel::create_thread(uint32_t p) {
   // ee_thread_t: status, func, stack, stack_size, gp_reg, initial_priority, current_priority, attr, option
   auto t = std::make_unique<Thread>();
@@ -873,9 +887,10 @@ int Kernel::create_thread(uint32_t p) {
   t->gp = mem::read<uint32_t>(c_, p + 16);
   t->init_priority = t->priority = int(mem::read<uint32_t>(c_, p + 20));
   t->state = ThreadState::Dormant;
+  t->spins = is_spin_loop(c_, t->entry);
   const int id = t->id;
-  std::fprintf(stderr, "[kernel] CreateThread %d: entry=%08x stack=%08x+%x prio=%d\n", id, t->entry, t->stack,
-               t->stack_size, t->priority);
+  std::fprintf(stderr, "[kernel] CreateThread %d: entry=%08x stack=%08x+%x prio=%d%s\n", id, t->entry, t->stack,
+               t->stack_size, t->priority, t->spins ? " (idle loop)" : "");
   threads_[id] = std::move(t);
   return id;
 }

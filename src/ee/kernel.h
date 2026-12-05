@@ -56,6 +56,9 @@ struct Thread {
   ThreadRegs regs;
   std::unique_ptr<host::Fiber> fiber;
   bool started_fiber = false;
+  // The thread function is an empty busy loop (a game's idle thread). It is
+  // never scheduled: when nothing else can run, the kernel skips time instead.
+  bool spins = false;
 };
 
 struct Semaphore {
