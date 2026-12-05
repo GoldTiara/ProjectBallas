@@ -32,6 +32,12 @@ bool is_indexed(uint32_t psm) {
 
 Gs::Gs() = default;
 
+void Gs::sync() {
+  if (!backend_) return;
+  flush_upload();
+  backend_->sync(mem_);
+}
+
 bool Gs::take_finish() {
   const bool f = finish_;
   finish_ = false;
@@ -100,9 +106,9 @@ void Gs::write(uint8_t reg, uint64_t data) {
     case kDthe: dthe_ = data; return;
     case kColclamp: colclamp_ = data; return;
     case kPabe: pabe_ = data; return;
-    case kBitbltbuf: bitbltbuf_ = data; return;
-    case kTrxpos: trxpos_ = data; return;
-    case kTrxreg: trxreg_ = data; return;
+    case kBitbltbuf: flush_upload(); bitbltbuf_ = data; return;
+    case kTrxpos: flush_upload(); trxpos_ = data; return;
+    case kTrxreg: flush_upload(); trxreg_ = data; return;
     case kTrxdir:
       switch (bits(data, 0, 2)) {
         case 0: start_transfer(); break;
@@ -136,7 +142,16 @@ void Gs::write(uint8_t reg, uint64_t data) {
 // Transfers
 // ---------------------------------------------------------------------------
 
+void Gs::flush_upload() {
+  if (!backend_ || xfer_pixels_.empty()) return;
+  backend_->upload(bitbltbuf_, trxpos_, trxreg_, xfer_first_, xfer_pixels_);
+  xfer_first_ += uint32_t(xfer_pixels_.size());
+  xfer_pixels_.clear();
+}
+
 void Gs::start_transfer() {
+  flush_upload();
+  xfer_first_ = 0;
   xfer_active_ = true;
   xfer_x_ = 0;
   xfer_y_ = 0;
@@ -161,6 +176,7 @@ void Gs::transfer_data(const uint32_t* words, int n) {
   else if (dpsm == kPsmT4HL || dpsm == kPsmT4HH) bpp = 4;
   const uint64_t mask = bpp == 32 ? 0xFFFFFFFFull : (1ull << bpp) - 1;
 
+  if (backend_) xfer_pixels_.reserve(xfer_pixels_.size() + size_t(n) * 32 / size_t(bpp));
   for (int i = 0; i < n && xfer_active_; ++i) {
     xfer_bits_ |= uint64_t(words[i]) << xfer_nbits_;
     xfer_nbits_ += 32;
@@ -168,13 +184,15 @@ void Gs::transfer_data(const uint32_t* words, int n) {
       const uint32_t v = uint32_t(xfer_bits_ & mask);
       xfer_bits_ >>= bpp;
       xfer_nbits_ -= bpp;
-      mem_.write(dpsm, dbp, dbw, (dsax + xfer_x_) & 2047, (dsay + xfer_y_) & 2047, v);
+      if (backend_) xfer_pixels_.push_back(v);
+      else mem_.write(dpsm, dbp, dbw, (dsax + xfer_x_) & 2047, (dsay + xfer_y_) & 2047, v);
       if (++xfer_x_ == rrw) {
         xfer_x_ = 0;
         if (++xfer_y_ == rrh) xfer_active_ = false;
       }
     }
   }
+  if (!xfer_active_) flush_upload();
 }
 
 void Gs::local_to_local() {
@@ -186,6 +204,11 @@ void Gs::local_to_local() {
   const uint32_t dsax = bits(trxpos_, 32, 11), dsay = bits(trxpos_, 48, 11);
   const uint32_t rrw = bits(trxreg_, 0, 12), rrh = bits(trxreg_, 32, 12);
   ++stats_.transfers;
+  if (backend_) {
+    flush_upload();
+    backend_->copy_local(bitbltbuf_, trxpos_, trxreg_);
+    return;
+  }
   // Copy through a temporary so overlapping rectangles behave.
   std::vector<uint32_t> tmp(size_t(rrw) * rrh);
   for (uint32_t y = 0; y < rrh; ++y)
@@ -213,6 +236,11 @@ void Gs::load_clut(uint64_t tex0) {
     case 4: if (cbp == cbp0) return; cbp0 = cbp; break;
     case 5: if (cbp == cbp1) return; cbp1 = cbp; break;
     default: break;
+  }
+  if (backend_) {
+    flush_upload();
+    backend_->load_clut(tex0, texclut_);
+    return;
   }
   const bool t8 = psm == kPsmT8 || psm == kPsmT8H;
   const uint32_t count = t8 ? 256 : 16;
@@ -492,6 +520,7 @@ void Gs::vertex_kick(uint64_t data, bool fog, bool draw) {
 
   if (draw) {
     ++stats_.prims;
+    flush_upload();
     switch (p.type) {
       case 0: draw_point(queue_[0]); break;
       case 1: case 2: draw_line(queue_[0], queue_[1]); break;
@@ -508,8 +537,68 @@ void Gs::vertex_kick(uint64_t data, bool fog, bool draw) {
   }
 }
 
+DrawVertex Gs::draw_vertex(const Vertex& v) {
+  DrawVertex d;
+  d.x = v.x;
+  d.y = v.y;
+  d.z = v.z;
+  d.rgba = uint32_t(v.r) | (uint32_t(v.g) << 8) | (uint32_t(v.b) << 16) | (uint32_t(v.a) << 24);
+  d.s = v.s;
+  d.t = v.t;
+  d.q = v.q;
+  d.u = float(v.u) / 16.0f;
+  d.v = float(v.v) / 16.0f;
+  d.fog = v.f;
+  return d;
+}
+
+DrawState Gs::draw_state(const Prim& p) const {
+  const Context& c = ctx_[p.ctxt];
+  DrawState s;
+  s.frame = c.frame;
+  s.zbuf = c.zbuf;
+  s.test = c.test;
+  s.alpha = c.alpha;
+  s.tex0 = c.tex0;
+  s.clamp = c.clamp;
+  s.fba = c.fba;
+  s.scissor = c.scissor;
+  s.texa = texa_;
+  s.fogcol = fogcol_;
+  s.colclamp = colclamp_;
+  s.pabe = pabe_;
+  s.flags = (p.iip ? kFlagIip : 0) | (p.tme ? kFlagTme : 0) | (p.fge ? kFlagFge : 0) |
+            (p.abe ? kFlagAbe : 0) | (p.fst ? kFlagFst : 0);
+  return s;
+}
+
+void Gs::emit(const Prim& p, DrawPrim& d, bool clip_to_scissor) {
+  const Context& c = ctx_[p.ctxt];
+  if (clip_to_scissor) {
+    d.minx = std::max(d.minx, int(bits(c.scissor, 0, 11)));
+    d.maxx = std::min(d.maxx, int(bits(c.scissor, 16, 11)));
+    d.miny = std::max(d.miny, int(bits(c.scissor, 32, 11)));
+    d.maxy = std::min(d.maxy, int(bits(c.scissor, 48, 11)));
+  }
+  d.minx = std::max(d.minx, 0);
+  d.miny = std::max(d.miny, 0);
+  d.maxx = std::min(d.maxx, 2047);
+  d.maxy = std::min(d.maxy, 2047);
+  if (d.minx > d.maxx || d.miny > d.maxy) return;
+  backend_->draw(draw_state(p), d);
+}
+
 void Gs::draw_point(const Vertex& v) {
   const Prim p = current_prim();
+  if (backend_) {
+    DrawPrim d;
+    d.type = DrawPrim::kPoint;
+    d.v[0] = draw_vertex(v);
+    d.minx = d.maxx = (v.x + 8) >> 4;
+    d.miny = d.maxy = (v.y + 8) >> 4;
+    emit(p, d);
+    return;
+  }
   Fragment f{(v.x + 8) >> 4, (v.y + 8) >> 4, v.z, v.r, v.g, v.b, v.a, v.s, v.t, v.q,
              float(v.u) / 16.0f, float(v.v) / 16.0f, v.f};
   shade(p, ctx_[p.ctxt], f);
@@ -538,6 +627,21 @@ void Gs::draw_line(const Vertex& a, const Vertex& b) {
     f.u = lerp(a.u, b.u) / 16.0f;
     f.v = lerp(a.v, b.v) / 16.0f;
     f.fog = int(lerp(a.f, b.f));
+    if (backend_) {  // one point per visited pixel
+      DrawPrim d;
+      d.type = DrawPrim::kPoint;
+      DrawVertex& dv = d.v[0];
+      dv.z = f.z;
+      dv.rgba = uint32_t(f.r & 0xFF) | (uint32_t(f.g & 0xFF) << 8) | (uint32_t(f.b & 0xFF) << 16) |
+                (uint32_t(f.a & 0xFF) << 24);
+      dv.s = f.s; dv.t = f.t; dv.q = f.q;
+      dv.u = f.u; dv.v = f.v;
+      dv.fog = uint32_t(f.fog & 0xFF);
+      d.minx = d.maxx = f.x;
+      d.miny = d.maxy = f.y;
+      emit(p, d);
+      continue;
+    }
     shade(p, c, f);
   }
 }
@@ -577,6 +681,24 @@ void Gs::draw_triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
   const int64_t bias2 = top_left(a, b) ? 0 : -1;
   const double inv = 1.0 / double(area);
   const Vertex& flat = v2;  // flat shading takes the last vertex's colour
+
+  if (backend_) {
+    DrawPrim dp;
+    dp.type = DrawPrim::kTriangle;
+    dp.v[0] = draw_vertex(a);
+    dp.v[1] = draw_vertex(b);
+    dp.v[2] = draw_vertex(d);
+    if (!p.iip) {
+      const uint32_t rgba = draw_vertex(flat).rgba;
+      dp.v[0].rgba = dp.v[1].rgba = dp.v[2].rgba = rgba;
+    }
+    dp.area = area;
+    dp.bias = (bias0 ? 1u : 0u) | (bias1 ? 2u : 0u) | (bias2 ? 4u : 0u);
+    dp.minx = minx; dp.maxx = maxx;
+    dp.miny = miny; dp.maxy = maxy;
+    emit(p, dp, false);
+    return;
+  }
 
   for (int y = miny; y <= maxy; ++y) {
     for (int x = minx; x <= maxx; ++x) {
@@ -620,6 +742,21 @@ void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
   const int minx = std::max((lo_x.x + 15) >> 4, sx0), maxx = std::min((hi_x.x - 1) >> 4, sx1);
   const int miny = std::max((lo_y.y + 15) >> 4, sy0), maxy = std::min((hi_y.y - 1) >> 4, sy1);
   if (minx > maxx || miny > maxy) return;
+  if (backend_) {
+    DrawPrim d;
+    d.type = DrawPrim::kSprite;
+    DrawVertex& tl = d.v[0];
+    DrawVertex& br = d.v[1];
+    br = draw_vertex(v1);  // z, colour, q and fog come from the second vertex
+    tl.x = lo_x.x; tl.s = lo_x.s; tl.u = float(lo_x.u) / 16.0f;
+    tl.y = lo_y.y; tl.t = lo_y.t; tl.v = float(lo_y.v) / 16.0f;
+    br.x = hi_x.x; br.s = hi_x.s; br.u = float(hi_x.u) / 16.0f;
+    br.y = hi_y.y; br.t = hi_y.t; br.v = float(hi_y.v) / 16.0f;
+    d.minx = minx; d.maxx = maxx;
+    d.miny = miny; d.maxy = maxy;
+    emit(p, d, false);
+    return;
+  }
   const float dx = float(hi_x.x - lo_x.x), dy = float(hi_y.y - lo_y.y);
   for (int y = miny; y <= maxy; ++y) {
     const float ty = dy > 0 ? (float(y * 16 - lo_y.y)) / dy : 0.0f;
@@ -645,7 +782,8 @@ void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
 // Display
 // ---------------------------------------------------------------------------
 
-bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height) const {
+bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height) {
+  sync();
   const uint64_t pmode = priv_[kPmode];
   int circuit;
   if (pmode & 1) circuit = 0;

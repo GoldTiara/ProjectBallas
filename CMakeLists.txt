@@ -65,8 +65,30 @@ target_include_directories(ballas_display PUBLIC src)
 target_link_libraries(ballas_display PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 target_compile_options(ballas_display PRIVATE -Wno-missing-field-initializers)
 
+# GS renderer on the GPU: compute shaders compiled to SPIR-V at build time.
+find_program(GLSLC glslc REQUIRED)
+set(BALLAS_GS_SHADERS gs_draw gs_upload gs_copy gs_clut)
+set(BALLAS_GS_SPV "")
+foreach(shader ${BALLAS_GS_SHADERS})
+  set(src ${CMAKE_SOURCE_DIR}/src/gs/vulkan/shaders/${shader}.comp)
+  set(out ${CMAKE_BINARY_DIR}/shaders/${shader}.spv.inc)
+  add_custom_command(
+    OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/shaders
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c -MD -MF ${out}.d -o ${out} ${src}
+    DEPENDS ${src}
+    DEPFILE ${out}.d
+    COMMENT "Compiling ${shader}.comp"
+    VERBATIM)
+  list(APPEND BALLAS_GS_SPV ${out})
+endforeach()
+add_library(ballas_gs_vulkan STATIC src/gs/vulkan/gs_vulkan.cpp ${BALLAS_GS_SPV})
+target_include_directories(ballas_gs_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/shaders)
+target_link_libraries(ballas_gs_vulkan PUBLIC ballas_core Vulkan::Vulkan)
+target_compile_options(ballas_gs_vulkan PRIVATE -Wno-missing-field-initializers)
+
 add_executable(ballas tools/ballas/main.cpp)
-target_link_libraries(ballas PRIVATE ballas_core ballas_display)
+target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan)
 if(BALLAS_GENERATED_DIR)
   file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
   add_library(ballas_generated STATIC ${BALLAS_GENERATED_SOURCES})
@@ -81,7 +103,7 @@ option(BALLAS_TESTS "Build tests" ON)
 if(BALLAS_TESTS)
   enable_testing()
   add_executable(ballas_tests tests/test_main.cpp)
-  target_link_libraries(ballas_tests PRIVATE ballas_core)
+  target_link_libraries(ballas_tests PRIVATE ballas_core ballas_gs_vulkan)
   add_test(NAME ballas_tests COMMAND ballas_tests)
 
   # Differential test: synthetic program -> ballas-recomp -> C++ compiled here,

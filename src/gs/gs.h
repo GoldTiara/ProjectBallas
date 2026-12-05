@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "gs/backend.h"
 #include "gs/gs_memory.h"
 
 namespace ballas::gs {
@@ -49,6 +50,12 @@ class Gs {
  public:
   Gs();
 
+  // Sends pixel work to `backend` instead of the software rasterizer. Set it
+  // before the first register write; nullptr goes back to software.
+  void set_backend(Backend* backend) { backend_ = backend; }
+  // Brings mem() up to date with the backend (no-op in software mode).
+  void sync();
+
   // A general-purpose register write (A+D, REGLIST, or decoded PACKED data).
   void write(uint8_t reg, uint64_t data);
   // PACKED RGBAQ takes Q from the last PACKED ST.
@@ -68,7 +75,7 @@ class Gs {
 
   // Converts the displayed frame (read circuit selected by PMODE) to RGBA8.
   // Returns false when nothing is enabled.
-  bool read_display(std::vector<uint32_t>& rgba, int& width, int& height) const;
+  bool read_display(std::vector<uint32_t>& rgba, int& width, int& height);
 
   Memory& mem() { return mem_; }
   const Stats& stats() const { return stats_; }
@@ -107,6 +114,12 @@ class Gs {
 
   void start_transfer();
   void local_to_local();
+  void flush_upload();
+
+  // Backend path: primitives in the form backends take.
+  DrawState draw_state(const Prim& p) const;
+  void emit(const Prim& p, DrawPrim& d, bool clip_to_scissor = true);
+  static DrawVertex draw_vertex(const Vertex& v);
 
   Memory mem_;
   Context ctx_[2];
@@ -124,6 +137,10 @@ class Gs {
   uint32_t xfer_x_ = 0, xfer_y_ = 0;
   uint64_t xfer_bits_ = 0;
   int xfer_nbits_ = 0;
+
+  Backend* backend_ = nullptr;
+  std::vector<uint32_t> xfer_pixels_;  // backend mode: pixels not yet sent
+  uint32_t xfer_first_ = 0;            // index of xfer_pixels_[0] in the transfer
 
   uint16_t clut_[512] = {};  // CLUT buffer: CT32 entries split in two halves
 

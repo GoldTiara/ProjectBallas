@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Host->local transfer: writes unpacked pixels (one per word, in transfer
+// order) into a rectangle of local memory. Mirrors Gs::transfer_data.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gs_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 3) readonly buffer Data { uint data[]; };
+
+layout(push_constant) uniform Params {
+  uint dbp, dbw, dpsm, dsax, dsay, rrw;
+  uint first;   // index of the first pixel in the transfer
+  uint count;   // pixels in this batch
+  uint offset;  // of the first pixel in data[]
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+  uint n = pc.first + i;
+  uint x = n % pc.rrw, y = n / pc.rrw;
+  mem_write(pc.dpsm, pc.dbp, pc.dbw, (pc.dsax + x) & 2047u, (pc.dsay + y) & 2047u, data[pc.offset + i]);
+}

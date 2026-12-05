@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Renderer backend of the GS. The Gs front end decodes registers, assembles
+// primitives and unpacks transfers; a backend owns local memory and does the
+// pixel work. Without a backend the Gs draws with its software reference
+// rasterizer. Commands reach the backend in GS order and must take effect in
+// that order.
+#pragma once
+#include <cstdint>
+#include <vector>
+
+#include "gs/gs_memory.h"
+
+namespace ballas::gs {
+
+// Register state a primitive is drawn with (one GS context plus the shared
+// registers), as raw 64-bit register values.
+struct DrawState {
+  uint64_t frame = 0, zbuf = 0, test = 0, alpha = 0, tex0 = 0, clamp = 0, fba = 0, scissor = 0;
+  uint64_t texa = 0, fogcol = 0, colclamp = 0, pabe = 0;
+  uint32_t flags = 0;  // DrawFlags
+  uint32_t pad = 0;
+
+  bool operator==(const DrawState&) const = default;
+};
+
+enum DrawFlags : uint32_t {
+  kFlagIip = 1, kFlagTme = 2, kFlagFge = 4, kFlagAbe = 8, kFlagFst = 16,
+};
+
+// One vertex in GS window space.
+struct DrawVertex {
+  int32_t x = 0, y = 0;   // 12.4 fixed point
+  uint32_t z = 0;
+  uint32_t rgba = 0;      // R in the low byte
+  float s = 0, t = 0, q = 1;
+  float u = 0, v = 0;     // texels (UV / 16)
+  uint32_t fog = 0;
+  uint32_t pad[2] = {};
+};
+
+// A primitive ready to rasterize. Lines arrive as points (one per pixel the
+// reference DDA visits), so backends handle three shapes.
+struct DrawPrim {
+  enum Type : uint32_t { kPoint = 0, kTriangle = 1, kSprite = 2 };
+  // Inclusive pixel bounds, already clipped to the scissor and to 0..2047.
+  int32_t minx = 0, miny = 0, maxx = 0, maxy = 0;
+  uint32_t type = kPoint;
+  uint32_t state = 0;   // filled in by the backend
+  uint32_t bias = 0;    // triangles: top-left rule, bit i set when edge i is not top/left
+  uint32_t pad0 = 0;
+  int64_t area = 0;     // triangles: twice the signed area (positive; vertices reordered)
+  uint32_t pad1[2] = {};
+  // Points: v[0]. Triangles: v[0..2] counter-clockwise, flat colour already
+  // copied from the last vertex. Sprites: v[0] top-left, v[1] bottom-right
+  // (each axis sorted independently, as the reference does).
+  DrawVertex v[3];
+};
+static_assert(sizeof(DrawVertex) == 48);
+static_assert(sizeof(DrawPrim) == 192);
+static_assert(sizeof(DrawState) == 104);
+
+class Backend {
+ public:
+  virtual ~Backend() = default;
+
+  virtual void draw(const DrawState& state, const DrawPrim& prim) = 0;
+  // Pixels of a host->local transfer, one value per pixel in transfer order,
+  // starting at pixel `first` of the BITBLTBUF/TRXPOS/TRXREG rectangle.
+  virtual void upload(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint32_t first,
+                      const std::vector<uint32_t>& pixels) = 0;
+  virtual void copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) = 0;
+  // Loads the CLUT buffer from memory (TEX0 with CLD already resolved).
+  virtual void load_clut(uint64_t tex0, uint64_t texclut) = 0;
+  // Finishes all work and copies local memory into `mem`.
+  virtual void sync(Memory& mem) = 0;
+};
+
+}  // namespace ballas::gs

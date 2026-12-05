@@ -18,6 +18,7 @@
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
 #include "gs/gif.h"
+#include "gs/vulkan/gs_vulkan.h"
 #include "gs/gs.h"
 #include "vu/vif.h"
 #include "vu/vu_micro.h"
@@ -126,6 +127,114 @@ static void test_gs_draw() {
   CHECK(gs->mem().read(kPsmCt32, 0, 1, 8, 21) == 5);
   CHECK(gs->mem().read(kPsmCt32, 0, 1, 11, 21) == 8);
   CHECK(gif.idle(3));
+}
+
+// Draws the same random scene with the software reference and the Vulkan
+// backend and compares local memory. Skipped without a usable GPU.
+static void test_gs_vulkan_matches_reference() {
+  using namespace ballas::gs;
+  std::string err;
+  auto gpu = VulkanBackend::create(&err);
+  if (!gpu) {
+    std::printf("  (skipping GPU comparison: %s)\n", err.c_str());
+    return;
+  }
+  auto ref = std::make_unique<Gs>();
+  auto dut = std::make_unique<Gs>();
+  dut->set_backend(gpu.get());
+  auto both = [&](uint8_t reg, uint64_t v) {
+    ref->write(reg, v);
+    dut->write(reg, v);
+  };
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  auto rnd = [&rng](uint32_t n) {
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    return uint32_t(rng % n);
+  };
+  auto upload = [&](uint32_t bp, uint32_t bw, uint32_t psm, uint32_t w, uint32_t h, int bpp) {
+    both(kBitbltbuf, (uint64_t(bp) << 32) | (uint64_t(bw) << 48) | (uint64_t(psm) << 56));
+    both(kTrxpos, 0);
+    both(kTrxreg, w | (uint64_t(h) << 32));
+    both(kTrxdir, 0);
+    std::vector<uint32_t> words(w * h * uint32_t(bpp) / 32);
+    for (auto& x : words) x = rnd(0xFFFFFFFFu) | (rnd(2) << 31);
+    for (size_t i = 0; i < words.size(); i += 2) {
+      const uint64_t v = words[i] | (uint64_t(words[i + 1]) << 32);
+      both(kHwreg, v);
+    }
+  };
+  // Textures: CT32 64x64 at block 0x1000, T8 64x64 at 0x1200 with a CT32
+  // CLUT at 0x1300, T4 64x64 at 0x1400 with a CT16 CLUT at 0x1500.
+  upload(0x1000, 1, kPsmCt32, 64, 64, 32);
+  upload(0x1200, 1, kPsmT8, 64, 64, 8);
+  upload(0x1300, 1, kPsmCt32, 16, 16, 32);
+  upload(0x1400, 1, kPsmT4, 64, 64, 4);
+  upload(0x1500, 1, kPsmCt16, 8, 2, 16);
+  const uint64_t tex[3] = {
+      0x1000ull | (1ull << 14) | (uint64_t(kPsmCt32) << 20) | (6ull << 26) | (6ull << 30),
+      0x1200ull | (1ull << 14) | (uint64_t(kPsmT8) << 20) | (6ull << 26) | (6ull << 30) | (0x1300ull << 37) |
+          (1ull << 61),
+      0x1400ull | (1ull << 14) | (uint64_t(kPsmT4) << 20) | (6ull << 26) | (6ull << 30) | (0x1500ull << 37) |
+          (uint64_t(kPsmCt16) << 51) | (1ull << 61),
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    const uint32_t fpsm = pass == 0 ? kPsmCt32 : kPsmCt16;
+    // 256x128 frame at block 0, 24-bit Z at block 0x200 (pass 1: 0x100).
+    both(kFrame_1, 0 | (4ull << 16) | (uint64_t(fpsm) << 24));
+    both(kZbuf_1, (pass == 0 ? 0x10ull : 0x8ull) | (1ull << 24));
+    both(kScissor_1, (255ull << 16) | (127ull << 48));
+    both(kXyoffset_1, 0);
+    both(kTexa, 0x80 | (0x80ull << 32));
+    both(kFogcol, 0x204060);
+    for (int i = 0; i < 400; ++i) {
+      const uint32_t type = rnd(8) < 3 ? 6 : rnd(8) < 1 ? rnd(3) : 3 + rnd(3);  // mostly sprites/triangles
+      const bool tme = rnd(3) != 0, abe = rnd(3) == 0, fge = rnd(5) == 0, iip = rnd(2), fst = rnd(2);
+      both(kTex0_1, tex[rnd(3)] | (uint64_t(rnd(4)) << 35) | (uint64_t(rnd(2)) << 34));
+      both(kClamp_1, rnd(2) | (uint64_t(rnd(2)) << 2));
+      both(kAlpha_1, rnd(3) | (rnd(3) << 2) | (rnd(3) << 4) | (rnd(3) << 6) | (uint64_t(rnd(256)) << 32));
+      both(kTest_1, (rnd(2) ? 1 | (uint64_t(rnd(8)) << 1) | (uint64_t(rnd(256)) << 4) | (uint64_t(rnd(4)) << 12) : 0) |
+                        (1ull << 16) | (uint64_t(1 + rnd(3)) << 17));
+      both(kPrim, type | (iip << 3) | (uint64_t(tme) << 4) | (uint64_t(fge) << 5) | (uint64_t(abe) << 6) |
+                      (uint64_t(fst) << 8));
+      const int verts = type == 6 || type == 1 ? 2 : type == 0 ? 1 : 3 + int(rnd(3));
+      for (int v = 0; v < verts; ++v) {
+        both(kRgbaq, rnd(0xFFFFFFFFu) | (uint64_t(0x3F800000u) << 32));
+        float s = float(rnd(1000)) / 500.0f, t = float(rnd(1000)) / 500.0f;
+        uint32_t sb, tb;
+        std::memcpy(&sb, &s, 4);
+        std::memcpy(&tb, &t, 4);
+        both(kSt, sb | (uint64_t(tb) << 32));
+        both(kUv, rnd(64 * 16) | (uint64_t(rnd(64 * 16)) << 16));
+        const uint64_t x = rnd(300 * 16) - 20 * 16, y = rnd(150 * 16) - 10 * 16;
+        both(kXyzf2, (x & 0xFFFF) | ((y & 0xFFFF) << 16) | (uint64_t(rnd(1 << 24)) << 32) |
+                         (uint64_t(rnd(256)) << 56));
+      }
+    }
+    // A local copy into the texture area, then more drawing reads it back.
+    both(kBitbltbuf, 0 | (4ull << 16) | (uint64_t(fpsm) << 24) | (0x1000ull << 32) | (1ull << 48));
+    both(kTrxpos, (8ull) | (8ull << 16));
+    both(kTrxreg, 64 | (64ull << 32));
+    both(kTrxdir, 2);
+  }
+  dut->sync();
+  const uint32_t* a = reinterpret_cast<const uint32_t*>(ref->mem().data());
+  const uint32_t* b = reinterpret_cast<const uint32_t*>(dut->mem().data());
+  size_t differ = 0, total = Memory::kSize / 4, written = 0;
+  for (size_t i = 0; i < total; ++i) {
+    if (a[i]) ++written;
+    if (a[i] == b[i]) continue;
+    // Allow +-2 per byte: the GPU interpolates in single precision.
+    bool close = true;
+    for (int k = 0; k < 4; ++k) {
+      const int da = int((a[i] >> (k * 8)) & 0xFF), db = int((b[i] >> (k * 8)) & 0xFF);
+      if (std::abs(da - db) > 2) close = false;
+    }
+    if (!close && differ < 12) std::printf("    diff at %06zx: ref %08x gpu %08x\n", i * 4, a[i], b[i]);
+    if (!close) ++differ;
+  }
+  std::printf("  GPU vs reference: %zu of %zu written words differ\n", differ, written);
+  CHECK(written > 10000);
+  CHECK(differ * 1000 <= written);  // under 0.1%
 }
 
 static void test_memory_mirrors() {
@@ -536,6 +645,7 @@ int main() {
   test_semantics_mmi();
   test_gs_memory();
   test_gs_draw();
+  test_gs_vulkan_matches_reference();
   test_memory_mirrors();
   test_vu0_micro();
   test_semantics_fpu();

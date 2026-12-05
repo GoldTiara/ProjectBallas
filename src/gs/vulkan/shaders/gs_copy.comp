@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Local->local transfer in two passes through a temporary buffer, so
+// overlapping rectangles behave like Gs::local_to_local.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gs_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, set = 0, binding = 5) buffer Temp { uint temp[]; };
+
+layout(push_constant) uniform Params {
+  uint sbp, sbw, spsm, ssax, ssay;
+  uint dbp, dbw, dpsm, dsax, dsay;
+  uint rrw, rrh;
+  uint pass;  // 0: read into temp, 1: write from temp
+} pc;
+
+void main() {
+  uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+  if (x >= pc.rrw || y >= pc.rrh) return;
+  uint i = y * pc.rrw + x;
+  if (pc.pass == 0u)
+    temp[i] = mem_read(pc.spsm, pc.sbp, pc.sbw, (pc.ssax + x) & 2047u, (pc.ssay + y) & 2047u);
+  else
+    mem_write(pc.dpsm, pc.dbp, pc.dbw, (pc.dsax + x) & 2047u, (pc.dsay + y) & 2047u, temp[i]);
+}

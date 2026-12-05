@@ -17,6 +17,7 @@
 
 #include "common/versions.h"
 #include "ee/kernel.h"
+#include "gs/vulkan/gs_vulkan.h"
 #include "host/display.h"
 #include "game/disc.h"
 #include "game/patches.h"
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
   std::string frame_dir;
   int frame_every = 30;
   bool headless = false;
+  std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -65,16 +67,17 @@ int main(int argc, char** argv) {
     else if (a == "--trace-sif") trace_sif = true;
     else if (a == "--play-movies") patches.skip_movies = false;
     else if (a == "--headless") headless = true;
+    else if (a == "--gs" && i + 1 < argc) gs_renderer = argv[++i];
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
-      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
       return 2;
     }
   }
   if (iso.empty()) {
-    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
     return 2;
   }
 
@@ -127,6 +130,15 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
+  // GS renderer: compute shaders on the GPU, or the software reference.
+  std::unique_ptr<gs::VulkanBackend> gs_gpu;
+  if (gs_renderer == "vulkan") {
+    std::string gerr;
+    gs_gpu = gs::VulkanBackend::create(&gerr);
+    if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());
+    else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
+  }
+
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); });
   game::install_patches(patches);
   c.hooks = &kernel;

@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Draws a run of GS primitives that share FRAME and ZBUF. One workgroup owns a
+// 16x16 tile of the frame buffer and one invocation owns a pixel, so every
+// pixel sees the primitives in GS order. A port of the software reference
+// rasterizer (Gs::draw_*, shade, sample, texel in src/gs/gs.cpp).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gs_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct Vtx {
+  int x, y;
+  uint z, rgba;
+  float s, t, q, u, v;
+  uint fog, pad0, pad1;
+};
+
+struct Prim {
+  int minx, miny, maxx, maxy;
+  uint type, state, bias, pad0;
+  int64_t area;
+  uint pad1, pad2;
+  Vtx v[3];
+};
+
+struct State {
+  uint64_t frame, zbuf, test, alpha, tex0, clamp_, fba, scissor;
+  uint64_t texa, fogcol, colclamp, pabe;
+  uint flags, pad;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer Prims { Prim prims[]; };
+layout(std430, set = 0, binding = 2) readonly buffer States { State states[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Clut { uint clut[512]; };
+
+layout(push_constant) uniform Params {
+  int origin_x, origin_y;
+  uint first, count;
+} pc;
+
+const uint kMaxPrims = 4096u;
+shared uint covered[kMaxPrims / 32u];
+
+const uint TYPE_POINT = 0u, TYPE_TRIANGLE = 1u, TYPE_SPRITE = 2u;
+const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u;
+
+struct Frag {
+  int x, y;
+  uint z;
+  int r, g, b, a;
+  float s, t, q, u, v;
+  int fog;
+};
+
+int clamp255(int v) { return clamp(v, 0, 255); }
+
+bool is_indexed(uint psm) {
+  return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH;
+}
+
+// Texel as A8B8G8R8, alpha already expanded.
+uint texel(State st, int u, int v) {
+  uint tbp = bits(st.tex0, 0, 14), tbw = bits(st.tex0, 14, 6), psm = bits(st.tex0, 20, 6);
+  uint cpsm = bits(st.tex0, 51, 4), csa = bits(st.tex0, 56, 5);
+  uint ta0 = bits(st.texa, 0, 8), ta1 = bits(st.texa, 32, 8);
+  bool aem = bits(st.texa, 15, 1) != 0u;
+
+  uint raw = mem_read(psm, tbp, tbw, uint(u), uint(v));
+  uint p16;
+  if (psm == PSMCT32) return raw;
+  if (psm == PSMCT24) {
+    uint a = (aem && (raw & 0xFFFFFFu) == 0u) ? 0u : ta0;
+    return (raw & 0xFFFFFFu) | (a << 24);
+  }
+  if (psm == PSMCT16 || psm == PSMCT16S) {
+    p16 = raw;
+  } else {
+    bool t8 = psm == PSMT8 || psm == PSMT8H;
+    if (cpsm == PSMCT32 || cpsm == PSMCT24) {
+      uint k = (t8 ? raw : (csa & 15u) * 16u + raw) & 255u;
+      return (clut[k] & 0xFFFFu) | (clut[k + 256u] << 16);
+    }
+    p16 = clut[(t8 ? raw : csa * 16u + raw) & 511u] & 0xFFFFu;
+  }
+  uint r = (p16 & 31u) << 3, g = ((p16 >> 5) & 31u) << 3, b = ((p16 >> 10) & 31u) << 3;
+  uint a = (p16 & 0x8000u) != 0u ? ta1 : ((aem && (p16 & 0x7FFFu) == 0u) ? 0u : ta0);
+  return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+int wrap(int x, int size, uint mode, uint mn, uint mx) {
+  switch (mode) {
+    case 0u: return x & (size - 1);
+    case 1u: return clamp(x, 0, size - 1);
+    case 2u: return clamp(x, int(mn), int(mx));
+    default: return int((uint(x) & mn) | mx);
+  }
+}
+
+void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, inout int a) {
+  uint tw = min(bits(st.tex0, 26, 4), 10u), th = min(bits(st.tex0, 30, 4), 10u);
+  int w = 1 << tw, h = 1 << th;
+  float uf, vf;
+  if ((st.flags & FLAG_FST) != 0u) {
+    uf = f.u;
+    vf = f.v;
+  } else {
+    float q = f.q != 0.0 ? f.q : 1e-30;
+    uf = f.s / q * float(w);
+    vf = f.t / q * float(h);
+  }
+  int u = int(floor(uf)), v = int(floor(vf));
+  u = wrap(u, w, bits(st.clamp_, 0, 2), bits(st.clamp_, 4, 10), bits(st.clamp_, 14, 10));
+  v = wrap(v, h, bits(st.clamp_, 2, 2), bits(st.clamp_, 24, 10), bits(st.clamp_, 34, 10));
+  uint t = texel(st, u & 2047, v & 2047);
+  int tr = int(t & 0xFFu), tg = int((t >> 8) & 0xFFu), tb = int((t >> 16) & 0xFFu), ta = int(t >> 24);
+  bool tcc = bits(st.tex0, 34, 1) != 0u;
+  switch (bits(st.tex0, 35, 2)) {
+    case 0u:  // MODULATE
+      r = clamp255((tr * r) >> 7);
+      g = clamp255((tg * g) >> 7);
+      b = clamp255((tb * b) >> 7);
+      if (tcc) a = clamp255((ta * a) >> 7);
+      break;
+    case 1u:  // DECAL
+      r = tr; g = tg; b = tb;
+      if (tcc) a = ta;
+      break;
+    case 2u:  // HIGHLIGHT
+      r = clamp255(((tr * r) >> 7) + a);
+      g = clamp255(((tg * g) >> 7) + a);
+      b = clamp255(((tb * b) >> 7) + a);
+      if (tcc) a = clamp255(ta + a);
+      break;
+    default:  // HIGHLIGHT2
+      r = clamp255(((tr * r) >> 7) + a);
+      g = clamp255(((tg * g) >> 7) + a);
+      b = clamp255(((tb * b) >> 7) + a);
+      if (tcc) a = ta;
+      break;
+  }
+}
+
+void shade(State st, Frag f) {
+  if (f.x < int(bits(st.scissor, 0, 11)) || f.x > int(bits(st.scissor, 16, 11)) ||
+      f.y < int(bits(st.scissor, 32, 11)) || f.y > int(bits(st.scissor, 48, 11)))
+    return;
+  if (f.x < 0 || f.y < 0 || f.x >= 2048 || f.y >= 2048) return;
+
+  int r = f.r, g = f.g, b = f.b, a = f.a;
+  if ((st.flags & FLAG_TME) != 0u) sample_texture(st, f, r, g, b, a);
+  if ((st.flags & FLAG_FGE) != 0u) {
+    int fc = f.fog;
+    r = (fc * r + (255 - fc) * int(bits(st.fogcol, 0, 8))) >> 8;
+    g = (fc * g + (255 - fc) * int(bits(st.fogcol, 8, 8))) >> 8;
+    b = (fc * b + (255 - fc) * int(bits(st.fogcol, 16, 8))) >> 8;
+  }
+
+  uint fbp = bits(st.frame, 0, 9) * 32u, fbw = bits(st.frame, 16, 6), fpsm = bits(st.frame, 24, 6);
+  uint fbmsk = uint(st.frame >> 32);
+  uint zbp = bits(st.zbuf, 0, 9) * 32u, zpsm = bits(st.zbuf, 24, 4) | 0x30u;
+  bool zmsk = bits(st.zbuf, 32, 1) != 0u;
+  bool write_fb = true;
+  bool alpha_only_rgb = false;
+  uint x = uint(f.x), y = uint(f.y);
+
+  if (bits(st.test, 0, 1) != 0u) {
+    int aref = int(bits(st.test, 4, 8));
+    bool pass;
+    switch (bits(st.test, 1, 3)) {
+      case 0u: pass = false; break;
+      case 1u: pass = true; break;
+      case 2u: pass = a < aref; break;
+      case 3u: pass = a <= aref; break;
+      case 4u: pass = a == aref; break;
+      case 5u: pass = a >= aref; break;
+      case 6u: pass = a > aref; break;
+      default: pass = a != aref; break;
+    }
+    if (!pass) {
+      switch (bits(st.test, 12, 2)) {
+        case 0u: return;
+        case 1u: zmsk = true; break;
+        case 2u: write_fb = false; break;
+        default: zmsk = true; alpha_only_rgb = true; break;
+      }
+    }
+  }
+
+  uint dst = mem_read(fpsm, fbp, fbw, x, y);
+  int dr, dg, db, da;
+  bool fb16 = fpsm == PSMCT16 || fpsm == PSMCT16S;
+  if (fb16) {
+    dr = int((dst & 31u) << 3);
+    dg = int(((dst >> 5) & 31u) << 3);
+    db = int(((dst >> 10) & 31u) << 3);
+    da = (dst & 0x8000u) != 0u ? 0x80 : 0;
+  } else {
+    dr = int(dst & 0xFFu);
+    dg = int((dst >> 8) & 0xFFu);
+    db = int((dst >> 16) & 0xFFu);
+    da = fpsm == PSMCT24 ? 0x80 : int(dst >> 24);
+  }
+
+  if (bits(st.test, 14, 1) != 0u && fpsm != PSMCT24) {
+    bool msb = (da & 0x80) != 0;
+    if (msb != (bits(st.test, 15, 1) != 0u)) return;
+  }
+
+  uint zmax = zpsm == PSMZ32 ? 0xFFFFFFFFu : zpsm == PSMZ24 ? 0xFFFFFFu : 0xFFFFu;
+  uint z = min(f.z, zmax);
+  if (bits(st.test, 16, 1) != 0u) {
+    uint zd = mem_read(zpsm, zbp, fbw, x, y);
+    switch (bits(st.test, 17, 2)) {
+      case 0u: return;
+      case 1u: break;
+      case 2u: if (z < zd) return; break;
+      default: if (z <= zd) return; break;
+    }
+  }
+
+  if ((st.flags & FLAG_ABE) != 0u && (bits(st.pabe, 0, 1) == 0u || (a & 0x80) != 0)) {
+    uint sa = bits(st.alpha, 0, 2), sb = bits(st.alpha, 2, 2), sc = bits(st.alpha, 4, 2), sd = bits(st.alpha, 6, 2);
+    int fix = int(bits(st.alpha, 32, 8));
+    ivec3 cs = ivec3(r, g, b), cd = ivec3(dr, dg, db), z3 = ivec3(0);
+    int ca = sc == 0u ? a : sc == 1u ? da : fix;
+    ivec3 va = sa == 0u ? cs : sa == 1u ? cd : z3;
+    ivec3 vb = sb == 0u ? cs : sb == 1u ? cd : z3;
+    ivec3 vd = sd == 0u ? cs : sd == 1u ? cd : z3;
+    ivec3 o = (((va - vb) * ca) >> 7) + vd;
+    r = o.x; g = o.y; b = o.z;
+  }
+  if (bits(st.colclamp, 0, 1) != 0u) {
+    r = clamp255(r); g = clamp255(g); b = clamp255(b);
+  } else {
+    r &= 0xFF; g &= 0xFF; b &= 0xFF;
+  }
+  if (bits(st.fba, 0, 1) != 0u) a |= 0x80;
+
+  if (alpha_only_rgb) fbmsk |= 0xFF000000u;
+  if (write_fb) {
+    uint o;
+    if (fb16) {
+      o = uint((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) != 0 ? 0x8000 : 0));
+      uint m = ((fbmsk >> 3) & 0x1Fu) | (((fbmsk >> 11) & 0x1Fu) << 5) | (((fbmsk >> 19) & 0x1Fu) << 10) |
+               ((fbmsk >> 31) << 15);
+      o = (dst & m) | (o & ~m);
+    } else {
+      o = uint(r | (g << 8) | (b << 16) | ((a & 0xFF) << 24));
+      o = (dst & fbmsk) | (o & ~fbmsk);
+    }
+    mem_write(fpsm, fbp, fbw, x, y, o);
+  }
+  if (!zmsk) mem_write(zpsm, zbp, fbw, x, y, z);
+}
+
+Frag vertex_frag(Vtx v, int x, int y) {
+  Frag f;
+  f.x = x;
+  f.y = y;
+  f.z = v.z;
+  f.r = int(v.rgba & 0xFFu);
+  f.g = int((v.rgba >> 8) & 0xFFu);
+  f.b = int((v.rgba >> 16) & 0xFFu);
+  f.a = int(v.rgba >> 24);
+  f.s = v.s; f.t = v.t; f.q = v.q;
+  f.u = v.u; f.v = v.v;
+  f.fog = int(v.fog);
+  return f;
+}
+
+int64_t edge(Vtx p0, Vtx p1, int64_t px, int64_t py) {
+  return int64_t(p1.x - p0.x) * (py - int64_t(p0.y)) - int64_t(p1.y - p0.y) * (px - int64_t(p0.x));
+}
+
+void draw(uint index, int x, int y) {
+  Prim p = prims[index];
+  if (x < p.minx || x > p.maxx || y < p.miny || y > p.maxy) return;
+  State st = states[p.state];
+  if (p.type == TYPE_POINT) {
+    shade(st, vertex_frag(p.v[0], x, y));
+    return;
+  }
+  if (p.type == TYPE_SPRITE) {
+    Vtx tl = p.v[0], br = p.v[1];
+    float dx = float(br.x - tl.x), dy = float(br.y - tl.y);
+    float tx = dx > 0.0 ? float(x * 16 - tl.x) / dx : 0.0;
+    float ty = dy > 0.0 ? float(y * 16 - tl.y) / dy : 0.0;
+    Frag f = vertex_frag(br, x, y);
+    f.s = tl.s + (br.s - tl.s) * tx;
+    f.t = tl.t + (br.t - tl.t) * ty;
+    f.u = tl.u + (br.u - tl.u) * tx;
+    f.v = tl.v + (br.v - tl.v) * ty;
+    shade(st, f);
+    return;
+  }
+  // Triangle.
+  Vtx a = p.v[0], b = p.v[1], d = p.v[2];
+  int64_t px = int64_t(x) * 16, py = int64_t(y) * 16;
+  int64_t w0 = edge(b, d, px, py), w1 = edge(d, a, px, py), w2 = edge(a, b, px, py);
+  if (w0 - int64_t(p.bias & 1u) < 0 || w1 - int64_t((p.bias >> 1) & 1u) < 0 || w2 - int64_t((p.bias >> 2) & 1u) < 0)
+    return;
+  double inv = 1.0 / double(p.area);
+  double l0 = double(w0) * inv, l1 = double(w1) * inv, l2 = double(w2) * inv;
+  float f0 = float(l0), f1 = float(l1), f2 = float(l2);
+  Frag f;
+  f.x = x;
+  f.y = y;
+  f.z = uint(clamp(double(a.z) * l0 + double(b.z) * l1 + double(d.z) * l2, 0.0, 4294967295.0));
+  vec4 ca = unpackUnorm4x8(a.rgba) * 255.0, cb = unpackUnorm4x8(b.rgba) * 255.0, cd = unpackUnorm4x8(d.rgba) * 255.0;
+  ivec4 c = ivec4(ca * f0 + cb * f1 + cd * f2);
+  f.r = c.x; f.g = c.y; f.b = c.z; f.a = c.w;
+  f.s = a.s * f0 + b.s * f1 + d.s * f2;
+  f.t = a.t * f0 + b.t * f1 + d.t * f2;
+  f.q = a.q * f0 + b.q * f1 + d.q * f2;
+  f.u = a.u * f0 + b.u * f1 + d.u * f2;
+  f.v = a.v * f0 + b.v * f1 + d.v * f2;
+  f.fog = int(float(a.fog) * f0 + float(b.fog) * f1 + float(d.fog) * f2);
+  shade(st, f);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  for (uint i = tid; i < kMaxPrims / 32u; i += 256u) covered[i] = 0u;
+  barrier();
+
+  ivec2 t0 = ivec2(pc.origin_x, pc.origin_y) + ivec2(gl_WorkGroupID.xy) * 16;
+  ivec2 t1 = t0 + 15;
+  for (uint j = tid; j < pc.count; j += 256u) {
+    Prim p = prims[pc.first + j];
+    if (p.maxx >= t0.x && p.minx <= t1.x && p.maxy >= t0.y && p.miny <= t1.y)
+      atomicOr(covered[j >> 5], 1u << (j & 31u));
+  }
+  barrier();
+
+  ivec2 pix = t0 + ivec2(gl_LocalInvocationID.xy);
+  uint words = (pc.count + 31u) / 32u;
+  for (uint w = 0u; w < words; ++w) {
+    uint m = covered[w];
+    while (m != 0u) {
+      int bit = findLSB(m);
+      m &= m - 1u;
+      draw(pc.first + w * 32u + uint(bit), pix.x, pix.y);
+    }
+  }
+}
