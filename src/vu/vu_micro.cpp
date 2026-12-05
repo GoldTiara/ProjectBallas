@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vu/vu_micro.h"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -292,20 +293,255 @@ uint64_t vu0_run(Context& c, uint32_t start) {
   return pairs;
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Pipeline timing. Values are computed when an instruction issues, but what
+// other instructions see of the flags, Q and P depends on time: FMAC results
+// (and the MAC, status and clip flags they set) are ready 4 cycles after
+// issue, DIV/SQRT/RSQRT produce Q and the EFU produces P after their own
+// latencies. An instruction that reads a VF register still in flight stalls
+// until it is ready, which changes which flags a later FC/FS/FM instruction
+// sees. Clipping code depends on this.
+// ---------------------------------------------------------------------------
+
+uint8_t lanes_of(uint32_t dest) {  // dest has x in bit 3; lanes have x in bit 0
+  return uint8_t(((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8));
+}
+
+struct Hazards {
+  struct Read {
+    uint8_t reg, lanes;
+  };
+  Read reads[4];
+  uint8_t nreads = 0;
+  bool fmac = false;                // the upper instruction goes through the FMAC pipeline
+  uint8_t wreg = 0, wlanes = 0;     // its VF result
+  uint8_t lower_wreg = 0;           // VF written by the lower instruction (no latency)
+  uint8_t q_lat = 0, p_lat = 0;     // DIV/SQRT/RSQRT, EFU
+  bool waitq = false, waitp = false;
+
+  void read(uint32_t reg, uint8_t lanes) {
+    if (reg && lanes && nreads < 4) reads[nreads++] = {uint8_t(reg), lanes};
+  }
+};
+
+void upper_hazards(uint32_t w, Hazards& h) {
+  const uint32_t fs = fs_(w), ft = ft_(w);
+  const uint8_t d = lanes_of(dest_(w)), bc = uint8_t(1u << (w & 3));
+  const uint32_t funct = w & 0x3F;
+  if (funct < 0x3C) {
+    if (funct < 0x1C) {  // bc forms
+      h.read(fs, d);
+      h.read(ft, bc);
+    } else if (funct < 0x28) {  // q and i forms
+      h.read(fs, d);
+    } else if (funct == 0x2E) {  // OPMSUB
+      h.read(fs, 7);
+      h.read(ft, 7);
+    } else {
+      h.read(fs, d);
+      h.read(ft, d);
+    }
+  } else {
+    const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
+    if (op == 0x2F) return;  // NOP
+    if (op < 0x10 || (op >= 0x18 && op <= 0x1B)) {  // ACC bc forms
+      h.read(fs, d);
+      h.read(ft, bc);
+    } else if (op == 0x1F) {  // CLIP
+      h.read(fs, 7);
+      h.read(ft, 8);
+    } else if (op == 0x2E) {  // OPMULA
+      h.read(fs, 7);
+      h.read(ft, 7);
+    } else if (op >= 0x28) {
+      h.read(fs, d);
+      h.read(ft, d);
+    } else {  // ITOF, FTOI, ABS, q and i forms
+      h.read(fs, d);
+    }
+  }
+  h.fmac = true;
+  h.wreg = uint8_t(upper_dest(w));
+  h.wlanes = d;
+}
+
+uint8_t efu_latency(uint32_t ext) {
+  switch (ext) {
+    case 0x70: return 11;  // ESADD
+    case 0x71: return 18;  // ERSADD
+    case 0x72: return 18;  // ELENG
+    case 0x73: return 24;  // ERLENG
+    case 0x76: return 12;  // ESUM
+    case 0x78: return 12;  // ESQRT
+    case 0x79: return 18;  // ERSQRT
+    case 0x7A: return 12;  // ERCPR
+    case 0x7C: return 29;  // ESIN
+    case 0x7E: return 44;  // EEXP
+    default: return 54;    // EATAN, EATANxy, EATANxz
+  }
+}
+
+void lower_hazards(uint32_t w, Hazards& h) {
+  const uint32_t op = w >> 25, is = fs_(w), it = ft_(w);
+  const uint8_t d = lanes_of(dest_(w));
+  if (op == 0x00) h.lower_wreg = uint8_t(it);  // LQ
+  if (op == 0x01) h.read(is, d);               // SQ
+  if (op != 0x40 || (w & 0x3F) < 0x3C) return;
+  const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
+  const uint8_t fsf = uint8_t(1u << ((w >> 21) & 3)), ftf = uint8_t(1u << ((w >> 23) & 3));
+  switch (ext) {
+    case 0x30: h.read(is, d); h.lower_wreg = uint8_t(it); return;   // MOVE
+    case 0x31: h.read(is, 15); h.lower_wreg = uint8_t(it); return;  // MR32
+    case 0x34: case 0x36: h.lower_wreg = uint8_t(it); return;      // LQI, LQD
+    case 0x35: case 0x37: h.read(is, d); return;                   // SQI, SQD
+    case 0x38: h.read(is, fsf); h.read(it, ftf); h.q_lat = 7; return;   // DIV
+    case 0x39: h.read(it, ftf); h.q_lat = 7; return;                    // SQRT
+    case 0x3A: h.read(is, fsf); h.read(it, ftf); h.q_lat = 13; return;  // RSQRT
+    case 0x3B: h.waitq = true; return;                                  // WAITQ
+    case 0x3C: case 0x42: case 0x43: h.read(is, fsf); return;           // MTIR, RINIT, RXOR
+    case 0x3D: case 0x40: case 0x41: case 0x64: h.lower_wreg = uint8_t(it); return;  // MFIR, RNEXT, RGET, MFP
+    case 0x7B: h.waitp = true; return;                                  // WAITP
+    default:
+      if (ext >= 0x70 && ext <= 0x7E) {  // EFU
+        h.read(is, ext >= 0x78 ? fsf : uint8_t(15));
+        h.p_lat = efu_latency(ext);
+      }
+      return;
+  }
+}
+
+void pair_hazards(uint32_t lo_w, uint32_t up_w, Hazards& h) {
+  h = Hazards{};
+  upper_hazards(up_w, h);
+  if (!(up_w & 0x80000000u)) lower_hazards(lo_w, h);
+}
+
+struct Flags {
+  uint32_t mac, status, clip;
+};
+
+class Pipeline {
+ public:
+  explicit Pipeline(const Context& c) : visible_{c.vmac, c.vstatus, c.vclip} {}
+
+  // Issues a pair: stalls for its inputs, then retires what is done by then.
+  void issue(Context& c, const Hazards& h) {
+    uint64_t need = t_;
+    for (int i = 0; i < h.nreads; ++i) {
+      const uint64_t* r = ready_[h.reads[i].reg];
+      for (int l = 0; l < 4; ++l)
+        if ((h.reads[i].lanes >> l) & 1) need = std::max(need, r[l]);
+    }
+    if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
+    if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
+    t_ = need;
+    if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
+    if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
+    while (n_ && events_[head_].at <= t_) {
+      visible_ = events_[head_].flags;
+      head_ = (head_ + 1) & 7;
+      --n_;
+    }
+  }
+
+  // After the upper instruction ran: its flags and result arrive later.
+  void upper_done(const Context& c, const Hazards& h) {
+    if (!h.fmac) return;
+    if (n_ == 8) {
+      visible_ = events_[head_].flags;
+      head_ = (head_ + 1) & 7;
+      --n_;
+    }
+    events_[(head_ + n_) & 7] = {t_ + 4, {c.vmac, c.vstatus, c.vclip}};
+    ++n_;
+    if (h.wreg)
+      for (int l = 0; l < 4; ++l)
+        if ((h.wlanes >> l) & 1) ready_[h.wreg][l] = t_ + 4;
+  }
+
+  const Flags& visible() const { return visible_; }
+
+  // FSSET/FCSET (or the divide flags) changed status or clip directly.
+  void overwrite(uint32_t status, uint32_t clip) {
+    visible_.status = status, visible_.clip = clip;
+    for (int i = 0; i < n_; ++i) {
+      Flags& f = events_[(head_ + i) & 7].flags;
+      f.status = status, f.clip = clip;
+    }
+  }
+
+  // Q and P computed by the lower instruction appear after their latency.
+  void delay_q(Context& c, float before, uint8_t lat) {
+    q_next_ = c.vq, c.vq = before, q_at_ = t_ + lat, q_busy_ = true;
+  }
+  void delay_p(Context& c, float before, uint8_t lat) {
+    p_next_ = c.vp, c.vp = before, p_at_ = t_ + lat, p_busy_ = true;
+  }
+
+  void lower_wrote(const Hazards& h) {
+    if (h.lower_wreg && h.lower_wreg != h.wreg)
+      for (uint64_t& r : ready_[h.lower_wreg]) r = 0;
+  }
+
+  void next() { ++t_; }
+
+  // The program ended: everything in flight completes.
+  void drain(Context& c) {
+    if (q_busy_) c.vq = q_next_;
+    if (p_busy_) c.vp = p_next_;
+  }
+
+ private:
+  struct Event {
+    uint64_t at;
+    Flags flags;
+  };
+  uint64_t t_ = 0;
+  uint64_t ready_[32][4] = {};
+  Flags visible_;
+  Event events_[8] = {};
+  int head_ = 0, n_ = 0;
+  float q_next_ = 0, p_next_ = 0;
+  uint64_t q_at_ = 0, p_at_ = 0;
+  bool q_busy_ = false, p_busy_ = false;
+};
+
+// Runs the lower instruction of a pair against the visible flags, Q and P.
+// `latest` holds the flags as the upper instruction left them.
+void run_lower(Context& c, const VuUnit& u, uint32_t lo_w, uint32_t pc, Branch& br, Pipeline& pipe,
+               const Hazards& h, bool uses_flags) {
+  const float q_before = c.vq, p_before = c.vp;
+  if (uses_flags) {
+    const Flags latest{c.vmac, c.vstatus, c.vclip};
+    const Flags& visible = pipe.visible();
+    c.vmac = visible.mac;
+    c.vstatus = visible.status;
+    c.vclip = visible.clip;
+    lower(c, u, lo_w, pc, br);
+    const Flags written{c.vmac, c.vstatus, c.vclip};
+    c.vmac = latest.mac;
+    c.vstatus = written.status != visible.status ? written.status : latest.status;
+    c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
+    if (c.vstatus != latest.status || c.vclip != latest.clip) pipe.overwrite(c.vstatus, c.vclip);
+  } else {
+    lower(c, u, lo_w, pc, br);
+  }
+  if (h.q_lat) pipe.delay_q(c, q_before, h.q_lat);
+  if (h.p_lat) pipe.delay_p(c, p_before, h.p_lat);
+  pipe.lower_wrote(h);
+}
+
+}  // namespace
+
 uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
   const uint32_t kMicroMask = u.micro_size - 1;
   uint32_t pc = start & kMicroMask & ~7u;
   Branch pending;          // branch taken by the previous pair (delay slot)
   bool end_next = false;   // E bit seen: run one more pair
   uint64_t pairs = 0;
-  // Flags take 4 cycles to become visible: the lower instruction of a pair
-  // reads the MAC/status/clip values produced 4 pairs earlier.
-  struct Flags {
-    uint32_t mac, status, clip;
-  };
-  constexpr int kLatency = 4;
-  Flags hist[kLatency];
-  for (Flags& f : hist) f = {c.vmac, c.vstatus, c.vclip};
+  Pipeline pipe(c);
   for (;;) {
     uint32_t lo_w, up_w;
     std::memcpy(&lo_w, u.micro + pc, 4);
@@ -314,6 +550,9 @@ uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t*
 
     const bool ibit = up_w & 0x80000000u;
     const bool ebit = up_w & 0x40000000u;
+    Hazards h;
+    pair_hazards(lo_w, up_w, h);
+    pipe.issue(c, h);
 
     // Upper first, keeping what the lower instruction must see.
     const uint32_t ud = upper_dest(up_w);
@@ -323,30 +562,18 @@ uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t*
     c.vf[0].f[3] = 1.0f;
     if (upper_sets_flags(up_w)) update_flags(c, ud ? c.vf[ud] : c.vacc, dest_(up_w));
     const Reg128 after = c.vf[ud];
-
-    const Flags latest{c.vmac, c.vstatus, c.vclip};
-    const Flags visible = hist[pairs % kLatency];  // produced kLatency pairs ago
-    hist[pairs % kLatency] = latest;
+    pipe.upper_done(c, h);
 
     Branch br;
     if (ibit) {
       std::memcpy(&c.vi_reg, &lo_w, 4);  // the lower word is the I immediate
     } else {
       if (ud) c.vf[ud] = before;
-      c.vmac = visible.mac;
-      c.vstatus = visible.status;
-      c.vclip = visible.clip;
-      lower(c, u, lo_w, pc, br);
-      // FCSET/FSSET write the flag registers directly.
-      const Flags written{c.vmac, c.vstatus, c.vclip};
-      c.vmac = latest.mac;
-      c.vstatus = written.status != visible.status ? written.status : latest.status;
-      c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
-      if (c.vstatus != latest.status || c.vclip != latest.clip)
-        for (Flags& f : hist) f.status = c.vstatus, f.clip = c.vclip;
+      run_lower(c, u, lo_w, pc, br, pipe, h, true);
       if (ud) c.vf[ud] = after;  // the upper result wins
       c.vi[0] = 0;
     }
+    pipe.next();
 
     if (end_next) break;
     if (ebit) end_next = true;
@@ -363,6 +590,7 @@ uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t*
       break;
     }
   }
+  pipe.drain(c);
   if (end_pc) *end_pc = (pc + 8) & kMicroMask;
   return pairs;
 }
@@ -399,6 +627,7 @@ struct Pair {
   LowerKind lower = LowerKind::Nop;
   OpFn up_fn = nullptr;
   uint32_t up_m = 0;  // macro encoding of the upper instruction
+  Hazards hz;
 };
 
 struct Cache {
@@ -470,6 +699,7 @@ void decode_pair(Pair& p, uint32_t lo_w, uint32_t up_w) {
   p.sets_flags = !p.upper_nop && upper_sets_flags(up_w);
   p.up_m = kCop2Co | (up_w & 0x01FFFFFFu);
   p.up_fn = kOpFns[size_t(r5900::decode(p.up_m, 0).op)];
+  pair_hazards(lo_w, up_w, p.hz);
   if (p.ibit || lo_w == kLowerNop) {
     p.lower = LowerKind::Nop;
   } else {
@@ -487,12 +717,7 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
   Branch pending;
   bool end_next = false;
   uint64_t pairs = 0;
-  struct Flags {
-    uint32_t mac, status, clip;
-  };
-  constexpr int kLatency = 4;
-  Flags hist[kLatency];
-  for (Flags& f : hist) f = {c.vmac, c.vstatus, c.vclip};
+  Pipeline pipe(c);
   for (;;) {
     uint32_t lo_w, up_w;
     std::memcpy(&lo_w, u.micro + pc, 4);
@@ -500,6 +725,7 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
     Pair& p = cache.pairs[pc >> 3];
     if (!p.valid || p.lo_w != lo_w || p.up_w != up_w) decode_pair(p, lo_w, up_w);
     ++pairs;
+    pipe.issue(c, p.hz);
 
     Reg128 before, after;
     if (p.keep_ud) before = c.vf[p.ud];
@@ -510,33 +736,18 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
     c.vf[0] = Reg128{};
     c.vf[0].f[3] = 1.0f;
     if (p.keep_ud) after = c.vf[p.ud];
-
-    const Flags latest{c.vmac, c.vstatus, c.vclip};
-    const Flags visible = hist[pairs % kLatency];
-    hist[pairs % kLatency] = latest;
+    pipe.upper_done(c, p.hz);
 
     Branch br;
     if (p.ibit) {
       std::memcpy(&c.vi_reg, &lo_w, 4);
     } else if (p.lower != LowerKind::Nop) {
       if (p.keep_ud) c.vf[p.ud] = before;
-      if (p.lower == LowerKind::Flags) {
-        c.vmac = visible.mac;
-        c.vstatus = visible.status;
-        c.vclip = visible.clip;
-        lower(c, u, lo_w, pc, br);
-        const Flags written{c.vmac, c.vstatus, c.vclip};
-        c.vmac = latest.mac;
-        c.vstatus = written.status != visible.status ? written.status : latest.status;
-        c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
-        if (c.vstatus != latest.status || c.vclip != latest.clip)
-          for (Flags& f : hist) f.status = c.vstatus, f.clip = c.vclip;
-      } else {
-        lower(c, u, lo_w, pc, br);
-      }
+      run_lower(c, u, lo_w, pc, br, pipe, p.hz, p.lower == LowerKind::Flags);
       if (p.keep_ud) c.vf[p.ud] = after;
       c.vi[0] = 0;
     }
+    pipe.next();
 
     if (end_next) break;
     if (p.ebit) end_next = true;
@@ -553,6 +764,7 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
       break;
     }
   }
+  pipe.drain(c);
   if (end_pc) *end_pc = (pc + 8) & kMicroMask;
   return pairs;
 }
