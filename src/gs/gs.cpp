@@ -292,7 +292,9 @@ uint32_t Gs::texel(const Context& c, int u, int v) {
   };
 
   const uint32_t raw = mem_.read(psm, tbp, tbw, uint32_t(u), uint32_t(v));
-  switch (psm) {
+  // Depth formats read as textures hold colours like their CT counterparts
+  // (Z32/Z24/Z16/Z16S -> CT32/CT24/CT16/CT16S); only the swizzle differs.
+  switch (psm >= kPsmZ32 ? psm & ~0x30u : psm) {
     case kPsmCt32: return raw;
     case kPsmCt24: {
       const uint32_t a = (aem && !(raw & 0xFFFFFF)) ? 0 : ta0;
@@ -385,6 +387,7 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
 
   const uint32_t fbp = bits(c.frame, 0, 9) * 32, fbw = bits(c.frame, 16, 6);
   const uint32_t fpsm = bits(c.frame, 24, 6);
+  const uint32_t fcls = fpsm >= kPsmZ32 ? fpsm & ~0x30u : fpsm;  // a depth format holds colour like CT
   uint32_t fbmsk = uint32_t(c.frame >> 32);
   const uint32_t zbp = bits(c.zbuf, 0, 9) * 32, zpsm = bits(c.zbuf, 24, 4) | 0x30;
   bool zmsk = bits(c.zbuf, 32, 1);
@@ -418,7 +421,7 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
   // Destination colour (needed by DATE and blending).
   const uint32_t dst = mem_.read(fpsm, fbp, fbw, uint32_t(f.x), uint32_t(f.y));
   int dr, dg, db, da;
-  if (fpsm == kPsmCt16 || fpsm == kPsmCt16S) {
+  if (fcls == kPsmCt16 || fcls == kPsmCt16S) {
     dr = int((dst & 31) << 3);
     dg = int(((dst >> 5) & 31) << 3);
     db = int(((dst >> 10) & 31) << 3);
@@ -427,11 +430,11 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
     dr = int(dst & 0xFF);
     dg = int((dst >> 8) & 0xFF);
     db = int((dst >> 16) & 0xFF);
-    da = fpsm == kPsmCt24 ? 0x80 : int(dst >> 24);
+    da = fcls == kPsmCt24 ? 0x80 : int(dst >> 24);
   }
 
   // Destination alpha test.
-  if (bits(c.test, 14, 1) && fpsm != kPsmCt24) {
+  if (bits(c.test, 14, 1) && fcls != kPsmCt24) {
     const bool msb = da & 0x80;
     if (msb != bool(bits(c.test, 15, 1))) return;
   }
@@ -475,7 +478,7 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
   if (alpha_only_rgb) fbmsk |= 0xFF000000u;
   if (write_fb) {
     uint32_t out;
-    if (fpsm == kPsmCt16 || fpsm == kPsmCt16S) {
+    if (fcls == kPsmCt16 || fcls == kPsmCt16S) {
       out = uint32_t((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) ? 0x8000 : 0));
       const uint32_t m = ((fbmsk >> 3) & 0x1F) | (((fbmsk >> 11) & 0x1F) << 5) |
                          (((fbmsk >> 19) & 0x1F) << 10) | ((fbmsk >> 31) << 15);

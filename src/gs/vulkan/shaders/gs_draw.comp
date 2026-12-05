@@ -68,6 +68,8 @@ uint texel(State st, int u, int v) {
   bool aem = bits(st.texa, 15, 1) != 0u;
 
   uint raw = mem_read(psm, tbp, tbw, uint(u), uint(v));
+  // Depth formats as textures hold colours like their CT counterparts.
+  if (psm >= PSMZ32) psm &= ~0x30u;
   uint p16;
   if (psm == PSMCT32) return raw;
   if (psm == PSMCT24) {
@@ -190,7 +192,8 @@ void shade(State st, Frag f) {
 
   uint dst = mem_read(fpsm, fbp, fbw, x, y);
   int dr, dg, db, da;
-  bool fb16 = fpsm == PSMCT16 || fpsm == PSMCT16S;
+  uint fcls = fpsm >= PSMZ32 ? fpsm & ~0x30u : fpsm;  // a depth format holds colour like CT
+  bool fb16 = fcls == PSMCT16 || fcls == PSMCT16S;
   if (fb16) {
     dr = int((dst & 31u) << 3);
     dg = int(((dst >> 5) & 31u) << 3);
@@ -200,10 +203,10 @@ void shade(State st, Frag f) {
     dr = int(dst & 0xFFu);
     dg = int((dst >> 8) & 0xFFu);
     db = int((dst >> 16) & 0xFFu);
-    da = fpsm == PSMCT24 ? 0x80 : int(dst >> 24);
+    da = fcls == PSMCT24 ? 0x80 : int(dst >> 24);
   }
 
-  if (bits(st.test, 14, 1) != 0u && fpsm != PSMCT24) {
+  if (bits(st.test, 14, 1) != 0u && fcls != PSMCT24) {
     bool msb = (da & 0x80) != 0;
     if (msb != (bits(st.test, 15, 1) != 0u)) return;
   }

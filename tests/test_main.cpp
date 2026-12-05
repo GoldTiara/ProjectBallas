@@ -129,6 +129,18 @@ static void test_gs_draw() {
   CHECK(gs->mem().read(kPsmCt32, 0, 1, 8, 21) == 5);
   CHECK(gs->mem().read(kPsmCt32, 0, 1, 11, 21) == 8);
   CHECK(gif.idle(3));
+
+  // A depth-format texture holds colours (games copy the frame through one):
+  // a DECAL sprite reading Z24 must copy RGB, not look it up in the CLUT.
+  gs->mem().write(kPsmZ24, 64, 1, 2, 3, 0x00A1B2C3);
+  qw(6 | (1ull << 15) | (1ull << 60), 0xE);
+  ad(kTex0_1, 64ull | (1ull << 14) | (uint64_t(kPsmZ24) << 20) | (6ull << 26) | (6ull << 30) | (1ull << 35));
+  ad(kPrim, 6 | (1 << 4) | (1 << 8));                       // sprite, TME, FST (UV)
+  ad(kRgbaq, 0x80000000);
+  ad(kUv, (2ull * 16 + 8) | ((3ull * 16 + 8) << 16));
+  ad(kXyz2, (40ull * 16) | ((40ull * 16) << 16));
+  ad(kXyz2, (41ull * 16) | ((41ull * 16) << 16));
+  CHECK((gs->mem().read(kPsmCt32, 0, 1, 40, 40) & 0xFFFFFF) == 0xA1B2C3);
 }
 
 // Draws the same random scene with the software reference and the Vulkan
