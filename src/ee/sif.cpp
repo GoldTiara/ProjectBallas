@@ -147,7 +147,7 @@ void Sif::handle_command(uint32_t a) {
         const uint32_t base = srv->iop_buf & (kIopRamSize - 1);
         std::copy_n(call.data.begin(), std::min<size_t>(call.data.size(), kIopRamSize - base), iop_ram_.begin() + base);
       } else {
-        std::fprintf(stderr, "[sif] call to unimplemented server 0x%08x fn %u (send %u, recv %u)\n", sid, fno,
+        std::fprintf(stderr, "[sif] call to unimplemented server 0x%08x sd %08x fn %u (send %u, recv %u)\n", sid, sd, fno,
                      send_size, recv_size);
       }
       reply.resize(recv_size, 0);

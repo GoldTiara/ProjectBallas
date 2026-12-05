@@ -288,14 +288,14 @@ void Kernel::dump_threads() const {
 }
 
 uint64_t Kernel::now_hsync() const {
-  const auto dt = std::chrono::steady_clock::now() - start_time_;
+  const auto dt = std::chrono::steady_clock::now() - start_time_ - gs_time_;
   const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
   return us * kHsyncPerSecond / 1000000 + idle_hsync_;
 }
 
 uint64_t Kernel::now_cycles() const {
   if (in_interrupt_) return handler_cycles_;
-  const auto dt = std::chrono::steady_clock::now() - start_time_;
+  const auto dt = std::chrono::steady_clock::now() - start_time_ - gs_time_;
   const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
   return us * (kBusClock / 1000000) + idle_hsync_ * kCyclesPerHsync;
 }
@@ -428,6 +428,7 @@ void Kernel::poll_events(bool idle) {
     }
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
+    GsClock gs_clock(*this);
     if (frame_every_ > 0 && stats_.vblanks % uint64_t(frame_every_) == 0) dump_frame();
     if (frame_sink_ && stats_.vblanks % uint64_t(sink_every_) == 0) {
       int w = 0, h = 0;
@@ -842,6 +843,7 @@ int64_t Kernel::dispatch(int num, uint32_t a0, uint32_t a1, uint32_t a2, uint32_
     // SIF (EE <-> IOP), answered by the virtual IOP.
     case 0x76: return sif_.dma_stat(a0);
     case 0x77: {
+      if (sif_.trace) std::fprintf(stderr, "[sif] SetDma from thread %d ra %08x\n", current_, c_.gpr[31].uw[0]);
       return sif_.set_dma(a0, a1);
     }
     case 0x78: return 0;  // SifSetDChain: SIF0 receive is always armed
@@ -1260,6 +1262,7 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     return;
   }
   if ((reg & ~0xFu) == kVif1Fifo) {
+    GsClock gs_clock(*this);
     // 128-bit FIFO writes arrive as two 64-bit halves, low first.
     if (bytes == 8) {
       vif1_fifo_word(uint32_t(value));
@@ -1270,6 +1273,7 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     return;
   }
   if ((reg & ~0xFu) == kGifFifo) {
+    GsClock gs_clock(*this);
     gif_.write_word(3, uint32_t(value));
     if (bytes == 8) gif_.write_word(3, uint32_t(value >> 32));
     gs_events();
@@ -1304,12 +1308,14 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
       });
     }
     if (ch == 1 && (value & 1)) {  // to VIF1
+      GsClock gs_clock(*this);
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
         for (int i = 0; i < n; ++i) vif1_fifo_word(words[i]);
       });
       gs_events();
     }
     if (ch == 2) {  // GIF path 3 (tags are not transferred)
+      GsClock gs_clock(*this);
       dma_walk(reg, uint32_t(value) & ~0x40u, [this](const uint32_t* words, int n) {
         for (int i = 0; i < n; ++i) gif_.write_word(3, words[i]);
       });

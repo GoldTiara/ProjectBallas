@@ -262,6 +262,16 @@ class Kernel : public Hooks {
   uint64_t gs_csr_ = 0x551B0000;
 
   std::chrono::steady_clock::time_point start_time_;
+  // Host time spent emulating the GS (drawing, presenting frames). On a PS2
+  // the GS works in parallel with the EE, so this time is taken out of the
+  // guest clock; otherwise slow drawing would make vblanks outrun the game.
+  std::chrono::steady_clock::duration gs_time_{};
+  struct GsClock {
+    explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) {}
+    ~GsClock() { k_.gs_time_ += std::chrono::steady_clock::now() - t0_; }
+    Kernel& k_;
+    std::chrono::steady_clock::time_point t0_;
+  };
   uint64_t next_vblank_ = 0;  // in hsync units
   uint64_t idle_hsync_ = 0;   // time skipped while idle (fast-forward)
 
