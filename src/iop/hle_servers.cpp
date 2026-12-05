@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 
+#include "iop/pad.h"
 #include "runtime/memory.h"
 
 namespace ballas::iop {
@@ -267,8 +268,7 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uin
   });
 
   // PADMAN: controller ports. The pad buffers live in EE memory; libpad
-  // reads the state the IOP writes there. No input source is connected yet,
-  // so the pads report "connected, no buttons pressed, sticks centred".
+  // reads the state the IOP writes there (see iop/pad.h).
   auto pad = [](Call& c) -> Bytes {
     Bytes r(std::max<uint32_t>(c.recv_size, 32), 0);
     auto ret = [&](size_t i, uint32_t v) { if ((i + 1) * 4 <= r.size()) std::memcpy(r.data() + i * 4, &v, 4); };
@@ -278,26 +278,7 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uin
       case 0x01: case 0x80000100: {  // open(port, slot, buffer)
         const uint32_t port = arg32(c, 1), slot = arg32(c, 2), buf = arg32(c, 4);
         std::fprintf(stderr, "[pad] open port %u slot %u buffer %08x\n", port, slot, buf);
-        auto b8 = [&](uint32_t off, uint8_t v) { mem::write<uint8_t>(ee, buf + off, v); };
-        auto b32 = [&](uint32_t off, uint32_t v) { mem::write<uint32_t>(ee, buf + off, v); };
-        const bool ex = mem::read<uint8_t>(ee, buf) == 0xFF && mem::read<uint8_t>(ee, buf + 0x80) == 0xFF;
-        if (ex) {
-          const uint8_t data[8] = {0, 0x73, 0xFF, 0xFF, 0x7F, 0x7F, 0x7F, 0x7F};
-          for (uint32_t i = 0; i < 32; ++i) b8(i, i < 8 ? data[i] : 0);
-          b32(0x58, 0); b32(0x60, 32); b8(0x64, 1); b8(0x65, 0x70); b8(0x68, 4); b8(0x69, 0);
-          mem::write<uint16_t>(ee, buf + 0x50, 7);
-          b8(0x70, 6); b8(0x71, 0); b8(0x72, 1);
-        } else {
-          const uint32_t frame_size = mem::read<uint8_t>(ee, buf + 0x88) == 0xFF ? 0x80 : 0x40;
-          for (uint32_t f = 0; f < 2; ++f) {
-            const uint32_t base = f * frame_size;
-            b32(base + 0x00, f);
-            b8(base + 0x04, 6); b8(base + 0x05, 0); b8(base + 0x06, 1);
-            const uint8_t data[8] = {0, 0x73, 0xFF, 0xFF, 0x7F, 0x7F, 0x7F, 0x7F};
-            for (uint32_t i = 0; i < 32; ++i) b8(base + 0x08 + i, i < 8 ? data[i] : 0);
-            b32(base + 0x28, 32);
-          }
-        }
+        pads().open(ee, port, slot, buf);
         ret(3, 1);
         break;
       }

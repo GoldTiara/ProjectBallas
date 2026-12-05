@@ -16,8 +16,50 @@ namespace {
 constexpr uint32_t kMaxFrames = 2;  // frames in flight
 }  // namespace
 
+// Keyboard layout, close to the PC version's defaults:
+//   WASD left stick, IJKL right stick (camera), arrows d-pad,
+//   Space cross (sprint), Left Shift square (jump), F/Return triangle (enter
+//   vehicle), E circle (attack / fire), Q L1, R R1, Z L2, C R2,
+//   Return start, Backspace select.
+struct KeyBind {
+  SDL_Scancode key;
+  uint16_t button;
+};
+constexpr KeyBind kKeyButtons[] = {
+    {SDL_SCANCODE_UP, PadInput::kUp},         {SDL_SCANCODE_DOWN, PadInput::kDown},
+    {SDL_SCANCODE_LEFT, PadInput::kLeft},     {SDL_SCANCODE_RIGHT, PadInput::kRight},
+    {SDL_SCANCODE_SPACE, PadInput::kCross},   {SDL_SCANCODE_LSHIFT, PadInput::kSquare},
+    {SDL_SCANCODE_F, PadInput::kTriangle},    {SDL_SCANCODE_E, PadInput::kCircle},
+    {SDL_SCANCODE_Q, PadInput::kL1},          {SDL_SCANCODE_R, PadInput::kR1},
+    {SDL_SCANCODE_Z, PadInput::kL2},          {SDL_SCANCODE_C, PadInput::kR2},
+    {SDL_SCANCODE_RETURN, PadInput::kStart},  {SDL_SCANCODE_BACKSPACE, PadInput::kSelect},
+};
+
+constexpr struct {
+  SDL_GamepadButton pad;
+  uint16_t button;
+} kPadButtons[] = {
+    {SDL_GAMEPAD_BUTTON_SOUTH, PadInput::kCross},        {SDL_GAMEPAD_BUTTON_EAST, PadInput::kCircle},
+    {SDL_GAMEPAD_BUTTON_WEST, PadInput::kSquare},        {SDL_GAMEPAD_BUTTON_NORTH, PadInput::kTriangle},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PadInput::kL1},   {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PadInput::kR1},
+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, PadInput::kL3},      {SDL_GAMEPAD_BUTTON_RIGHT_STICK, PadInput::kR3},
+    {SDL_GAMEPAD_BUTTON_START, PadInput::kStart},        {SDL_GAMEPAD_BUTTON_BACK, PadInput::kSelect},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, PadInput::kUp},         {SDL_GAMEPAD_BUTTON_DPAD_DOWN, PadInput::kDown},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PadInput::kLeft},     {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PadInput::kRight},
+};
+
+// SDL axis (-32768..32767) to a pad stick byte (0..255, 0x80 centred).
+uint8_t stick(Sint16 v) { return uint8_t(std::clamp((int(v) + 32768) >> 8, 0, 255)); }
+
+// Two keys pulling a stick axis each way.
+uint8_t key_axis(const bool* keys, SDL_Scancode neg, SDL_Scancode pos) {
+  return keys[neg] == keys[pos] ? 0x80 : keys[neg] ? 0x00 : 0xFF;
+}
+
 struct Display::Impl {
   SDL_Window* window = nullptr;
+  SDL_Gamepad* gamepad = nullptr;
+  PadInput input;
   VkInstance instance = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
@@ -68,7 +110,7 @@ struct Display::Impl {
       if (error) *error = what;
       return false;
     };
-    if (!SDL_Init(SDL_INIT_VIDEO)) return fail(std::string("SDL_Init: ") + SDL_GetError());
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return fail(std::string("SDL_Init: ") + SDL_GetError());
     window = SDL_CreateWindow(title.c_str(), width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!window) return fail(std::string("SDL_CreateWindow: ") + SDL_GetError());
 
@@ -399,8 +441,43 @@ struct Display::Impl {
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closed = true;
       if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swap_dirty = true;
+      if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gamepad) {
+        gamepad = SDL_OpenGamepad(e.gdevice.which);
+        if (gamepad) std::fprintf(stderr, "[input] gamepad: %s\n", SDL_GetGamepadName(gamepad));
+      }
+      if (e.type == SDL_EVENT_GAMEPAD_REMOVED && gamepad && e.gdevice.which == SDL_GetGamepadID(gamepad)) {
+        SDL_CloseGamepad(gamepad);
+        gamepad = nullptr;
+      }
     }
+    read_input();
     return !closed;
+  }
+
+  void read_input() {
+    input = PadInput{};
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) return;
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    for (const KeyBind& k : kKeyButtons)
+      if (keys[k.key]) input.buttons |= k.button;
+    input.lx = key_axis(keys, SDL_SCANCODE_A, SDL_SCANCODE_D);
+    input.ly = key_axis(keys, SDL_SCANCODE_W, SDL_SCANCODE_S);
+    input.rx = key_axis(keys, SDL_SCANCODE_J, SDL_SCANCODE_L);
+    input.ry = key_axis(keys, SDL_SCANCODE_I, SDL_SCANCODE_K);
+    if (!gamepad) return;
+    for (const auto& b : kPadButtons)
+      if (SDL_GetGamepadButton(gamepad, b.pad)) input.buttons |= b.button;
+    constexpr Sint16 kTrigger = 8000;
+    if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > kTrigger) input.buttons |= PadInput::kL2;
+    if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > kTrigger) input.buttons |= PadInput::kR2;
+    // A stick the keyboard is not pushing follows the gamepad.
+    auto merge = [](uint8_t& key, Sint16 axis) {
+      if (key == 0x80) key = stick(axis);
+    };
+    merge(input.lx, SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX));
+    merge(input.ly, SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY));
+    merge(input.rx, SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTX));
+    merge(input.ry, SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY));
   }
 
   void destroy() {
@@ -428,6 +505,10 @@ struct Display::Impl {
       vkDestroyInstance(instance, nullptr);
       instance = VK_NULL_HANDLE;
     }
+    if (gamepad) {
+      SDL_CloseGamepad(gamepad);
+      gamepad = nullptr;
+    }
     if (window) {
       SDL_DestroyWindow(window);
       window = nullptr;
@@ -446,5 +527,7 @@ bool Display::open(const std::string& title, int width, int height, std::string*
 bool Display::present(const uint32_t* rgba, int width, int height) { return impl_->present(rgba, width, height); }
 
 bool Display::pump_events() { return impl_->pump(); }
+
+PadInput Display::pad() const { return impl_->input; }
 
 }  // namespace ballas::host

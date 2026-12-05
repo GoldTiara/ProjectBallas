@@ -12,7 +12,9 @@
 #include <string>
 #include <vector>
 
+#include "common/pad_script.h"
 #include "common/sha1.h"
+#include "iop/pad.h"
 #include "elf/mwo3.h"
 #include "iso/iso9660.h"
 #include "r5900/disasm.h"
@@ -750,6 +752,38 @@ static void test_interpreter() {
   CHECK(interpret_call(t.c, 0x10000C, 3).reason == StopReason::StepLimit);
 }
 
+static void test_pad_input() {
+  using ballas::PadInput;
+  ballas::PadScript script;
+  std::string err;
+  CHECK(script.parse("10-12:start,20-30:lup+cross,25-25:rright", &err));
+  CHECK(script.at(9).buttons == 0);
+  CHECK(script.at(10).buttons == PadInput::kStart);
+  CHECK(script.at(12).buttons == PadInput::kStart);
+  const PadInput both = script.at(25);
+  CHECK(both.buttons == PadInput::kCross && both.ly == 0x00 && both.lx == 0x80 && both.rx == 0xFF);
+  CHECK(!script.parse("5-6:jump", &err));
+
+  // The game's buffer (older libpad layout) follows every update.
+  TestCpu t;
+  Context& c = t.c;
+  const uint32_t buf = 0x100000;
+  ballas::iop::Pads pads;
+  pads.open(c, 0, 0, buf);
+  CHECK(mem::read<uint8_t>(c, buf + 0x04) == 6);           // stable
+  CHECK(mem::read<uint8_t>(c, buf + 0x08 + 1) == 0x73);    // analog mode
+  CHECK(mem::read<uint16_t>(c, buf + 0x08 + 2) == 0xFFFF);  // nothing pressed
+  PadInput in;
+  in.buttons = PadInput::kCross | PadInput::kStart;
+  in.lx = 0x00;
+  pads.update(c, in);
+  for (uint32_t f = 0; f < 2; ++f) {
+    const uint32_t d = buf + f * 0x40 + 0x08;
+    CHECK(mem::read<uint16_t>(c, d + 2) == uint16_t(~(PadInput::kCross | PadInput::kStart)));
+    CHECK(mem::read<uint8_t>(c, d + 6) == 0x00 && mem::read<uint8_t>(c, d + 7) == 0x80);
+  }
+}
+
 int main() {
   test_sha1();
   test_disasm();
@@ -765,6 +799,7 @@ int main() {
   test_vu_fast_matches_reference();
   test_memory_mirrors();
   test_vu0_micro();
+  test_pad_input();
   test_semantics_fpu();
   test_interpreter();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);

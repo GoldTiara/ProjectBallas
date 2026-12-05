@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "common/pad_script.h"
 #include "common/versions.h"
 #include "ee/kernel.h"
 #include "gs/vulkan/gs_vulkan.h"
@@ -22,6 +23,7 @@
 #include "game/disc.h"
 #include "game/patches.h"
 #include "iop/hle_servers.h"
+#include "iop/pad.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
 
@@ -53,11 +55,17 @@ void dump_state(int) {
 }
 }  // namespace
 
+constexpr const char* kUsage =
+    "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless]\n"
+    "              [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--pad-script <first>-<last>:<inputs>,...]\n";
+
 int main(int argc, char** argv) {
   std::string iso;
   bool trace = false, trace_sif = false;
   std::string frame_dir;
   int frame_every = 30;
+  std::string pad_script_text;
   bool headless = false;
   std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
@@ -70,15 +78,25 @@ int main(int argc, char** argv) {
     else if (a == "--gs" && i + 1 < argc) gs_renderer = argv[++i];
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
+    else if (a == "--pad-script" && i + 1 < argc) pad_script_text = argv[++i];
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
-      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+      std::fputs(kUsage, stderr);
       return 2;
     }
   }
   if (iso.empty()) {
-    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+    std::fputs(kUsage, stderr);
     return 2;
+  }
+
+  PadScript pad_script;
+  {
+    std::string perr;
+    if (!pad_script.parse(pad_script_text, &perr)) {
+      std::fprintf(stderr, "error: --pad-script: %s\n", perr.c_str());
+      return 2;
+    }
   }
 
   game::Disc disc;
@@ -122,14 +140,24 @@ int main(int argc, char** argv) {
 
   // The window shows every second vblank (30 updates per second of game time).
   host::Display display;
+  bool display_open = false;
   if (!headless) {
     std::string derr;
-    if (display.open("ProjectBallas", 1280, 960, &derr)) {
+    display_open = display.open("ProjectBallas", 1280, 960, &derr);
+    if (display_open) {
       kernel.set_frame_sink([&display](const uint32_t* rgba, int w, int h) { return display.present(rgba, w, h); }, 2);
     } else {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
+  // Controller: the window's keyboard and gamepad, plus any scripted input,
+  // copied into the game's pad buffers at every vblank.
+  const bool have_window = !headless && display_open;
+  kernel.set_vblank_hook([&] {
+    PadInput in = pad_script.at(kernel.stats().vblanks);
+    if (have_window) in = merge(in, display.pad());
+    iop::pads().update(c, in);
+  });
   // GS renderer: compute shaders on the GPU, or the software reference.
   std::unique_ptr<gs::VulkanBackend> gs_gpu;
   if (gs_renderer == "vulkan") {

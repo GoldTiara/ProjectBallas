@@ -138,6 +138,9 @@ class Kernel : public Hooks {
     sink_every_ = every;
   }
 
+  // Called at the start of every vblank, before its interrupts (input).
+  void set_vblank_hook(std::function<void()> hook) { vblank_hook_ = std::move(hook); }
+
   // Guest time in milliseconds (EE clock, without host time spent in the GS).
   uint64_t guest_ms() const { return now_cycles() / 147456; }
 
@@ -237,6 +240,7 @@ class Kernel : public Hooks {
   int frame_every_ = 0;
   uint64_t frames_dumped_ = 0;
   std::function<bool(const uint32_t*, int, int)> frame_sink_;
+  std::function<void()> vblank_hook_;
   int sink_every_ = 1;
   bool quit_requested_ = false;
   std::vector<uint32_t> frame_rgba_;

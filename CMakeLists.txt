@@ -22,6 +22,7 @@ endif()
 add_library(ballas_core STATIC
   src/common/sha1.cpp
   src/common/file.cpp
+  src/common/pad_script.cpp
   src/iso/iso9660.cpp
   src/elf/elf.cpp
   src/elf/mwo3.cpp
@@ -41,6 +42,7 @@ add_library(ballas_core STATIC
   src/ee/kernel.cpp
   src/ee/sif.cpp
   src/iop/hle_servers.cpp
+  src/iop/pad.cpp
   src/host/fiber_posix.cpp
 )
 target_include_directories(ballas_core PUBLIC src)

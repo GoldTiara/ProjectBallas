@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 
+#include "common/pad_input.h"
+
 namespace ballas::host {
 
 class Display {
@@ -26,6 +28,11 @@ class Display {
 
   // Handles window events; returns false once the user closed the window.
   bool pump_events();
+
+  // The controller as the keyboard and the first connected gamepad hold it
+  // now (keys and gamepad are merged). Up to date as of the last
+  // present() or pump_events(). Neutral when the window is not focused.
+  PadInput pad() const;
 
  private:
   struct Impl;

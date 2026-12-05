@@ -426,6 +426,7 @@ void Kernel::poll_events(bool idle) {
       mem::write<uint32_t>(c_, vsync_flag_ptr_, 1);
       if (vsync_csr_ptr_) mem::write<uint64_t>(c_, vsync_csr_ptr_, gs_csr_);
     }
+    if (vblank_hook_) vblank_hook_();
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
     GsClock gs_clock(*this);

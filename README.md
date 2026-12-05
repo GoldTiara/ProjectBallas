@@ -58,6 +58,30 @@ Other commands:
 - `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
 - `ballas-recomp <iso> -o build/generated`: generate C++ for the executable and all overlays. The output is derived from the game: keep it under `build/` and never commit or share it.
 
+### Running the game
+
+```bash
+./build/ballas path/to/game.iso
+```
+
+Controls (a connected gamepad also works, with the usual PlayStation layout):
+
+| Keys | Pad |
+| --- | --- |
+| W A S D | left stick |
+| I J K L | right stick (camera) |
+| Arrow keys | d-pad |
+| Space | Cross |
+| Left Shift | Square |
+| F | Triangle |
+| E | Circle |
+| Q / R | L1 / R1 |
+| Z / C | L2 / R2 |
+| Return / Backspace | Start / Select |
+
+`--pad-script "<first>-<last>:<inputs>,..."` plays scripted input by vblank
+number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cross"`.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
