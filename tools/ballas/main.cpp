@@ -17,6 +17,7 @@
 
 #include "common/versions.h"
 #include "ee/kernel.h"
+#include "host/display.h"
 #include "game/disc.h"
 #include "game/patches.h"
 #include "iop/hle_servers.h"
@@ -55,22 +56,24 @@ int main(int argc, char** argv) {
   bool trace = false, trace_sif = false;
   std::string frame_dir;
   int frame_every = 30;
+  bool headless = false;
   game::PatchOptions patches;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace-syscalls") trace = true;
     else if (a == "--trace-sif") trace_sif = true;
     else if (a == "--play-movies") patches.skip_movies = false;
+    else if (a == "--headless") headless = true;
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
-      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+      std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
       return 2;
     }
   }
   if (iso.empty()) {
-    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
+    std::fprintf(stderr, "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--dump-frames <dir> [--dump-every <vblanks>]]\n");
     return 2;
   }
 
@@ -112,6 +115,17 @@ int main(int argc, char** argv) {
   kernel.trace_syscalls = trace;
   kernel.sif().trace = trace_sif;
   if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
+
+  // The window shows every second vblank (30 updates per second of game time).
+  host::Display display;
+  if (!headless) {
+    std::string derr;
+    if (display.open("ProjectBallas", 1280, 960, &derr)) {
+      kernel.set_frame_sink([&display](const uint32_t* rgba, int w, int h) { return display.present(rgba, w, h); }, 2);
+    } else {
+      std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
+    }
+  }
   iop::install_hle_servers(kernel.sif(), disc.image);
   game::install_patches(patches);
   c.hooks = &kernel;

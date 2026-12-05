@@ -57,8 +57,16 @@ target_link_libraries(ballas-recomp PRIVATE ballas_core)
 # `ballas-recomp <iso> -o <dir>` (under build/, never committed) to link the
 # recompiled code; without it the runner uses the interpreter.
 set(BALLAS_GENERATED_DIR "" CACHE PATH "Output directory of ballas-recomp to link into ballas")
+# Host window: SDL3 + Vulkan (system packages).
+find_package(SDL3 REQUIRED CONFIG)
+find_package(Vulkan REQUIRED)
+add_library(ballas_display STATIC src/host/display_vulkan.cpp)
+target_include_directories(ballas_display PUBLIC src)
+target_link_libraries(ballas_display PUBLIC SDL3::SDL3 Vulkan::Vulkan)
+target_compile_options(ballas_display PRIVATE -Wno-missing-field-initializers)
+
 add_executable(ballas tools/ballas/main.cpp)
-target_link_libraries(ballas PRIVATE ballas_core)
+target_link_libraries(ballas PRIVATE ballas_core ballas_display)
 if(BALLAS_GENERATED_DIR)
   file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
   add_library(ballas_generated STATIC ${BALLAS_GENERATED_SOURCES})

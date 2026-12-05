@@ -429,7 +429,14 @@ void Kernel::poll_events(bool idle) {
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
     if (frame_every_ > 0 && stats_.vblanks % uint64_t(frame_every_) == 0) dump_frame();
+    if (frame_sink_ && stats_.vblanks % uint64_t(sink_every_) == 0) {
+      int w = 0, h = 0;
+      if (gs_.read_display(frame_rgba_, w, h)) {
+        if (!frame_sink_(frame_rgba_.data(), w, h)) quit_requested_ = true;
+      }
+    }
   }
+  if (quit_requested_ && !in_interrupt_) request_exit(0);
   poll_timers(now_cycles());
   deliver_pending();
   // SIF packets from the virtual IOP arrive as SIF0 (DMAC channel 5) completions.

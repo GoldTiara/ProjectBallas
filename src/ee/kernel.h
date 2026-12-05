@@ -15,6 +15,7 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -127,6 +128,13 @@ class Kernel : public Hooks {
   }
   gs::Gs& gs() { return gs_; }
 
+  // Called with the displayed frame every `every` vblanks; returning false
+  // ends the program (the window was closed).
+  void set_frame_sink(std::function<bool(const uint32_t*, int, int)> sink, int every) {
+    frame_sink_ = std::move(sink);
+    sink_every_ = every;
+  }
+
  private:
   // Scheduling.
   Thread* current() { return threads_.at(current_).get(); }
@@ -222,6 +230,10 @@ class Kernel : public Hooks {
   std::string frame_dir_;
   int frame_every_ = 0;
   uint64_t frames_dumped_ = 0;
+  std::function<bool(const uint32_t*, int, int)> frame_sink_;
+  int sink_every_ = 1;
+  bool quit_requested_ = false;
+  std::vector<uint32_t> frame_rgba_;
   void dump_frame();
   void gs_events();
 
