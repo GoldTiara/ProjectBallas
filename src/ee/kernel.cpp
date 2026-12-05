@@ -9,7 +9,7 @@
 #include "r5900/semantics.h"
 #include "runtime/dispatch.h"
 #include "runtime/memory.h"
-#include "vu/vu0_micro.h"
+#include "vu/vu_micro.h"
 
 namespace ballas::ee {
 
@@ -34,6 +34,7 @@ constexpr uint32_t kSyscallTable = 0x80000400;       // user-installed syscall h
 constexpr uint32_t kSyscallTableEntries = 0x100;
 
 // INTC causes.
+constexpr int kIntcGs = 0;
 constexpr int kIntcVblankStart = 2;
 constexpr int kIntcVblankEnd = 3;
 constexpr int kIntcTimer0 = 9;  // TIM0-TIM3 are causes 9-12
@@ -427,6 +428,7 @@ void Kernel::poll_events(bool idle) {
     }
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
+    if (frame_every_ > 0 && stats_.vblanks % uint64_t(frame_every_) == 0) dump_frame();
   }
   poll_timers(now_cycles());
   deliver_pending();
@@ -983,19 +985,12 @@ constexpr uint32_t kGifMode = 0x10003010;
 constexpr uint32_t kGifStat = 0x10003020;
 constexpr uint32_t kVif1Fifo = 0x10005000;
 constexpr uint32_t kVif0Fifo = 0x10004000;
+constexpr uint32_t kGifFifo = 0x10006000;
 constexpr uint32_t kVu0Micro = 0x11000000;  // 4 KB, EE-mapped
 constexpr uint32_t kVu0Data = 0x11004000;   // 4 KB, EE-mapped
+constexpr uint32_t kVu1Micro = 0x11008000;  // 16 KB
+constexpr uint32_t kVu1Data = 0x1100C000;   // 16 KB
 
-// Payload size in words of an UNPACK VIFcode.
-uint32_t unpack_words(uint32_t code, uint32_t cl, uint32_t wl) {
-  const uint32_t vl = (code >> 24) & 3, vn = (code >> 26) & 3;
-  uint32_t num = (code >> 16) & 0xFF;
-  if (num == 0) num = 256;
-  uint32_t elements = num;
-  if (wl > cl && wl != 0) elements = cl * (num / wl) + std::min(num % wl, cl);  // fill mode
-  const uint32_t bits = (32u >> vl) * (vn + 1);
-  return (elements * bits + 31) / 32;
-}
 }  // namespace
 
 uint32_t Kernel::dma_qword_addr(uint32_t addr) const {
@@ -1111,23 +1106,83 @@ void Kernel::dma_spr(int ch, uint32_t base, uint32_t chcr) {
   hw_regs_[base + 0x80] = sadr;
 }
 
-void Kernel::vif1_fifo_word(uint32_t w) {
-  if (vif1_skip_) {
-    --vif1_skip_;
-    return;
+// FINISH and SIGNAL raised by GS register writes set their CSR flags and,
+// unless masked in IMR, the GS interrupt.
+void Kernel::gs_events() {
+  bool irq = false;
+  if (gs_.take_finish()) {
+    gs_csr_ |= 0x2;
+    irq |= !(gs_imr_ & 0x200);
   }
-  const uint32_t cmd = (w >> 24) & 0x7F, imm = w & 0xFFFF;
-  switch (cmd) {
-    case 0x01: vif1_cl_ = imm & 0xFF; vif1_wl_ = (imm >> 8) & 0xFF; break;  // STCYCL
-    case 0x06: path3_vif_mask_ = (imm & 0x8000) != 0; break;                // MSKPATH3
-    case 0x20: vif1_skip_ = 1; break;                                       // STMASK
-    case 0x30: case 0x31: vif1_skip_ = 4; break;                            // STROW/STCOL
-    case 0x4A: vif1_skip_ = (((w >> 16) & 0xFF) ? ((w >> 16) & 0xFF) : 256) * 2; break;  // MPG
-    case 0x50: case 0x51: vif1_skip_ = (imm ? imm : 0x10000) * 4; break;    // DIRECT/DIRECTHL
-    default:
-      if (cmd >= 0x60) vif1_skip_ = unpack_words(w, vif1_cl_, vif1_wl_);  // UNPACK
-      break;
+  if (gs_.take_signal()) {
+    gs_csr_ |= 0x1;
+    irq |= !(gs_imr_ & 0x100);
   }
+  if (irq) raise_intc(kIntcGs);
+}
+
+void Kernel::dump_frame() {
+  std::vector<uint32_t> rgba;
+  int w = 0, h = 0;
+  if (!gs_.read_display(rgba, w, h)) return;
+  char name[64];
+  std::snprintf(name, sizeof name, "/frame_%06llu.ppm", (unsigned long long)frames_dumped_++);
+  FILE* f = std::fopen((frame_dir_ + name).c_str(), "wb");
+  if (!f) return;
+  std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+  std::vector<uint8_t> row(size_t(w) * 3);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const uint32_t p = rgba[size_t(y) * size_t(w) + size_t(x)];
+      row[size_t(x) * 3] = uint8_t(p);
+      row[size_t(x) * 3 + 1] = uint8_t(p >> 8);
+      row[size_t(x) * 3 + 2] = uint8_t(p >> 16);
+    }
+    std::fwrite(row.data(), 1, row.size(), f);
+  }
+  std::fclose(f);
+}
+
+void Kernel::vif1_fifo_word(uint32_t w) { vif1_.write_word(w); }
+
+vu::Vif::Config Kernel::vif_config(int unit) {
+  vu::Vif::Config cfg;
+  cfg.unit = unit;
+  if (unit == 0) {
+    cfg.data = c_.vu0_mem;
+    cfg.data_size = sizeof c_.vu0_mem;
+    cfg.micro = c_.vu0_micro;
+    cfg.micro_size = sizeof c_.vu0_micro;
+    cfg.run = [this](uint32_t start) { vu::vu0_run(c_, start); };
+    cfg.resume_pc = [this] { return c_.vu0_tpc; };
+  } else {
+    cfg.data = vu1_mem_;
+    cfg.data_size = sizeof vu1_mem_;
+    cfg.micro = vu1_micro_;
+    cfg.micro_size = sizeof vu1_micro_;
+    cfg.run = [this](uint32_t start) { vu1_run(start); };
+    cfg.resume_pc = [this] { return vu1_tpc_; };
+    cfg.direct = [this](uint32_t w) { gif_.write_word(2, w); };
+    cfg.mskpath3 = [this](bool masked) { path3_vif_mask_ = masked; };
+  }
+  return cfg;
+}
+
+// VU1 runs with its own registers swapped into the COP2 slots of Context.
+void Kernel::vu1_run(uint32_t start) {
+  vu::VuUnit u;
+  u.index = 1;
+  u.data = vu1_mem_;
+  u.data_size = sizeof vu1_mem_;
+  u.micro = vu1_micro_;
+  u.micro_size = sizeof vu1_micro_;
+  u.top = vif1_.top();
+  u.itop = vif1_.itop();
+  u.xgkick = [this](uint32_t addr) { gif_.kick(1, vu1_mem_, sizeof vu1_mem_, addr); };
+  vu1_regs_.swap(c_);
+  vu::vu_run(c_, u, start, &vu1_tpc_);
+  vu1_regs_.swap(c_);
+  ++vu1_programs_;
 }
 
 uint32_t Kernel::gif_stat() {
@@ -1148,12 +1203,19 @@ uint64_t Kernel::mmio_read(Context&, uint32_t phys, int bytes) {
   const uint32_t reg = bytes == 8 ? phys & ~7u : phys & ~3u;
   if (reg >= 0x10000000 && reg < 0x10002000) return timer_read(reg);
   if (reg == kGifStat) return gif_stat();
+  if ((phys & ~0x3FFFu) == kVu1Micro || (phys & ~0x3FFFu) == kVu1Data) {
+    const uint8_t* mem = (phys & ~0x3FFFu) == kVu1Micro ? vu1_micro_ : vu1_mem_;
+    uint64_t v = 0;
+    std::memcpy(&v, mem + (phys & 0x3FFF), size_t(bytes));
+    return v;
+  }
   if ((phys & ~0xFFFu) == kVu0Micro || (phys & ~0xFFFu) == kVu0Data) {
     const uint8_t* mem = (phys & ~0xFFFu) == kVu0Micro ? c_.vu0_micro : c_.vu0_mem;
     uint64_t v = 0;
     std::memcpy(&v, mem + (phys & 0xFFF), size_t(bytes));
     return v;
   }
+  if (phys >= 0x12000000 && phys < 0x12001000) return gs_.priv((phys & 0xFFF) >> 4);
   if (reg == kGsCsr) {
     // Code that polls CSR (waiting for a field or VSINT) makes no syscalls,
     // so time has to advance here.
@@ -1175,6 +1237,11 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     timer_write(reg, uint32_t(value));
     return;
   }
+  if ((phys & ~0x3FFFu) == kVu1Micro || (phys & ~0x3FFFu) == kVu1Data) {
+    uint8_t* mem = (phys & ~0x3FFFu) == kVu1Micro ? vu1_micro_ : vu1_mem_;
+    std::memcpy(mem + (phys & 0x3FFF), &value, size_t(bytes));
+    return;
+  }
   if ((phys & ~0xFFFu) == kVu0Micro || (phys & ~0xFFFu) == kVu0Data) {
     uint8_t* mem = (phys & ~0xFFFu) == kVu0Micro ? c_.vu0_micro : c_.vu0_mem;
     std::memcpy(mem + (phys & 0xFFF), &value, size_t(bytes));
@@ -1193,6 +1260,16 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     } else {
       vif1_fifo_word(uint32_t(value));
     }
+    return;
+  }
+  if ((reg & ~0xFu) == kGifFifo) {
+    gif_.write_word(3, uint32_t(value));
+    if (bytes == 8) gif_.write_word(3, uint32_t(value >> 32));
+    gs_events();
+    return;
+  }
+  if (phys >= 0x12000000 && phys < 0x12001000) {
+    gs_.write_priv((phys & 0xFFF) >> 4, value);
     return;
   }
   if (reg == kGifMode) gif_mode_ = uint32_t(value);
@@ -1218,6 +1295,18 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
         for (int i = 0; i < n; ++i) vif0_.write_word(words[i]);
       });
+    }
+    if (ch == 1 && (value & 1)) {  // to VIF1
+      dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
+        for (int i = 0; i < n; ++i) vif1_fifo_word(words[i]);
+      });
+      gs_events();
+    }
+    if (ch == 2) {  // GIF path 3 (tags are not transferred)
+      dma_walk(reg, uint32_t(value) & ~0x40u, [this](const uint32_t* words, int n) {
+        for (int i = 0; i < n; ++i) gif_.write_word(3, words[i]);
+      });
+      gs_events();
     }
     if (ch == 8 || ch == 9) dma_spr(ch, reg, uint32_t(value));
     hw_regs_[reg] = value & ~0x100ull;

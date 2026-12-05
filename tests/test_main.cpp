@@ -17,8 +17,10 @@
 #include "r5900/semantics.h"
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
-#include "vu/vif0.h"
-#include "vu/vu0_micro.h"
+#include "gs/gif.h"
+#include "gs/gs.h"
+#include "vu/vif.h"
+#include "vu/vu_micro.h"
 
 using namespace ballas;
 
@@ -41,6 +43,91 @@ static std::string dis(uint32_t w, uint32_t pc = 0x00100000) {
   return r5900::format(r5900::decode(w, pc));
 }
 
+static void test_gs_memory() {
+  using ballas::gs::Memory;
+  // Known positions of the column layouts.
+  CHECK(Memory::addr32(0, 1, 2, 0) == 16);
+  CHECK(Memory::addr32(0, 1, 0, 2) == 64);
+  CHECK(Memory::addr32(0, 1, 8, 0) == 256);    // next block
+  CHECK(Memory::addr32(0, 1, 0, 8) == 512);    // block 2
+  CHECK(Memory::addr32(0, 2, 64, 0) == 8192);  // next page
+  CHECK(Memory::addr16(0, 1, 8, 0) == 2);
+  CHECK(Memory::addr16(0, 1, 0, 1) == 8);
+  CHECK(Memory::addr8(0, 2, 0, 2) == 33);
+  CHECK(Memory::addr8(0, 2, 4, 4) == 64);
+  CHECK(Memory::addr8(0, 2, 0, 4) == 96);
+  CHECK(Memory::nibble4(0, 2, 0, 2) == 65);
+  CHECK(Memory::nibble4(0, 2, 8, 2) == 67);
+  CHECK(Memory::nibble4(0, 2, 0, 1) == 16);
+  // Every format maps a page onto its 8 KB one to one.
+  auto bijective = [](int w, int h, int units, auto fn) {
+    std::vector<uint8_t> seen(size_t(units), 0);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const uint32_t a = fn(uint32_t(x), uint32_t(y));
+        if (a >= uint32_t(units) || seen[a]) return false;
+        seen[a] = 1;
+      }
+    return true;
+  };
+  CHECK(bijective(64, 32, 2048, [](uint32_t x, uint32_t y) { return Memory::addr32(0, 1, x, y) / 4; }));
+  CHECK(bijective(64, 32, 2048, [](uint32_t x, uint32_t y) { return Memory::addr32(0, 1, x, y, ballas::gs::kPsmZ32) / 4; }));
+  CHECK(bijective(64, 64, 4096, [](uint32_t x, uint32_t y) { return Memory::addr16(0, 1, x, y) / 2; }));
+  CHECK(bijective(64, 64, 4096, [](uint32_t x, uint32_t y) { return Memory::addr16(0, 1, x, y, ballas::gs::kPsmCt16S) / 2; }));
+  CHECK(bijective(128, 64, 8192, [](uint32_t x, uint32_t y) { return Memory::addr8(0, 2, x, y); }));
+  CHECK(bijective(128, 128, 16384, [](uint32_t x, uint32_t y) { return Memory::nibble4(0, 2, x, y); }));
+
+  auto gs = std::make_unique<ballas::gs::Gs>();
+  gs->mem().write(ballas::gs::kPsmT4, 0, 2, 5, 7, 0xA);
+  gs->mem().write(ballas::gs::kPsmT4, 0, 2, 4, 7, 0x3);
+  CHECK(gs->mem().read(ballas::gs::kPsmT4, 0, 2, 5, 7) == 0xA);
+  CHECK(gs->mem().read(ballas::gs::kPsmT4, 0, 2, 4, 7) == 0x3);
+  gs->mem().write(ballas::gs::kPsmCt32, 64, 1, 3, 3, 0x11223344);
+  gs->mem().write(ballas::gs::kPsmT8H, 64, 1, 3, 3, 0xEE);
+  CHECK(gs->mem().read(ballas::gs::kPsmCt32, 64, 1, 3, 3) == 0xEE223344);
+}
+
+static void test_gs_draw() {
+  using namespace ballas::gs;
+  auto gs = std::make_unique<Gs>();
+  Gif gif(*gs);
+  auto qw = [&](uint64_t lo, uint64_t hi) {
+    const uint32_t q[4] = {uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32)};
+    gif.write_qword(3, q);
+  };
+  auto ad = [&](uint8_t reg, uint64_t v) { qw(v, reg); };
+  // GIFtag: NLOOP 7, EOP, PACKED, NREG 1, REGS = A+D.
+  qw(7 | (1ull << 15) | (1ull << 60), 0xE);
+  ad(kZbuf_1, 1ull << 32);                                   // ZMSK: no depth writes
+  ad(kFrame_1, (0ull) | (1ull << 16));                       // FBP 0, FBW 1 (64), CT32
+  ad(kScissor_1, (63ull << 16) | (63ull << 48));            // 0..63 x 0..63
+  ad(kTest_1, 1ull << 17);                                   // ZTST always, ZTE 0
+  ad(kPrim, 6);                                              // sprite
+  ad(kRgbaq, 0x80112233);
+  ad(kXyz2, 0);
+  qw(1 | (1ull << 15) | (1ull << 60), 0xE);
+  ad(kXyz2, (16ull * 16) | ((8ull * 16) << 16));             // to (16, 8)
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 0, 0) == 0x80112233);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 15, 7) == 0x80112233);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 16, 7) == 0);   // right edge excluded
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 15, 8) == 0);   // bottom edge excluded
+
+  // IMAGE transfer of a 4x2 CT32 rectangle to (8, 20), then read back.
+  qw(4 | (1ull << 15) | (1ull << 60), 0xE);
+  ad(kBitbltbuf, (0ull << 32) | (1ull << 48));
+  ad(kTrxpos, (8ull << 32) | (20ull << 48));
+  ad(kTrxreg, 4ull | (2ull << 32));
+  ad(kTrxdir, 0);
+  qw(2 | (1ull << 15) | (2ull << 58), 0);  // IMAGE, 2 quadwords
+  qw(0x0000000200000001ull, 0x0000000400000003ull);
+  qw(0x0000000600000005ull, 0x0000000800000007ull);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 8, 20) == 1);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 11, 20) == 4);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 8, 21) == 5);
+  CHECK(gs->mem().read(kPsmCt32, 0, 1, 11, 21) == 8);
+  CHECK(gif.idle(3));
+}
+
 static void test_memory_mirrors() {
   using ballas::mem::phys_addr;
   CHECK(phys_addr(0x0066D6C0) == 0x0066D6C0);
@@ -54,7 +141,14 @@ static void test_memory_mirrors() {
 static void test_vu0_micro() {
   auto ctx = std::make_unique<Context>();
   Context& c = *ctx;
-  ballas::vu::Vif0 vif(c);
+  ballas::vu::Vif::Config cfg;
+  cfg.unit = 0;
+  cfg.data = c.vu0_mem;
+  cfg.data_size = sizeof c.vu0_mem;
+  cfg.micro = c.vu0_micro;
+  cfg.micro_size = sizeof c.vu0_micro;
+  cfg.run = [&c](uint32_t start) { ballas::vu::vu0_run(c, start); };
+  ballas::vu::Vif vif(cfg);
   // Upload with MPG at pair 2: a branch over a pair, a delay slot, then E.
   const uint32_t lower_nop = 0x8000033C, upper_nop = 0x000002FF;
   const uint32_t vadd = 0x01E00000 | (2u << 16) | (1u << 11) | (3u << 6) | 0x28;  // ADD.xyzw vf3, vf1, vf2
@@ -440,6 +534,8 @@ int main() {
   test_semantics_integer();
   test_semantics_unaligned();
   test_semantics_mmi();
+  test_gs_memory();
+  test_gs_draw();
   test_memory_mirrors();
   test_vu0_micro();
   test_semantics_fpu();

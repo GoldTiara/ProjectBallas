@@ -21,9 +21,12 @@
 #include <vector>
 
 #include "ee/sif.h"
+#include "gs/gif.h"
+#include "gs/gs.h"
 #include "host/fiber.h"
 #include "runtime/context.h"
-#include "vu/vif0.h"
+#include "vu/vif.h"
+#include "vu/vu_micro.h"
 
 namespace ballas::ee {
 
@@ -117,6 +120,13 @@ class Kernel : public Hooks {
   // Prints every thread's state (for diagnosing hangs).
   void dump_threads() const;
 
+  // Writes the displayed frame as a PPM image into `dir` every `every` vblanks.
+  void set_frame_dump(std::string dir, int every) {
+    frame_dir_ = std::move(dir);
+    frame_every_ = every;
+  }
+  gs::Gs& gs() { return gs_; }
+
  private:
   // Scheduling.
   Thread* current() { return threads_.at(current_).get(); }
@@ -195,10 +205,26 @@ class Kernel : public Hooks {
   uint32_t intc_mask_ = 0, dmac_mask_ = 0;
 
   EeTimer timers_[4];
-  vu::Vif0 vif0_{c_};
 
-  uint32_t vif1_skip_ = 0;        // payload words left of the current VIFcode
-  uint32_t vif1_cl_ = 1, vif1_wl_ = 1;
+  gs::Gs gs_;
+  gs::Gif gif_{gs_};
+
+  // VU1 (micro mode only) and the VIFs feeding both VUs.
+  alignas(16) uint8_t vu1_mem_[16384] = {};
+  alignas(16) uint8_t vu1_micro_[16384] = {};
+  vu::VuRegs vu1_regs_;
+  uint32_t vu1_tpc_ = 0;
+  uint64_t vu1_programs_ = 0;
+  void vu1_run(uint32_t start);
+  vu::Vif vif0_{vif_config(0)};
+  vu::Vif vif1_{vif_config(1)};
+  vu::Vif::Config vif_config(int unit);
+  std::string frame_dir_;
+  int frame_every_ = 0;
+  uint64_t frames_dumped_ = 0;
+  void dump_frame();
+  void gs_events();
+
   bool path3_vif_mask_ = false;   // MSKPATH3
   uint32_t gif_mode_ = 0;         // GIF_MODE (M3R in bit 0)
   // GIF transfers complete instantly, but some code waits for the FIFO to

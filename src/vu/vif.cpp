@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "vu/vif0.h"
+#include "vu/vif.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-
-#include "vu/vu0_micro.h"
 
 namespace ballas::vu {
 
@@ -31,7 +29,12 @@ uint32_t unpack_bits(uint32_t code) {
 
 }  // namespace
 
-void Vif0::write_word(uint32_t w) {
+void Vif::write_word(uint32_t w) {
+  if (direct_) {
+    --direct_;
+    if (cfg_.direct) cfg_.direct(w);
+    return;
+  }
   if (remaining_) {
     payload_.push_back(w);
     if (--remaining_ == 0) finish();
@@ -40,30 +43,43 @@ void Vif0::write_word(uint32_t w) {
   start(w);
 }
 
-void Vif0::start(uint32_t code) {
+void Vif::run(uint32_t start) {
+  if (cfg_.unit == 1) {
+    top_ = tops_;
+    tops_ = dbf_ ? base_ : base_ + offset_;
+    dbf_ = !dbf_;
+  }
+  if (cfg_.run) cfg_.run(start);
+  ++programs_run_;
+}
+
+void Vif::start(uint32_t code) {
   code_ = code;
   payload_.clear();
   const uint32_t cmd = (code >> 24) & 0x7F, imm = code & 0xFFFF;
   switch (cmd) {
     case 0x00: return;                                               // NOP
     case 0x01: cl_ = imm & 0xFF; wl_ = (imm >> 8) & 0xFF; return;    // STCYCL
+    case 0x02:                                                       // OFFSET (VIF1)
+      offset_ = imm & 0x3FF;
+      dbf_ = false;
+      tops_ = base_;
+      return;
+    case 0x03: base_ = imm & 0x3FF; return;                          // BASE (VIF1)
     case 0x04: itop_ = imm & 0x3FF; return;                          // ITOP
     case 0x05: mode_ = imm & 3; return;                              // STMOD
+    case 0x06:                                                       // MSKPATH3 (VIF1)
+      if (cfg_.mskpath3) cfg_.mskpath3((imm & 0x8000) != 0);
+      return;
     case 0x07: mark_ = imm; return;                                  // MARK
     case 0x10: case 0x11: case 0x13: return;                         // FLUSHE/FLUSH/FLUSHA
-    case 0x14: case 0x15:                                            // MSCAL/MSCALF
-      vu0_run(c_, imm * 8);
-      ++programs_run_;
-      return;
-    case 0x17:  // MSCNT
-      vu0_run(c_, c_.vu0_tpc);
-      ++programs_run_;
-      return;
-    case 0x20: remaining_ = 1; return;                  // STMASK
-    case 0x30: case 0x31: remaining_ = 4; return;       // STROW/STCOL
-    case 0x4A: remaining_ = unpack_num(code) * 2; return;  // MPG
-    case 0x50: case 0x51:                               // DIRECT: VIF1 only, skip
-      remaining_ = (imm ? imm : 0x10000) * 4;
+    case 0x14: case 0x15: run(imm * 8); return;                      // MSCAL/MSCALF
+    case 0x17: run(cfg_.resume_pc ? cfg_.resume_pc() : 0); return;   // MSCNT
+    case 0x20: remaining_ = 1; return;                               // STMASK
+    case 0x30: case 0x31: remaining_ = 4; return;                    // STROW/STCOL
+    case 0x4A: remaining_ = unpack_num(code) * 2; return;            // MPG
+    case 0x50: case 0x51:                                            // DIRECT/DIRECTHL
+      direct_ = (imm ? imm : 0x10000) * 4;
       return;
     default:
       if (cmd >= 0x60) {
@@ -72,12 +88,12 @@ void Vif0::start(uint32_t code) {
         if (!remaining_) unpack(code, payload_);
         return;
       }
-      std::fprintf(stderr, "[vif0] unknown VIFcode %08x\n", code);
+      std::fprintf(stderr, "[vif%d] unknown VIFcode %08x\n", cfg_.unit, code);
       return;
   }
 }
 
-void Vif0::finish() {
+void Vif::finish() {
   const uint32_t cmd = (code_ >> 24) & 0x7F;
   switch (cmd) {
     case 0x20: mask_ = payload_[0]; break;
@@ -86,7 +102,7 @@ void Vif0::finish() {
     case 0x4A: {
       const uint32_t addr = (code_ & 0xFFFF) * 8;
       for (size_t i = 0; i < payload_.size(); ++i)
-        std::memcpy(c_.vu0_micro + ((addr + i * 4) & 0xFFF), &payload_[i], 4);
+        std::memcpy(cfg_.micro + ((addr + i * 4) & (cfg_.micro_size - 1)), &payload_[i], 4);
       break;
     }
     default:
@@ -96,18 +112,18 @@ void Vif0::finish() {
   payload_.clear();
 }
 
-void Vif0::unpack(uint32_t code, const std::vector<uint32_t>& data) {
+void Vif::unpack(uint32_t code, const std::vector<uint32_t>& data) {
   const uint32_t vl = (code >> 24) & 3, vn = (code >> 26) & 3;
   const bool masked = (code >> 28) & 1;
   const bool usn = (code >> 14) & 1;
   uint32_t addr = code & 0x3FF;
-  if ((code >> 15) & 1) addr += itop_;  // FLG (TOPS on VU1; harmless here)
+  if (((code >> 15) & 1) && cfg_.unit == 1) addr += tops_;  // FLG: relative to TOPS
   const uint32_t num = unpack_num(code);
 
   size_t bitpos = 0;
   auto take = [&](uint32_t n) -> uint32_t {
     uint32_t v = 0;
-    for (uint32_t i = 0; i < n; i += 0) {
+    for (uint32_t i = 0; i < n;) {
       const size_t word = bitpos / 32, off = bitpos % 32;
       const uint32_t chunk = std::min<uint32_t>(n - i, 32 - uint32_t(off));
       const uint32_t src = word < data.size() ? data[word] : 0;
@@ -150,7 +166,7 @@ void Vif0::unpack(uint32_t code, const std::vector<uint32_t>& data) {
       }
     }
 
-    uint8_t* p = c_.vu0_mem + ((qaddr * 16) & 0xFFF);
+    uint8_t* p = cfg_.data + ((qaddr * 16) & (cfg_.data_size - 1));
     uint32_t out[4];
     std::memcpy(out, p, 16);
     const uint32_t mask_row = std::min(cycle, 3u);
