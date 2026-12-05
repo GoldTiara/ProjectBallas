@@ -124,6 +124,11 @@ class Kernel : public Hooks {
   // Prints every thread's state (for diagnosing hangs).
   void dump_threads() const;
 
+  // Real time: the guest clock follows the host clock, GS and VU1 work
+  // included. The game then runs at its real speed and drops frames when
+  // emulation cannot keep up, instead of slowing down.
+  void set_realtime(bool on) { exclude_gs_time_ = !on; }
+
   // Writes the displayed frame as a PPM image into `dir` every `every` vblanks.
   void set_frame_dump(std::string dir, int every) {
     frame_dir_ = std::move(dir);
@@ -229,6 +234,7 @@ class Kernel : public Hooks {
   // VU1 (micro mode only) and the VIFs feeding both VUs.
   alignas(16) uint8_t vu1_mem_[16384] = {};
   alignas(16) uint8_t vu1_micro_[16384] = {};
+  uint32_t vu1_micro_gen_ = 0;  // changes whenever vu1_micro_ does
   vu::VuRegs vu1_regs_;
   uint32_t vu1_tpc_ = 0;
   uint64_t vu1_programs_ = 0;
@@ -289,11 +295,12 @@ class Kernel : public Hooks {
   // the GS works in parallel with the EE, so this time is taken out of the
   // guest clock; otherwise slow drawing would make vblanks outrun the game.
   std::chrono::steady_clock::duration gs_time_{};
+  bool exclude_gs_time_ = true;  // false in real-time mode (set_realtime)
   // Nested scopes count once: only the outermost one adds its time.
   struct GsClock {
     explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) { ++k_.gs_clock_depth_; }
     ~GsClock() {
-      if (--k_.gs_clock_depth_ == 0) k_.gs_time_ += std::chrono::steady_clock::now() - t0_;
+      if (--k_.gs_clock_depth_ == 0 && k_.exclude_gs_time_) k_.gs_time_ += std::chrono::steady_clock::now() - t0_;
     }
     Kernel& k_;
     std::chrono::steady_clock::time_point t0_;

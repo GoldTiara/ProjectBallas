@@ -25,6 +25,8 @@ Phase 1 in progress (EE recompiler). See the architecture and roadmap in [docs/A
 | Reference interpreter and runtime dispatch | `src/runtime/` | done |
 | C++ generator (`ballas-recomp`) | `src/recomp/`, `tools/ballas-recomp/` | done |
 | Differential tests (interpreter vs generated code) | `tests/difftest/` | done |
+| VU1 microprogram compiler (`ballas-recomp --vu1`) | `src/vu/vu_core.h`, `src/recomp/vu_emitter.*` | done |
+| VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 
 ## Building
 
@@ -81,6 +83,40 @@ Controls (a connected gamepad also works, with the usual PlayStation layout):
 
 `--pad-script "<first>-<last>:<inputs>,..."` plays scripted input by vblank
 number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cross"`.
+
+The game runs on the host clock: when emulation falls behind it drops frames,
+as a PS2 game does under load, and keeps its real speed. `--no-realtime`
+takes GS and VU1 emulation time out of the guest clock instead, so the game
+slows down rather than dropping frames. `--stats` prints the host time taken
+by every 600 vblanks (10 s of game time).
+
+### Compiled VU1 microprograms
+
+The VU1 microprograms (vertex transform, lighting, clipping) are uploaded by
+the game at run time, so they are compiled in two steps. First play with
+`--vu-capture` to record each program the interpreter meets:
+
+```bash
+./build/ballas path/to/game.iso --vu-capture build/vu1_capture
+```
+
+Then compile them and point the build at the output:
+
+```bash
+./build/ballas-recomp --vu1 build/vu1_capture -o build/vu1_generated
+```
+
+```bash
+cmake -S . -B build -DBALLAS_VU1_DIR=$PWD/build/vu1_generated && cmake --build build
+```
+
+A compiled program is used only while VU micro memory holds the exact words
+it was compiled from; anything else runs in the interpreter, so capturing
+more later only adds coverage (`--vu-capture` still records what is missing).
+`--vu-check` runs every microprogram both ways and reports differences;
+`--vu-interp` turns the compiled programs off. The captured programs and the
+generated C++ come from the game: keep them under `build/` and never commit
+or share them.
 
 ## License
 

@@ -104,8 +104,14 @@ void Vif::finish() {
     case 0x31: std::copy_n(payload_.begin(), 4, col_); break;
     case 0x4A: {
       const uint32_t addr = (code_ & 0xFFFF) * 8;
-      for (size_t i = 0; i < payload_.size(); ++i)
-        std::memcpy(cfg_.micro + ((addr + i * 4) & (cfg_.micro_size - 1)), &payload_[i], 4);
+      bool changed = false;
+      for (size_t i = 0; i < payload_.size(); ++i) {
+        uint8_t* p = cfg_.micro + ((addr + i * 4) & (cfg_.micro_size - 1));
+        if (std::memcmp(p, &payload_[i], 4) == 0) continue;
+        std::memcpy(p, &payload_[i], 4);
+        changed = true;
+      }
+      if (changed && cfg_.micro_gen) ++*cfg_.micro_gen;
       break;
     }
     default:

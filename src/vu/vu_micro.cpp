@@ -8,276 +8,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 
-#include "r5900/disasm.h"
-#include "r5900/semantics.h"
+#include "vu/vu_core.h"
 
 namespace ballas::vu {
 
-namespace {
-
-// Macro-mode (COP2) encoding of a micro instruction that shares its layout:
-// every upper instruction, and the lower instructions of the 0x40 group.
-constexpr uint32_t kCop2Co = 0x4A000000u;
-
-constexpr uint64_t kMaxPairs = 1u << 24;  // guard against runaway programs
-
-uint32_t fs_(uint32_t w) { return (w >> 11) & 31; }
-uint32_t ft_(uint32_t w) { return (w >> 16) & 31; }
-uint32_t dest_(uint32_t w) { return (w >> 21) & 15; }
-bool lane(uint32_t dest, int i) { return (dest >> (3 - i)) & 1; }  // x is bit 3
-int32_t imm11(uint32_t w) { return int32_t(w << 21) >> 21; }
-uint32_t imm15(uint32_t w) { return ((w >> 10) & 0x7800) | (w & 0x7FF); }
-uint32_t imm12(uint32_t w) { return ((w >> 10) & 0x800) | (w & 0x7FF); }
-
-uint16_t vi(const Context& c, uint32_t r) { return c.vi[r & 15]; }
-void set_vi(Context& c, uint32_t r, uint32_t v) {
-  if (r & 15) c.vi[r & 15] = uint16_t(v);
-}
-
-uint8_t* qword(const VuUnit& u, uint32_t qaddr) { return u.data + ((qaddr * 16) & (u.data_size - 1)); }
-
-void run_macro(Context& c, uint32_t w, uint32_t pc) {
-  const uint32_t m = kCop2Co | (w & 0x01FFFFFFu);
-  const r5900::Insn in = r5900::decode(m, pc);
-  sem::execute(c, in.op, m, pc);
-}
-
-// MAC flags (Z in bits 0-3, S in 4-7; x is the highest bit of each group)
-// and the matching status bits, from the lanes an instruction wrote.
-void update_flags(Context& c, const Reg128& r, uint32_t dest) {
-  uint32_t mac = 0;
-  for (int i = 0; i < 4; ++i) {
-    if (!lane(dest, i)) continue;
-    const uint32_t bit = 3 - i;
-    if ((r.uw[i] & 0x7FFFFFFF) == 0) mac |= 1u << bit;
-    if (r.uw[i] & 0x80000000u) mac |= 1u << (bit + 4);
-  }
-  c.vmac = mac;
-  uint32_t st = c.vstatus & 0xFF0;  // keep sticky and divide flags
-  if (mac & 0x0F) st |= 0x01 | 0x40;
-  if (mac & 0xF0) st |= 0x02 | 0x80;
-  c.vstatus = st;
-}
-
-// Upper instruction. Returns the VF register it writes (0 if none).
-uint32_t upper_dest(uint32_t w) {
-  const uint32_t funct = w & 0x3F;
-  if (funct < 0x3C) return (w >> 6) & 31;  // fd
-  const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
-  switch (op) {
-    case 0x10: case 0x11: case 0x12: case 0x13:  // ITOF0/4/12/15
-    case 0x14: case 0x15: case 0x16: case 0x17:  // FTOI0/4/12/15
-    case 0x1D:                                   // ABS
-      return ft_(w);
-    default:
-      return 0;  // ACC, CLIP, NOP
-  }
-}
-
-bool upper_sets_flags(uint32_t w) {
-  const uint32_t funct = w & 0x3F;
-  if (funct < 0x3C) {
-    const bool minmax = (funct >= 0x10 && funct <= 0x17) || funct == 0x1D || funct == 0x1F || funct == 0x2B ||
-                        funct == 0x2F;
-    return !minmax;
-  }
-  const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
-  // ACC forms of ADD/SUB/MADD/MSUB/MUL and OPMULA.
-  return op < 0x10 || (op >= 0x18 && op <= 0x1C) || (op >= 0x20 && op <= 0x2E && op != 0x1D);
-}
-
-// An arithmetic upper instruction aimed at vf0 stores nothing but still sets
-// the flags, which games use to test a sign (backface culling, for one).
-// Returns the instruction retargeted at a scratch register that is not one of
-// its sources, with *scratch set, or 0 when the instruction is not that case.
-uint32_t vf0_retarget(uint32_t w, uint32_t* scratch) {
-  if ((w & 0x3F) >= 0x3C || ((w >> 6) & 31) != 0 || !upper_sets_flags(w)) return 0;
-  uint32_t r = 1;
-  while (r == fs_(w) || r == ft_(w)) ++r;
-  *scratch = r;
-  return w | (r << 6);
-}
-
-// A branch taken by a lower instruction. One word, so the loop reading it
-// back does not stall on a partial store.
-constexpr uint32_t kNoBranch = 0xFFFFFFFFu;
-struct Branch {
-  uint32_t target = kNoBranch;
-  bool taken() const { return target != kNoBranch; }
-};
-
-void lower(Context& c, const VuUnit& u, uint32_t w, uint32_t pc, Branch& br) {
-  const uint32_t op = w >> 25;
-  const uint32_t is = fs_(w), it = ft_(w);
-  switch (op) {
-    case 0x00: {  // LQ
-      if (!it) return;
-      Reg128 m;
-      std::memcpy(&m, qword(u, uint32_t(vi(c, is) + imm11(w))), 16);
-      for (int i = 0; i < 4; ++i)
-        if (lane(dest_(w), i)) c.vf[it].uw[i] = m.uw[i];
-      return;
-    }
-    case 0x01: {  // SQ vf[fs] -> (vi[it] + imm)
-      uint8_t* p = qword(u, uint32_t(vi(c, it) + imm11(w)));
-      Reg128 m;
-      std::memcpy(&m, p, 16);
-      for (int i = 0; i < 4; ++i)
-        if (lane(dest_(w), i)) m.uw[i] = c.vf[is].uw[i];
-      std::memcpy(p, &m, 16);
-      return;
-    }
-    case 0x04: {  // ILW
-      const uint8_t* p = qword(u, uint32_t(vi(c, is) + imm11(w)));
-      for (int i = 0; i < 4; ++i)
-        if (lane(dest_(w), i)) {
-          uint16_t v;
-          std::memcpy(&v, p + i * 4, 2);
-          set_vi(c, it, v);
-          break;
-        }
-      return;
-    }
-    case 0x05: {  // ISW
-      uint8_t* p = qword(u, uint32_t(vi(c, is) + imm11(w)));
-      const uint32_t v = vi(c, it);
-      for (int i = 0; i < 4; ++i)
-        if (lane(dest_(w), i)) std::memcpy(p + i * 4, &v, 4);
-      return;
-    }
-    case 0x08: set_vi(c, it, vi(c, is) + imm15(w)); return;  // IADDIU
-    case 0x09: set_vi(c, it, vi(c, is) - imm15(w)); return;  // ISUBIU
-    case 0x10: set_vi(c, 1, (c.vclip & 0xFFFFFF) == (w & 0xFFFFFF)); return;  // FCEQ
-    case 0x11: c.vclip = w & 0xFFFFFF; return;                                // FCSET
-    case 0x12: set_vi(c, 1, (c.vclip & w & 0xFFFFFF) != 0); return;           // FCAND
-    case 0x13: set_vi(c, 1, ((c.vclip | w) & 0xFFFFFF) == 0xFFFFFF); return;  // FCOR
-    case 0x14: set_vi(c, it, (c.vstatus & 0xFFF) == imm12(w)); return;        // FSEQ
-    case 0x15: c.vstatus = (c.vstatus & 0x3F) | (imm12(w) & 0xFC0); return;   // FSSET
-    case 0x16: set_vi(c, it, c.vstatus & imm12(w)); return;                   // FSAND
-    case 0x17: set_vi(c, it, (c.vstatus | imm12(w)) & 0xFFF); return;         // FSOR
-    case 0x18: set_vi(c, it, (c.vmac & 0xFFFF) == vi(c, is)); return;         // FMEQ
-    case 0x1A: set_vi(c, it, c.vmac & vi(c, is)); return;                     // FMAND
-    case 0x1B: set_vi(c, it, (c.vmac | vi(c, is)) & 0xFFFF); return;          // FMOR
-    case 0x1C: set_vi(c, it, c.vclip & 0xFFF); return;                        // FCGET
-    case 0x20:  // B
-      br.target = pc + 8 + uint32_t(imm11(w) * 8);
-      return;
-    case 0x21:  // BAL
-      set_vi(c, it, (pc + 16) / 8);
-      br.target = pc + 8 + uint32_t(imm11(w) * 8);
-      return;
-    case 0x24: br.target = vi(c, is) * 8u; return;  // JR
-    case 0x25: {                                     // JALR
-      const uint32_t target = vi(c, is) * 8u;
-      set_vi(c, it, (pc + 16) / 8);
-      br.target = target;
-      return;
-    }
-    case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F: {
-      const int16_t a = int16_t(vi(c, is)), b = int16_t(vi(c, it));
-      bool t = false;
-      switch (op) {
-        case 0x28: t = a == b; break;  // IBEQ (it, is)
-        case 0x29: t = a != b; break;  // IBNE
-        case 0x2C: t = a < 0; break;   // IBLTZ
-        case 0x2D: t = a > 0; break;   // IBGTZ
-        case 0x2E: t = a <= 0; break;  // IBLEZ
-        case 0x2F: t = a >= 0; break;  // IBGEZ
-      }
-      if (t) br.target = pc + 8 + uint32_t(imm11(w) * 8);
-      return;
-    }
-    case 0x40: {
-      const uint32_t funct = w & 0x3F;
-      if (funct >= 0x3C) {
-        const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
-        switch (ext) {
-          case 0x68: set_vi(c, it, u.index ? u.top : 0); return;   // XTOP
-          case 0x69: set_vi(c, it, u.index ? u.itop : 0); return;  // XITOP
-          case 0x6C:                                               // XGKICK
-            if (u.xgkick) u.xgkick((vi(c, is) * 16u) & (u.data_size - 1));
-            return;
-          case 0x7B: return;  // WAITP
-          case 0x34: case 0x35: case 0x36: case 0x37: {  // LQI / SQI / LQD / SQD
-            const bool load = !(ext & 1);
-            const uint32_t areg = load ? is : it;
-            if (ext >= 0x36) set_vi(c, areg, vi(c, areg) - 1);  // pre-decrement
-            uint8_t* p = qword(u, vi(c, areg));
-            Reg128 m;
-            std::memcpy(&m, p, 16);
-            for (int i = 0; i < 4; ++i) {
-              if (!lane(dest_(w), i)) continue;
-              if (load) {
-                if (it) c.vf[it].uw[i] = m.uw[i];
-              } else {
-                m.uw[i] = c.vf[is].uw[i];
-              }
-            }
-            if (!load) std::memcpy(p, &m, 16);
-            if (ext < 0x36) set_vi(c, areg, vi(c, areg) + 1);  // post-increment
-            return;
-          }
-          case 0x3E: {  // ILWR
-            const uint8_t* p = qword(u, vi(c, is));
-            for (int i = 0; i < 4; ++i)
-              if (lane(dest_(w), i)) {
-                uint16_t v;
-                std::memcpy(&v, p + i * 4, 2);
-                set_vi(c, it, v);
-                break;
-              }
-            return;
-          }
-          case 0x3F: {  // ISWR
-            uint8_t* p = qword(u, vi(c, is));
-            const uint32_t v = vi(c, it);
-            for (int i = 0; i < 4; ++i)
-              if (lane(dest_(w), i)) std::memcpy(p + i * 4, &v, 4);
-            return;
-          }
-          case 0x64:  // MFP
-            for (int i = 0; i < 4; ++i)
-              if (it && lane(dest_(w), i)) c.vf[it].f[i] = c.vp;
-            return;
-          case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76:
-          case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E: {
-            // EFU: results go to P.
-            const Reg128& v = c.vf[is];
-            const float x = v.f[0], y = v.f[1], z = v.f[2], fsf = v.f[(w >> 21) & 3];
-            const float sq = x * x + y * y + z * z;
-            float r = 0;
-            switch (ext) {
-              case 0x70: r = sq; break;                               // ESADD
-              case 0x71: r = sq != 0 ? 1.0f / sq : 0; break;          // ERSADD
-              case 0x72: r = std::sqrt(sq); break;                    // ELENG
-              case 0x73: r = sq != 0 ? 1.0f / std::sqrt(sq) : 0; break;  // ERLENG
-              case 0x74: r = std::atan2(y, x); break;                 // EATANxy
-              case 0x75: r = std::atan2(z, x); break;                 // EATANxz
-              case 0x76: r = x + y + z + v.f[3]; break;               // ESUM
-              case 0x78: r = std::sqrt(std::fabs(fsf)); break;        // ESQRT
-              case 0x79: r = fsf != 0 ? 1.0f / std::sqrt(std::fabs(fsf)) : 0; break;  // ERSQRT
-              case 0x7A: r = fsf != 0 ? 1.0f / fsf : 0; break;        // ERCPR
-              case 0x7C: r = std::sin(fsf); break;                    // ESIN
-              case 0x7D: r = std::atan(fsf); break;                   // EATAN
-              default: r = std::exp(-fsf); break;                     // EEXP
-            }
-            if (u.index) c.vp = r;
-            return;
-          }
-          default: break;
-        }
-      }
-      run_macro(c, w, pc);
-      return;
-    }
-    default:
-      std::fprintf(stderr, "[vu%d] unknown lower instruction %08x at %04x\n", u.index, w, pc);
-      return;
-  }
-}
-
-}  // namespace
+using namespace core;
 
 void VuRegs::swap(Context& c) {
   for (int k = 0; k < 32; ++k) std::swap(vf[k], c.vf[k]);
@@ -304,248 +41,6 @@ uint64_t vu0_run(Context& c, uint32_t start) {
   c.vu0_tpc = end;
   return pairs;
 }
-
-namespace {
-
-// ---------------------------------------------------------------------------
-// Pipeline timing. Values are computed when an instruction issues, but what
-// other instructions see of the flags, Q and P depends on time: FMAC results
-// (and the MAC, status and clip flags they set) are ready 4 cycles after
-// issue, DIV/SQRT/RSQRT produce Q and the EFU produces P after their own
-// latencies. An instruction that reads a VF register still in flight stalls
-// until it is ready, which changes which flags a later FC/FS/FM instruction
-// sees. Clipping code depends on this.
-// ---------------------------------------------------------------------------
-
-uint8_t lanes_of(uint32_t dest) {  // dest has x in bit 3; lanes have x in bit 0
-  return uint8_t(((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8));
-}
-
-struct Hazards {
-  struct Read {
-    uint8_t reg, lanes;
-  };
-  Read reads[4];
-  uint8_t nreads = 0;
-  bool fmac = false;                // the upper instruction goes through the FMAC pipeline
-  uint8_t wreg = 0, wlanes = 0;     // its VF result
-  uint8_t lower_wreg = 0;           // VF written by the lower instruction (no latency)
-  uint8_t q_lat = 0, p_lat = 0;     // DIV/SQRT/RSQRT, EFU
-  bool waitq = false, waitp = false;
-
-  void read(uint32_t reg, uint8_t lanes) {
-    if (reg && lanes && nreads < 4) reads[nreads++] = {uint8_t(reg), lanes};
-  }
-};
-
-void upper_hazards(uint32_t w, Hazards& h) {
-  const uint32_t fs = fs_(w), ft = ft_(w);
-  const uint8_t d = lanes_of(dest_(w)), bc = uint8_t(1u << (w & 3));
-  const uint32_t funct = w & 0x3F;
-  if (funct < 0x3C) {
-    if (funct < 0x1C) {  // bc forms
-      h.read(fs, d);
-      h.read(ft, bc);
-    } else if (funct < 0x28) {  // q and i forms
-      h.read(fs, d);
-    } else if (funct == 0x2E) {  // OPMSUB
-      h.read(fs, 7);
-      h.read(ft, 7);
-    } else {
-      h.read(fs, d);
-      h.read(ft, d);
-    }
-  } else {
-    const uint32_t op = (w & 3) | ((w >> 4) & 0x7C);
-    if (op == 0x2F) return;  // NOP
-    if (op < 0x10 || (op >= 0x18 && op <= 0x1B)) {  // ACC bc forms
-      h.read(fs, d);
-      h.read(ft, bc);
-    } else if (op == 0x1F) {  // CLIP
-      h.read(fs, 7);
-      h.read(ft, 8);
-    } else if (op == 0x2E) {  // OPMULA
-      h.read(fs, 7);
-      h.read(ft, 7);
-    } else if (op >= 0x28) {
-      h.read(fs, d);
-      h.read(ft, d);
-    } else {  // ITOF, FTOI, ABS, q and i forms
-      h.read(fs, d);
-    }
-  }
-  h.fmac = true;
-  h.wreg = uint8_t(upper_dest(w));
-  h.wlanes = d;
-}
-
-uint8_t efu_latency(uint32_t ext) {
-  switch (ext) {
-    case 0x70: return 11;  // ESADD
-    case 0x71: return 18;  // ERSADD
-    case 0x72: return 18;  // ELENG
-    case 0x73: return 24;  // ERLENG
-    case 0x76: return 12;  // ESUM
-    case 0x78: return 12;  // ESQRT
-    case 0x79: return 18;  // ERSQRT
-    case 0x7A: return 12;  // ERCPR
-    case 0x7C: return 29;  // ESIN
-    case 0x7E: return 44;  // EEXP
-    default: return 54;    // EATAN, EATANxy, EATANxz
-  }
-}
-
-void lower_hazards(uint32_t w, Hazards& h) {
-  const uint32_t op = w >> 25, is = fs_(w), it = ft_(w);
-  const uint8_t d = lanes_of(dest_(w));
-  if (op == 0x00) h.lower_wreg = uint8_t(it);  // LQ
-  if (op == 0x01) h.read(is, d);               // SQ
-  if (op != 0x40 || (w & 0x3F) < 0x3C) return;
-  const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
-  const uint8_t fsf = uint8_t(1u << ((w >> 21) & 3)), ftf = uint8_t(1u << ((w >> 23) & 3));
-  switch (ext) {
-    case 0x30: h.read(is, d); h.lower_wreg = uint8_t(it); return;   // MOVE
-    case 0x31: h.read(is, 15); h.lower_wreg = uint8_t(it); return;  // MR32
-    case 0x34: case 0x36: h.lower_wreg = uint8_t(it); return;      // LQI, LQD
-    case 0x35: case 0x37: h.read(is, d); return;                   // SQI, SQD
-    case 0x38: h.read(is, fsf); h.read(it, ftf); h.q_lat = 7; return;   // DIV
-    case 0x39: h.read(it, ftf); h.q_lat = 7; return;                    // SQRT
-    case 0x3A: h.read(is, fsf); h.read(it, ftf); h.q_lat = 13; return;  // RSQRT
-    case 0x3B: h.waitq = true; return;                                  // WAITQ
-    case 0x3C: case 0x42: case 0x43: h.read(is, fsf); return;           // MTIR, RINIT, RXOR
-    case 0x3D: case 0x40: case 0x41: case 0x64: h.lower_wreg = uint8_t(it); return;  // MFIR, RNEXT, RGET, MFP
-    case 0x7B: h.waitp = true; return;                                  // WAITP
-    default:
-      if (ext >= 0x70 && ext <= 0x7E) {  // EFU
-        h.read(is, ext >= 0x78 ? fsf : uint8_t(15));
-        h.p_lat = efu_latency(ext);
-      }
-      return;
-  }
-}
-
-void pair_hazards(uint32_t lo_w, uint32_t up_w, Hazards& h) {
-  h = Hazards{};
-  upper_hazards(up_w, h);
-  if (!(up_w & 0x80000000u)) lower_hazards(lo_w, h);
-}
-
-struct Flags {
-  uint32_t mac, status, clip;
-};
-
-class Pipeline {
- public:
-  explicit Pipeline(const Context& c) : visible_{c.vmac, c.vstatus, c.vclip} {}
-
-  // Issues a pair: stalls for its inputs, then retires what is done by then.
-  void issue(Context& c, const Hazards& h) {
-    uint64_t need = t_;
-    for (int i = 0; i < h.nreads; ++i) {
-      const uint64_t* r = ready_[h.reads[i].reg];
-      for (int l = 0; l < 4; ++l)
-        if ((h.reads[i].lanes >> l) & 1) need = std::max(need, r[l]);
-    }
-    if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
-    if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
-    t_ = need;
-    if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
-    if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
-    while (n_ && events_[head_].at <= t_) {
-      visible_ = events_[head_].flags;
-      head_ = (head_ + 1) & 7;
-      --n_;
-    }
-  }
-
-  // After the upper instruction ran: its flags and result arrive later.
-  void upper_done(const Context& c, const Hazards& h) {
-    if (!h.fmac) return;
-    if (n_ == 8) {
-      visible_ = events_[head_].flags;
-      head_ = (head_ + 1) & 7;
-      --n_;
-    }
-    events_[(head_ + n_) & 7] = {t_ + 4, {c.vmac, c.vstatus, c.vclip}};
-    ++n_;
-    if (h.wreg)
-      for (int l = 0; l < 4; ++l)
-        if ((h.wlanes >> l) & 1) ready_[h.wreg][l] = t_ + 4;
-  }
-
-  const Flags& visible() const { return visible_; }
-
-  // FSSET/FCSET (or the divide flags) changed status or clip directly.
-  void overwrite(uint32_t status, uint32_t clip) {
-    visible_.status = status, visible_.clip = clip;
-    for (int i = 0; i < n_; ++i) {
-      Flags& f = events_[(head_ + i) & 7].flags;
-      f.status = status, f.clip = clip;
-    }
-  }
-
-  // Q and P computed by the lower instruction appear after their latency.
-  void delay_q(Context& c, float before, uint8_t lat) {
-    q_next_ = c.vq, c.vq = before, q_at_ = t_ + lat, q_busy_ = true;
-  }
-  void delay_p(Context& c, float before, uint8_t lat) {
-    p_next_ = c.vp, c.vp = before, p_at_ = t_ + lat, p_busy_ = true;
-  }
-
-  void lower_wrote(const Hazards& h) {
-    if (h.lower_wreg && h.lower_wreg != h.wreg)
-      for (uint64_t& r : ready_[h.lower_wreg]) r = 0;
-  }
-
-  void next() { ++t_; }
-
-  // The program ended: everything in flight completes.
-  void drain(Context& c) {
-    if (q_busy_) c.vq = q_next_;
-    if (p_busy_) c.vp = p_next_;
-  }
-
- private:
-  struct Event {
-    uint64_t at;
-    Flags flags;
-  };
-  uint64_t t_ = 0;
-  uint64_t ready_[32][4] = {};
-  Flags visible_;
-  Event events_[8] = {};
-  int head_ = 0, n_ = 0;
-  float q_next_ = 0, p_next_ = 0;
-  uint64_t q_at_ = 0, p_at_ = 0;
-  bool q_busy_ = false, p_busy_ = false;
-};
-
-// Runs the lower instruction of a pair against the visible flags, Q and P.
-// `latest` holds the flags as the upper instruction left them.
-void run_lower(Context& c, const VuUnit& u, uint32_t lo_w, uint32_t pc, Branch& br, Pipeline& pipe,
-               const Hazards& h, bool uses_flags) {
-  const float q_before = c.vq, p_before = c.vp;
-  if (uses_flags) {
-    const Flags latest{c.vmac, c.vstatus, c.vclip};
-    const Flags& visible = pipe.visible();
-    c.vmac = visible.mac;
-    c.vstatus = visible.status;
-    c.vclip = visible.clip;
-    lower(c, u, lo_w, pc, br);
-    const Flags written{c.vmac, c.vstatus, c.vclip};
-    c.vmac = latest.mac;
-    c.vstatus = written.status != visible.status ? written.status : latest.status;
-    c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
-    if (c.vstatus != latest.status || c.vclip != latest.clip) pipe.overwrite(c.vstatus, c.vclip);
-  } else {
-    lower(c, u, lo_w, pc, br);
-  }
-  if (h.q_lat) pipe.delay_q(c, q_before, h.q_lat);
-  if (h.p_lat) pipe.delay_p(c, p_before, h.p_lat);
-  pipe.lower_wrote(h);
-}
-
-}  // namespace
 
 uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
   const uint32_t kMicroMask = u.micro_size - 1;
@@ -589,7 +84,7 @@ uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t*
       std::memcpy(&c.vi_reg, &lo_w, 4);  // the lower word is the I immediate
     } else {
       if (ud) c.vf[ud] = before;
-      run_lower(c, u, lo_w, pc, br, pipe, h, true);
+      run_lower(c, pipe, h, true, [&] { lower(c, u, lo_w, pc, br); });
       if (ud) c.vf[ud] = after;  // the upper result wins
       c.vi[0] = 0;
     }
@@ -635,20 +130,11 @@ const OpFn kOpFns[] = {
 #undef X
 };
 
-enum class LowerKind : uint8_t { Nop, Plain, Flags };
-
 struct Pair {
   uint32_t lo_w = 0, up_w = 0;
   bool valid = false;
-  bool ibit = false, ebit = false;
-  bool upper_nop = false, sets_flags = false;
-  uint8_t ud = 0, up_dest = 0;
-  uint8_t scratch = 0;   // vf0-targeted upper: the register it runs into
-  bool keep_ud = false;  // the lower instruction may read or write VF[ud]
-  LowerKind lower = LowerKind::Nop;
   OpFn up_fn = nullptr;
-  uint32_t up_m = 0;  // macro encoding of the upper instruction
-  Hazards hz;
+  PairInfo k;
 };
 
 struct Cache {
@@ -670,136 +156,381 @@ Cache& cache_for(const VuUnit& u) {
   return caches[0];
 }
 
-// Lower instructions that read or write the flag registers: the FC/FS/FM
-// group, and DIV, SQRT and RSQRT (divide flags).
-bool lower_uses_flags(uint32_t w) {
-  const uint32_t op = w >> 25;
-  if (op >= 0x10 && op <= 0x1C) return true;
-  if (op == 0x40 && (w & 0x3F) >= 0x3C) {
-    const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
-    return ext == 0x38 || ext == 0x39 || ext == 0x3A;
-  }
-  return false;
-}
-
-// Lower instructions that only use VI registers, flags or control flow.
-bool lower_vi_only(uint32_t w) {
-  const uint32_t op = w >> 25;
-  switch (op) {
-    case 0x04: case 0x05: case 0x08: case 0x09:
-    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
-    case 0x18: case 0x1A: case 0x1B: case 0x1C:
-    case 0x20: case 0x21: case 0x24: case 0x25:
-    case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
-      return true;
-    case 0x40:
-      if ((w & 0x3F) >= 0x3C) {  // XTOP, XITOP, WAITP, ILWR, ISWR, MTIR... not MFIR (writes VF)
-        const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
-        return ext == 0x68 || ext == 0x69 || ext == 0x7B || ext == 0x3E || ext == 0x3F;
-      }
-      return true;  // IADD, ISUB, IADDI, IAND, IOR
-    default:
-      return false;
-  }
-}
-
-constexpr uint32_t kLowerNop = 0x8000033Cu;
-constexpr uint32_t kUpperNopMask = 0x07FFFFFFu;  // ignore the I/E/M/D/T bits
-constexpr uint32_t kUpperNop = 0x000002FFu;
-
 void decode_pair(Pair& p, uint32_t lo_w, uint32_t up_w) {
-  p = Pair{};
   p.valid = true;
   p.lo_w = lo_w;
   p.up_w = up_w;
-  p.ibit = up_w & 0x80000000u;
-  p.ebit = up_w & 0x40000000u;
-  p.upper_nop = (up_w & kUpperNopMask) == kUpperNop;
-  p.ud = uint8_t(upper_dest(up_w));
-  p.up_dest = uint8_t(dest_(up_w));
-  p.sets_flags = !p.upper_nop && upper_sets_flags(up_w);
-  p.up_m = kCop2Co | (up_w & 0x01FFFFFFu);
-  if (p.sets_flags) {
-    uint32_t scratch = 0;
-    if (const uint32_t to_scratch = vf0_retarget(up_w, &scratch)) {
-      p.scratch = uint8_t(scratch);
-      p.up_m = kCop2Co | (to_scratch & 0x01FFFFFFu);
+  p.k = decode_pair_info(lo_w, up_w);
+  p.up_fn = kOpFns[size_t(r5900::decode(p.k.up_m, 0).op)];
+}
+
+// ---------------------------------------------------------------------------
+// Compiled programs. Each one covers the pairs reachable from an entry point
+// without computed jumps; it is used when every word it was compiled from is
+// still in micro memory. Entry points are the start of a run and the targets
+// of JR/JALR that the static walk could not follow.
+// ---------------------------------------------------------------------------
+
+struct Registry {
+  std::vector<std::vector<const CompiledProgram*>> by_entry[2];  // [unit][pc / 8]
+  size_t count = 0;
+  CompiledMode mode = CompiledMode::On;
+  std::string capture_dir;
+  std::vector<uint64_t> captured;
+  // Regions already written, per unit and entry, to skip the walk when
+  // micro memory still holds one of them.
+  struct Region {
+    std::vector<uint32_t> pcs, words;
+  };
+  std::vector<std::vector<Region>> regions[2];
+  uint64_t check_runs = 0, check_mismatches = 0;
+  uint64_t entries = 0;
+  // Last lookup per unit and entry, valid while the micro generation holds.
+  struct Lookup {
+    const uint8_t* micro = nullptr;
+    uint32_t gen = 0;
+    const CompiledProgram* prog = nullptr;
+  };
+  std::vector<Lookup> lookups[2];
+};
+
+Registry& registry() {
+  static Registry r;
+  return r;
+}
+
+bool matches(const CompiledProgram& p, const VuUnit& u) {
+  for (uint32_t i = 0; i < p.nspans; ++i) {
+    const CompiledSpan& sp = p.spans[i];
+    if (sp.offset + sp.nwords * 4 > u.micro_size) return false;
+    if (std::memcmp(u.micro + sp.offset, sp.words, sp.nwords * 4) != 0) return false;
+  }
+  return true;
+}
+
+const CompiledProgram* find_compiled(const VuUnit& u, uint32_t pc) {
+  Registry& r = registry();
+  if (u.index < 0 || u.index > 1) return nullptr;
+  const auto& by_entry = r.by_entry[u.index];
+  if ((pc >> 3) >= by_entry.size()) return nullptr;
+  Registry::Lookup* cached = nullptr;
+  if (u.micro_gen) {
+    auto& lookups = r.lookups[u.index];
+    if (lookups.size() < by_entry.size()) lookups.resize(by_entry.size());
+    cached = &lookups[pc >> 3];
+    if (cached->micro == u.micro && cached->gen == *u.micro_gen) return cached->prog;
+  }
+  const CompiledProgram* found = nullptr;
+  for (const CompiledProgram* p : by_entry[pc >> 3])
+    if (matches(*p, u)) {
+      found = p;
+      break;
+    }
+  if (cached) *cached = {u.micro, *u.micro_gen, found};
+  return found;
+}
+
+uint64_t fnv(uint64_t h, uint32_t v) {
+  for (int i = 0; i < 4; ++i) h = (h ^ ((v >> (i * 8)) & 0xFF)) * 0x100000001b3ull;
+  return h;
+}
+
+// Writes the region reachable from an entry point to the capture directory,
+// once per distinct contents.
+void capture(const VuUnit& u, uint32_t entry) {
+  Registry& r = registry();
+  if (u.index < 0 || u.index > 1) return;
+  auto& regions = r.regions[u.index];
+  if ((entry >> 3) >= regions.size()) regions.resize((entry >> 3) + 1);
+  for (const Registry::Region& reg : regions[entry >> 3]) {
+    bool same = true;
+    for (size_t i = 0; i < reg.pcs.size() && same; ++i)
+      same = std::memcmp(u.micro + reg.pcs[i], &reg.words[i * 2], 8) == 0;
+    if (same) return;
+  }
+  const std::vector<uint32_t> pcs = static_region(u.micro, u.micro_size, entry);
+  Registry::Region region;
+  region.pcs = pcs;
+  for (uint32_t pc : pcs) {
+    uint32_t w[2];
+    std::memcpy(w, u.micro + pc, 8);
+    region.words.push_back(w[0]);
+    region.words.push_back(w[1]);
+  }
+  regions[entry >> 3].push_back(std::move(region));
+  uint64_t h = fnv(0xcbf29ce484222325ull, uint32_t(u.index) << 16 | entry);
+  for (uint32_t pc : pcs) {
+    uint32_t w[2];
+    std::memcpy(w, u.micro + pc, 8);
+    h = fnv(fnv(fnv(h, pc), w[0]), w[1]);
+  }
+  if (std::find(r.captured.begin(), r.captured.end(), h) != r.captured.end()) return;
+  r.captured.push_back(h);
+  char name[64];
+  std::snprintf(name, sizeof name, "/vu%d_%04x_%016llx.txt", u.index, entry, (unsigned long long)h);
+  const std::string path = r.capture_dir + name;
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) {
+    std::fprintf(stderr, "[vu%d] cannot write %s\n", u.index, path.c_str());
+    return;
+  }
+  std::fprintf(f, "unit %d\nentry %04x\n", u.index, entry);
+  for (uint32_t pc : pcs) {
+    uint32_t w[2];
+    std::memcpy(w, u.micro + pc, 8);
+    std::fprintf(f, "%04x %08x %08x\n", pc, w[0], w[1]);
+  }
+  std::fclose(f);
+}
+
+// The VU registers a run can change, for check mode.
+struct Snapshot {
+  Reg128 vf[32], acc;
+  uint16_t vi[16];
+  float q, p, i;
+  uint32_t r, status, mac, clip;
+
+  explicit Snapshot(const Context& c) {
+    std::memcpy(vf, c.vf, sizeof vf);
+    std::memcpy(vi, c.vi, sizeof vi);
+    acc = c.vacc, q = c.vq, p = c.vp, i = c.vi_reg, r = c.vr;
+    status = c.vstatus, mac = c.vmac, clip = c.vclip;
+  }
+  void restore(Context& c) const {
+    std::memcpy(c.vf, vf, sizeof vf);
+    std::memcpy(c.vi, vi, sizeof vi);
+    c.vacc = acc, c.vq = q, c.vp = p, c.vi_reg = i, c.vr = r;
+    c.vstatus = status, c.vmac = mac, c.vclip = clip;
+  }
+  bool operator==(const Snapshot& o) const {
+    return !std::memcmp(vf, o.vf, sizeof vf) && !std::memcmp(vi, o.vi, sizeof vi) && !std::memcmp(&acc, &o.acc, 16) &&
+           !std::memcmp(&q, &o.q, 4) && !std::memcmp(&p, &o.p, 4) && !std::memcmp(&i, &o.i, 4) && r == o.r &&
+           status == o.status && mac == o.mac && clip == o.clip;
+  }
+};
+
+uint64_t run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc, bool use_compiled);
+
+// Runs with compiled programs, then again with the interpreter alone from the
+// same state (without GIF output), and reports any difference. The compiled
+// results are kept.
+uint64_t run_checked(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
+  Registry& r = registry();
+  const Snapshot s0(c);
+  std::vector<uint8_t> d0(u.data, u.data + u.data_size);
+  uint32_t end_a = 0;
+  const uint64_t pairs_a = run(c, u, start, &end_a, true);
+  const Snapshot s1(c);
+  std::vector<uint8_t> d1(u.data, u.data + u.data_size);
+
+  s0.restore(c);
+  VuUnit v = u;
+  v.data = d0.data();
+  v.xgkick = nullptr;
+  uint32_t end_b = 0;
+  const uint64_t pairs_b = run(c, v, start, &end_b, false);
+  const Snapshot s2(c);
+  ++r.check_runs;
+  if (!(s1 == s2) || d0 != d1 || pairs_a != pairs_b || end_a != end_b) {
+    if (r.check_mismatches++ < 20) {
+      std::fprintf(stderr, "[vu%d] compiled run at %04x differs: pairs %llu/%llu end %04x/%04x", u.index, start,
+                   (unsigned long long)pairs_a, (unsigned long long)pairs_b, end_a, end_b);
+      for (int k = 0; k < 32; ++k)
+        if (std::memcmp(&s1.vf[k], &s2.vf[k], 16)) std::fprintf(stderr, " vf%d", k);
+      for (int k = 0; k < 16; ++k)
+        if (s1.vi[k] != s2.vi[k]) std::fprintf(stderr, " vi%d(%04x/%04x)", k, s1.vi[k], s2.vi[k]);
+      if (s1.mac != s2.mac || s1.status != s2.status || s1.clip != s2.clip) std::fprintf(stderr, " flags");
+      if (std::memcmp(&s1.q, &s2.q, 4) || std::memcmp(&s1.p, &s2.p, 4)) std::fprintf(stderr, " q/p");
+      if (d0 != d1) std::fprintf(stderr, " data");
+      std::fprintf(stderr, "\n");
     }
   }
-  p.up_fn = kOpFns[size_t(r5900::decode(p.up_m, 0).op)];
-  pair_hazards(lo_w, up_w, p.hz);
-  if (p.ibit || lo_w == kLowerNop) {
-    p.lower = LowerKind::Nop;
-  } else {
-    p.lower = lower_uses_flags(lo_w) ? LowerKind::Flags : LowerKind::Plain;
-    p.keep_ud = p.ud != 0 && !lower_vi_only(lo_w);
+  s1.restore(c);
+  std::memcpy(u.data, d1.data(), u.data_size);
+  if (end_pc) *end_pc = end_a;
+  return pairs_a;
+}
+
+uint64_t run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc, bool use_compiled) {
+  Registry& reg = registry();
+  Cache& cache = cache_for(u);
+  const uint32_t mask = u.micro_size - 1;
+  RunState s(c, start & mask & ~7u);
+  const bool capturing = !reg.capture_dir.empty();
+  bool entry = use_compiled || capturing;  // s.pc is an entry point
+  bool pending_dyn = false;                // the pending branch is a JR/JALR
+  for (;;) {
+    if (entry) {
+      entry = false;
+      const CompiledProgram* prog = use_compiled ? find_compiled(u, s.pc) : nullptr;
+      if (prog) {
+        ++reg.entries;
+        if (prog->run(c, u, s)) break;
+        // It left the pairs it covers, which only a computed jump does.
+        entry = true;
+        pending_dyn = true;
+        if (s.pairs >= kMaxPairs) break;
+        continue;
+      }
+      if (capturing) capture(u, s.pc);
+    }
+
+    uint32_t lo_w, up_w;
+    std::memcpy(&lo_w, u.micro + s.pc, 4);
+    std::memcpy(&up_w, u.micro + s.pc + 4, 4);
+    Pair& p = cache.pairs[s.pc >> 3];
+    if (!p.valid || p.lo_w != lo_w || p.up_w != up_w) decode_pair(p, lo_w, up_w);
+    const PairInfo& k = p.k;
+    const uint32_t pc = s.pc;
+    ++s.pairs;
+    s.pipe.issue(c, k.hz);
+
+    Reg128 before, after;
+    if (k.keep_ud) before = c.vf[k.ud];
+    if (k.scratch) {
+      const Reg128 keep = c.vf[k.scratch];
+      p.up_fn(c, k.up_m, pc + 4);
+      update_flags(c, c.vf[k.scratch], k.up_dest);
+      c.vf[k.scratch] = keep;
+    } else if (!k.upper_nop) {
+      p.up_fn(c, k.up_m, pc + 4);
+      if (k.sets_flags) update_flags(c, k.ud ? c.vf[k.ud] : c.vacc, k.up_dest);
+    }
+    c.vf[0] = Reg128{};
+    c.vf[0].f[3] = 1.0f;
+    if (k.keep_ud) after = c.vf[k.ud];
+    s.pipe.upper_done(c, k.hz);
+
+    Branch br;
+    if (k.ibit) {
+      std::memcpy(&c.vi_reg, &lo_w, 4);
+    } else if (!k.lower_nop) {
+      if (k.keep_ud) c.vf[k.ud] = before;
+      run_lower(c, s.pipe, k.hz, k.lower_flags, [&] { lower(c, u, lo_w, pc, br); });
+      if (k.keep_ud) c.vf[k.ud] = after;
+      c.vi[0] = 0;
+    }
+    s.pipe.next();
+
+    const bool jumping = s.pending.taken() && pending_dyn;
+    if (advance(s, k.ebit, br, mask)) break;
+    if (jumping) entry = use_compiled || capturing;
+    if (br.taken()) pending_dyn = k.dyn_jump;
+    if (s.pairs >= kMaxPairs) {
+      std::fprintf(stderr, "[vu%d] microprogram at %04x did not end after %llu pairs\n", u.index, start,
+                   (unsigned long long)s.pairs);
+      break;
+    }
   }
+  s.pipe.drain(c);
+  if (end_pc) *end_pc = (s.pc + 8) & mask;
+  return s.pairs;
 }
 
 }  // namespace
 
 uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
-  Cache& cache = cache_for(u);
-  const uint32_t kMicroMask = u.micro_size - 1;
-  uint32_t pc = start & kMicroMask & ~7u;
-  Branch pending;
-  bool end_next = false;
-  uint64_t pairs = 0;
-  Pipeline pipe(c);
-  for (;;) {
-    uint32_t lo_w, up_w;
-    std::memcpy(&lo_w, u.micro + pc, 4);
-    std::memcpy(&up_w, u.micro + pc + 4, 4);
-    Pair& p = cache.pairs[pc >> 3];
-    if (!p.valid || p.lo_w != lo_w || p.up_w != up_w) decode_pair(p, lo_w, up_w);
-    ++pairs;
-    pipe.issue(c, p.hz);
+  const Registry& r = registry();
+  if (r.count == 0 || r.mode == CompiledMode::Off) return run(c, u, start, end_pc, false);
+  if (r.mode == CompiledMode::Check) return run_checked(c, u, start, end_pc);
+  return run(c, u, start, end_pc, true);
+}
 
-    Reg128 before, after;
-    if (p.keep_ud) before = c.vf[p.ud];
-    if (p.scratch) {
-      const Reg128 keep = c.vf[p.scratch];
-      p.up_fn(c, p.up_m, pc + 4);
-      update_flags(c, c.vf[p.scratch], p.up_dest);
-      c.vf[p.scratch] = keep;
-    } else if (!p.upper_nop) {
-      p.up_fn(c, p.up_m, pc + 4);
-      if (p.sets_flags) update_flags(c, p.ud ? c.vf[p.ud] : c.vacc, p.up_dest);
-    }
-    c.vf[0] = Reg128{};
-    c.vf[0].f[3] = 1.0f;
-    if (p.keep_ud) after = c.vf[p.ud];
-    pipe.upper_done(c, p.hz);
+void register_compiled(int unit, const CompiledProgram* programs, size_t count) {
+  Registry& r = registry();
+  if (unit < 0 || unit > 1) return;
+  auto& by_entry = r.by_entry[unit];
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t slot = programs[i].entry >> 3;
+    if (slot >= by_entry.size()) by_entry.resize(slot + 1);
+    by_entry[slot].push_back(&programs[i]);
+  }
+  r.count += count;
+}
 
-    Branch br;
-    if (p.ibit) {
-      std::memcpy(&c.vi_reg, &lo_w, 4);
-    } else if (p.lower != LowerKind::Nop) {
-      if (p.keep_ud) c.vf[p.ud] = before;
-      run_lower(c, u, lo_w, pc, br, pipe, p.hz, p.lower == LowerKind::Flags);
-      if (p.keep_ud) c.vf[p.ud] = after;
-      c.vi[0] = 0;
-    }
-    pipe.next();
+size_t compiled_count() { return registry().count; }
 
-    if (end_next) break;
-    if (p.ebit) end_next = true;
-    if (pending.taken()) {
-      pc = pending.target & kMicroMask;
-      pending = {};
+uint64_t compiled_entries() { return registry().entries; }
+
+void set_compiled_mode(CompiledMode mode) { registry().mode = mode; }
+
+void set_capture_dir(const std::string& dir) { registry().capture_dir = dir; }
+
+void compiled_check_stats(uint64_t* runs, uint64_t* mismatches) {
+  if (runs) *runs = registry().check_runs;
+  if (mismatches) *mismatches = registry().check_mismatches;
+}
+
+// The pairs a run entering at `entry` can reach without a computed jump.
+// Follows the delay slot of each branch, both ways of a conditional branch,
+// the pair after the E bit, and the return point of BAL/JALR (where the
+// subroutine's JR comes back).
+std::vector<uint32_t> static_region(const uint8_t* micro, uint32_t micro_size, uint32_t entry) {
+  const uint32_t mask = micro_size - 1;
+  enum Kind : uint8_t { kNormal, kLast, kJump, kCond };
+  struct Item {
+    uint32_t pc;
+    Kind kind;
+    uint32_t target;
+  };
+  std::vector<uint8_t> seen_normal(micro_size / 8, 0);
+  std::vector<uint8_t> in_region(micro_size / 8, 0);
+  std::vector<Item> work{{entry & mask & ~7u, kNormal, 0}};
+  std::vector<std::pair<uint64_t, uint32_t>> seen_other;  // (pc, kind, target) visited once
+  while (!work.empty()) {
+    const Item it = work.back();
+    work.pop_back();
+    const uint32_t pc = it.pc & mask;
+    if (it.kind == kNormal) {
+      if (seen_normal[pc >> 3]) continue;
+      seen_normal[pc >> 3] = 1;
     } else {
-      pc = (pc + 8) & kMicroMask;
+      const std::pair<uint64_t, uint32_t> key{(uint64_t(pc) << 8) | it.kind, it.target};
+      if (std::find(seen_other.begin(), seen_other.end(), key) != seen_other.end()) continue;
+      seen_other.push_back(key);
     }
-    if (br.taken()) pending = br;
-    if (pairs >= kMaxPairs) {
-      std::fprintf(stderr, "[vu%d] microprogram at %04x did not end after %llu pairs\n", u.index, start,
-                   (unsigned long long)pairs);
-      break;
+    in_region[pc >> 3] = 1;
+    uint32_t lo_w, up_w;
+    std::memcpy(&lo_w, micro + pc, 4);
+    std::memcpy(&up_w, micro + pc + 4, 4);
+    const bool ebit = up_w & 0x40000000u;
+    const uint32_t next = (pc + 8) & mask;
+    switch (it.kind) {
+      case kLast:
+        break;
+      case kJump:
+        work.push_back({it.target & mask, ebit ? kLast : kNormal, 0});
+        break;
+      case kCond:
+        work.push_back({it.target & mask, ebit ? kLast : kNormal, 0});
+        work.push_back({next, ebit ? kLast : kNormal, 0});
+        break;
+      case kNormal: {
+        if (ebit) {
+          work.push_back({next, kLast, 0});
+          break;
+        }
+        const uint32_t op = lo_w >> 25;
+        const bool branch = !(up_w & 0x80000000u) &&
+                            (op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || op == 0x28 || op == 0x29 ||
+                             (op >= 0x2C && op <= 0x2F));
+        if (!branch) {
+          work.push_back({next, kNormal, 0});
+          break;
+        }
+        const uint32_t target = pc + 8 + uint32_t(imm11(lo_w) * 8);
+        if (op == 0x21 || op == 0x25) work.push_back({(pc + 16) & mask, kNormal, 0});  // return point
+        if (op == 0x24 || op == 0x25) work.push_back({next, kLast, 0});
+        else if (op == 0x20 || op == 0x21) work.push_back({next, kJump, target});
+        else work.push_back({next, kCond, target});
+        break;
+      }
     }
   }
-  pipe.drain(c);
-  if (end_pc) *end_pc = (pc + 8) & kMicroMask;
-  return pairs;
+  std::vector<uint32_t> pcs;
+  for (uint32_t i = 0; i < in_region.size(); ++i)
+    if (in_region[i]) pcs.push_back(i * 8);
+  return pcs;
 }
 
 }  // namespace ballas::vu

@@ -39,6 +39,7 @@ add_library(ballas_core STATIC
   src/runtime/interpreter.cpp
   src/runtime/dispatch.cpp
   src/recomp/emitter.cpp
+  src/recomp/vu_emitter.cpp
   src/ee/kernel.cpp
   src/ee/sif.cpp
   src/iop/hle_servers.cpp
@@ -100,6 +101,15 @@ if(BALLAS_GENERATED_DIR)
   target_link_libraries(ballas PRIVATE ballas_generated)
   target_compile_definitions(ballas PRIVATE BALLAS_HAVE_GENERATED=1)
 endif()
+# VU1 microprograms compiled by `ballas-recomp --vu1 <capture dir> -o <dir>`
+# (also under build/, never committed).
+set(BALLAS_VU1_DIR "" CACHE PATH "Output directory of ballas-recomp --vu1 to link into ballas")
+if(BALLAS_VU1_DIR)
+  file(GLOB BALLAS_VU1_SOURCES CONFIGURE_DEPENDS ${BALLAS_VU1_DIR}/ballas_vu1_*.cpp)
+  target_sources(ballas PRIVATE ${BALLAS_VU1_SOURCES})
+  set_source_files_properties(${BALLAS_VU1_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+  target_compile_definitions(ballas PRIVATE BALLAS_HAVE_VU1=1)
+endif()
 
 option(BALLAS_TESTS "Build tests" ON)
 if(BALLAS_TESTS)
@@ -128,4 +138,32 @@ if(BALLAS_TESTS)
   target_include_directories(ballas_difftest PRIVATE ${DIFFTEST_GEN} tests/difftest)
   target_link_libraries(ballas_difftest PRIVATE ballas_core)
   add_test(NAME ballas_difftest COMMAND ballas_difftest)
+
+  # The same for VU microprograms: random programs -> capture files ->
+  # ballas-recomp --vu1 -> compiled here, checked against the interpreter.
+  set(VU_DIFFTEST_GEN ${CMAKE_CURRENT_BINARY_DIR}/vu_difftest)
+  add_executable(ballas-vu-difftest-gen tests/vu_difftest/gen.cpp)
+  target_link_libraries(ballas-vu-difftest-gen PRIVATE ballas_core)
+  # 300 programs, 6 per generated file.
+  set(VU_DIFFTEST_SOURCES ${VU_DIFFTEST_GEN}/vu_difftest_main.cpp)
+  foreach(i RANGE 0 49)
+    string(LENGTH "${i}" len)
+    if(len EQUAL 1)
+      set(n "00${i}")
+    else()
+      set(n "0${i}")
+    endif()
+    list(APPEND VU_DIFFTEST_SOURCES ${VU_DIFFTEST_GEN}/vu_difftest_${n}.cpp)
+  endforeach()
+  add_custom_command(
+    OUTPUT ${VU_DIFFTEST_SOURCES}
+    COMMAND ${CMAKE_COMMAND} -E rm -rf ${VU_DIFFTEST_GEN}/capture
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${VU_DIFFTEST_GEN}/capture
+    COMMAND ballas-vu-difftest-gen ${VU_DIFFTEST_GEN}/capture
+    COMMAND ballas-recomp --vu1 ${VU_DIFFTEST_GEN}/capture --prefix vu_difftest -o ${VU_DIFFTEST_GEN}
+    DEPENDS ballas-vu-difftest-gen ballas-recomp)
+  add_executable(ballas_vu_difftest tests/vu_difftest/vu_difftest.cpp ${VU_DIFFTEST_SOURCES})
+  target_include_directories(ballas_vu_difftest PRIVATE tests/vu_difftest)
+  target_link_libraries(ballas_vu_difftest PRIVATE ballas_core)
+  add_test(NAME ballas_vu_difftest COMMAND ballas_vu_difftest)
 endif()

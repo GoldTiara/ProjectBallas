@@ -19,6 +19,7 @@ class Vif {
     uint32_t data_size = 0;       // bytes (4 KB on VU0, 16 KB on VU1)
     uint8_t* micro = nullptr;     // VU micro memory
     uint32_t micro_size = 0;
+    uint32_t* micro_gen = nullptr;  // bumped when MPG changes micro memory
     std::function<void(uint32_t start)> run;   // run a microprogram (byte address)
     std::function<uint32_t()> resume_pc;       // where MSCNT continues
     std::function<void(uint32_t word)> direct; // VIF1 DIRECT/DIRECTHL payload

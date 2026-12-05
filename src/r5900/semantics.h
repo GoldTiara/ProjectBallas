@@ -689,7 +689,7 @@ inline float vin(const Reg128& r, int i) { return fin(r.uw[i]); }
 
 // out[i] = f(fs[i], b(i)) for enabled lanes; written to vf[fd] (or ACC).
 template <typename B, typename F>
-inline void vu_bin(Context& c, uint32_t w, Reg128& dst, bool to_vf0_ok, B b, F f) {
+[[gnu::always_inline]] inline void vu_bin(Context& c, uint32_t w, Reg128& dst, bool to_vf0_ok, B b, F f) {
   if (!to_vf0_ok) return;
   const Reg128 s = c.vf[FS(w)];
   Reg128 o = dst;
@@ -760,7 +760,7 @@ BALLAS_VU_ACC_FAMILY(MULA, fin(fout(a * b)))
 
 // fd = ACC +/- fs * x, per lane.
 template <typename B>
-inline void vu_mac(Context& c, uint32_t w, Reg128& dst, bool enabled, float sign, B b) {
+[[gnu::always_inline]] inline void vu_mac(Context& c, uint32_t w, Reg128& dst, bool enabled, float sign, B b) {
   if (!enabled) return;
   const Reg128 s = c.vf[FS(w)], acc = c.vacc;
   Reg128 o = dst;

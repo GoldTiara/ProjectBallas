@@ -7,10 +7,12 @@
 // Phase 2 (minimal runtime): the main executable is loaded into emulated
 // RDRAM and started under the HLE kernel. Code runs through the recompiled
 // functions when the build includes them, otherwise through the interpreter.
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,11 +28,15 @@
 #include "iop/pad.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
+#include "vu/vu_micro.h"
 
 using namespace ballas;
 
 #ifdef BALLAS_HAVE_GENERATED
 void ballas_recomp_register();
+#endif
+#ifdef BALLAS_HAVE_VU1
+void ballas_vu1_register();
 #endif
 
 namespace {
@@ -58,7 +64,8 @@ void dump_state(int) {
 constexpr const char* kUsage =
     "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless]\n"
     "              [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
-    "              [--pad-script <first>-<last>:<inputs>,...]\n";
+    "              [--pad-script <first>-<last>:<inputs>,...]\n"
+    "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime]\n";
 
 int main(int argc, char** argv) {
   std::string iso;
@@ -66,6 +73,8 @@ int main(int argc, char** argv) {
   std::string frame_dir;
   int frame_every = 30;
   std::string pad_script_text;
+  std::string vu_capture;
+  bool vu_check = false, vu_interp = false, print_stats = false, realtime = true;
   bool headless = false;
   std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
@@ -79,6 +88,11 @@ int main(int argc, char** argv) {
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
     else if (a == "--pad-script" && i + 1 < argc) pad_script_text = argv[++i];
+    else if (a == "--vu-capture" && i + 1 < argc) vu_capture = argv[++i];
+    else if (a == "--vu-check") vu_check = true;
+    else if (a == "--vu-interp") vu_interp = true;
+    else if (a == "--stats") print_stats = true;
+    else if (a == "--no-realtime") realtime = false;
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
       std::fputs(kUsage, stderr);
@@ -136,6 +150,7 @@ int main(int argc, char** argv) {
   g_kernel = &kernel;
   kernel.trace_syscalls = trace;
   kernel.sif().trace = trace_sif;
+  kernel.set_realtime(realtime);
   if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
 
   // The window shows every second vblank (30 updates per second of game time).
@@ -157,6 +172,17 @@ int main(int argc, char** argv) {
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());
     iop::pads().update(c, in);
+    // --stats: wall time per 600 vblanks (10 s of game time) and VU counters.
+    if (print_stats && kernel.stats().vblanks % 600 == 0) {
+      static auto last = std::chrono::steady_clock::now();
+      const auto now = std::chrono::steady_clock::now();
+      uint64_t runs = 0, bad = 0;
+      vu::compiled_check_stats(&runs, &bad);
+      std::fprintf(stderr, "[stats] vblank %llu: %.1f s wall, %llu compiled VU entries, %llu checked, %llu differ\n",
+                   (unsigned long long)kernel.stats().vblanks, std::chrono::duration<double>(now - last).count(),
+                   (unsigned long long)vu::compiled_entries(), (unsigned long long)runs, (unsigned long long)bad);
+      last = now;
+    }
   });
   // GS renderer: compute shaders on the GPU, or the software reference.
   std::unique_ptr<gs::VulkanBackend> gs_gpu;
@@ -178,6 +204,21 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "[ballas] no recompiled code in this build: running the interpreter\n");
 #endif
 
+  // VU microprograms compiled ahead of time, from regions captured earlier
+  // with --vu-capture (see README).
+#ifdef BALLAS_HAVE_VU1
+  ballas_vu1_register();
+#endif
+  if (vu_interp) vu::set_compiled_mode(vu::CompiledMode::Off);
+  else if (vu_check) vu::set_compiled_mode(vu::CompiledMode::Check);
+  if (!vu_capture.empty()) {
+    std::filesystem::create_directories(vu_capture);
+    vu::set_capture_dir(vu_capture);
+  }
+  if (vu::compiled_count())
+    std::fprintf(stderr, "[ballas] %zu compiled VU microprograms%s\n", vu::compiled_count(),
+                 vu_interp ? " (disabled)" : vu_check ? " (checked against the interpreter)" : "");
+
   std::fprintf(stderr, "[ballas] booting %s (entry 0x%08x)\n", disc.boot_path.c_str(), disc.elf.entry);
   const int code = kernel.run(disc.elf.entry, "cdrom0:\\" + disc.boot_path + ";1");
   const auto& s = kernel.stats();
@@ -185,5 +226,11 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "[ballas] exit %d: %llu syscalls, %llu thread switches, %llu vblanks; calls %llu direct, %llu interpreted\n",
                code, (unsigned long long)s.syscalls, (unsigned long long)s.switches, (unsigned long long)s.vblanks,
                (unsigned long long)d.direct, (unsigned long long)d.interpreted);
+  if (vu_check) {
+    uint64_t runs = 0, bad = 0;
+    vu::compiled_check_stats(&runs, &bad);
+    std::fprintf(stderr, "[ballas] VU check: %llu runs, %llu differ\n", (unsigned long long)runs,
+                 (unsigned long long)bad);
+  }
   return code;
 }

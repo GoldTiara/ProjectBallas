@@ -1185,6 +1185,7 @@ vu::Vif::Config Kernel::vif_config(int unit) {
     cfg.data_size = sizeof vu1_mem_;
     cfg.micro = vu1_micro_;
     cfg.micro_size = sizeof vu1_micro_;
+    cfg.micro_gen = &vu1_micro_gen_;
     cfg.run = [this](uint32_t start) { vu1_run(start); };
     cfg.resume_pc = [this] { return vu1_tpc_; };
     cfg.direct = [this](uint32_t w) { gif_.write_word(2, w); };
@@ -1204,6 +1205,7 @@ void Kernel::vu1_run(uint32_t start) {
   u.data_size = sizeof vu1_mem_;
   u.micro = vu1_micro_;
   u.micro_size = sizeof vu1_micro_;
+  u.micro_gen = &vu1_micro_gen_;
   u.top = vif1_.top();
   u.itop = vif1_.itop();
   u.xgkick = [this](uint32_t addr) { gif_.kick(1, vu1_mem_, sizeof vu1_mem_, addr); };
@@ -1273,6 +1275,7 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
   }
   if ((phys & ~0x3FFFu) == kVu1Micro || (phys & ~0x3FFFu) == kVu1Data) {
     uint8_t* mem = (phys & ~0x3FFFu) == kVu1Micro ? vu1_micro_ : vu1_mem_;
+    if (mem == vu1_micro_) ++vu1_micro_gen_;
     std::memcpy(mem + (phys & 0x3FFF), &value, size_t(bytes));
     return;
   }
