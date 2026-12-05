@@ -24,6 +24,8 @@ class Gif {
 
   // True between packets (no tag in progress) on the given path.
   bool idle(int path) const { return paths_[path & 3].nloop == 0; }
+  // True once a packet whose tag had EOP has completed on the path.
+  bool at_eop(int path) const { return paths_[path & 3].nloop == 0 && paths_[path & 3].eop; }
 
  private:
   struct Path {

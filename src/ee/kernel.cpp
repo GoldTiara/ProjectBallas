@@ -1188,7 +1188,10 @@ vu::Vif::Config Kernel::vif_config(int unit) {
     cfg.run = [this](uint32_t start) { vu1_run(start); };
     cfg.resume_pc = [this] { return vu1_tpc_; };
     cfg.direct = [this](uint32_t w) { gif_.write_word(2, w); };
-    cfg.mskpath3 = [this](bool masked) { path3_vif_mask_ = masked; };
+    cfg.mskpath3 = [this](bool masked) { path3_mask(masked); };
+    cfg.flusha = [this] {
+      if (!path3_vif_mask_) path3_pump(false);
+    };
   }
   return cfg;
 }
@@ -1212,12 +1215,18 @@ void Kernel::vu1_run(uint32_t start) {
 
 uint32_t Kernel::gif_stat() {
   // No GIF model yet. M3P mirrors the masks; FQC shows a full FIFO for a few
-  // reads after a path 3 transfer starts, then the FIFO is empty and idle.
+  // reads after a path 3 transfer starts, then the FIFO is empty and idle,
+  // and while a transfer is held by the PATH3 mask.
   uint32_t v = 0;
   if (gif_fifo_reads_) {
     --gif_fifo_reads_;
     v |= 16u << 24;            // FQC
     v |= (3u << 10) | (1u << 9);  // APATH = path 3, OPH
+  }
+  if (path3_pos_ < path3_queue_.size()) {
+    // A PATH3 transfer is held by the mask: its data waits in the FIFO.
+    v |= 16u << 24;  // FQC
+    v |= 1u << 6;    // P3Q
   }
   if (gif_mode_ & 1) v |= 1;                                // M3R
   if (path3_vif_mask_ || (gif_mode_ & 1)) v |= 2;          // M3P
@@ -1328,13 +1337,21 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
         for (int i = 0; i < n; ++i) vif1_fifo_word(words[i]);
       });
+      if (!path3_vif_mask_) path3_pump(false);
       gs_events();
     }
     if (ch == 2) {  // GIF path 3 (tags are not transferred)
-      GsClock gs_clock(*this);
       dma_walk(reg, uint32_t(value) & ~0x40u, [this](const uint32_t* words, int n) {
-        for (int i = 0; i < n; ++i) gif_.write_word(3, words[i]);
+        path3_queue_.insert(path3_queue_.end(), words, words + n);
       });
+      if (path3_vif_mask_) {
+        // Held until VIF1 opens the mask: the channel stays busy.
+        path3_base_ = reg;
+        hw_regs_[reg] = value;
+        return;
+      }
+      GsClock gs_clock(*this);
+      path3_pump(false);
       gs_events();
     }
     if (ch == 8 || ch == 9) dma_spr(ch, reg, uint32_t(value));
@@ -1349,6 +1366,47 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     return;
   }
   hw_regs_[reg] = value;
+}
+
+void Kernel::path3_mask(bool masked) {
+  if (!masked) {
+    path3_vif_mask_ = false;
+    path3_window_ = true;
+    return;
+  }
+  // The mask only stops PATH3 between packets: a window that was opened lets
+  // the current packet run to its EOP.
+  if (path3_window_ && !path3_vif_mask_) path3_pump(true);
+  path3_vif_mask_ = true;
+}
+
+void Kernel::path3_pump(bool to_eop) {
+  path3_window_ = false;
+  if (path3_pos_ >= path3_queue_.size()) return;
+  GsClock gs_clock(*this);
+  while (path3_pos_ < path3_queue_.size()) {
+    gif_.write_word(3, path3_queue_[path3_pos_++]);
+    if (to_eop && (path3_pos_ & 3) == 0 && gif_.at_eop(3)) break;
+  }
+  if (path3_pos_ >= path3_queue_.size()) {
+    path3_queue_.clear();
+    path3_pos_ = 0;
+    if (path3_base_) path3_done();
+  }
+  gs_events();
+}
+
+// A queued PATH3 transfer has drained: the channel completes as an
+// immediate one would.
+void Kernel::path3_done() {
+  const uint32_t reg = path3_base_;
+  path3_base_ = 0;
+  hw_regs_[reg] &= ~0x100ull;
+  hw_regs_[reg + 0x20] = 0;
+  hw_regs_[kDStat] |= 1u << 2;
+  gs_csr_ |= 0x2;
+  gif_fifo_reads_ = 4;
+  raise_dmac(2);
 }
 
 void Kernel::breakpoint(Context&, uint32_t pc, uint32_t code) {

@@ -248,6 +248,19 @@ class Kernel : public Hooks {
   void gs_events();
 
   bool path3_vif_mask_ = false;   // MSKPATH3
+  // PATH3 (GIF DMA) data waiting for the GIF. A transfer started while VIF1
+  // masks PATH3 is queued; each time VIF1 opens the mask, PATH3 sends at
+  // least up to the end of its current EOP packet (the mask takes effect
+  // between packets), and FLUSHA with the mask open sends the rest. The
+  // channel stays busy until the queue drains. Games interleave texture
+  // uploads with drawing this way.
+  std::vector<uint32_t> path3_queue_;
+  size_t path3_pos_ = 0;
+  uint32_t path3_base_ = 0;       // channel register base, while busy
+  bool path3_window_ = false;     // the mask was opened since PATH3 last ran
+  void path3_pump(bool to_eop);
+  void path3_mask(bool masked);
+  void path3_done();
   uint32_t gif_mode_ = 0;         // GIF_MODE (M3R in bit 0)
   // GIF transfers complete instantly, but some code waits for the FIFO to
   // fill after starting one: GIF_STAT reports data for a few reads.
@@ -276,12 +289,16 @@ class Kernel : public Hooks {
   // the GS works in parallel with the EE, so this time is taken out of the
   // guest clock; otherwise slow drawing would make vblanks outrun the game.
   std::chrono::steady_clock::duration gs_time_{};
+  // Nested scopes count once: only the outermost one adds its time.
   struct GsClock {
-    explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) {}
-    ~GsClock() { k_.gs_time_ += std::chrono::steady_clock::now() - t0_; }
+    explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) { ++k_.gs_clock_depth_; }
+    ~GsClock() {
+      if (--k_.gs_clock_depth_ == 0) k_.gs_time_ += std::chrono::steady_clock::now() - t0_;
+    }
     Kernel& k_;
     std::chrono::steady_clock::time_point t0_;
   };
+  int gs_clock_depth_ = 0;
   uint64_t next_vblank_ = 0;  // in hsync units
   uint64_t idle_hsync_ = 0;   // time skipped while idle (fast-forward)
 

@@ -23,6 +23,7 @@ class Vif {
     std::function<uint32_t()> resume_pc;       // where MSCNT continues
     std::function<void(uint32_t word)> direct; // VIF1 DIRECT/DIRECTHL payload
     std::function<void(bool masked)> mskpath3; // VIF1 MSKPATH3
+    std::function<void()> flusha;              // VIF1 FLUSHA (waits for PATH3)
   };
 
   explicit Vif(Config cfg) : cfg_(std::move(cfg)) {}

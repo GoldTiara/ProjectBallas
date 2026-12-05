@@ -72,7 +72,10 @@ void Vif::start(uint32_t code) {
       if (cfg_.mskpath3) cfg_.mskpath3((imm & 0x8000) != 0);
       return;
     case 0x07: mark_ = imm; return;                                  // MARK
-    case 0x10: case 0x11: case 0x13: return;                         // FLUSHE/FLUSH/FLUSHA
+    case 0x10: case 0x11: return;                                    // FLUSHE/FLUSH
+    case 0x13:                                                       // FLUSHA
+      if (cfg_.flusha) cfg_.flusha();
+      return;
     case 0x14: case 0x15: run(imm * 8); return;                      // MSCAL/MSCALF
     case 0x17: run(cfg_.resume_pc ? cfg_.resume_pc() : 0); return;   // MSCNT
     case 0x20: remaining_ = 1; return;                               // STMASK
