@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <utility>
+#include <vector>
 
 #include <cstdio>
 #include <cstring>
@@ -85,9 +86,12 @@ bool upper_sets_flags(uint32_t w) {
   return op < 0x10 || (op >= 0x18 && op <= 0x1C) || (op >= 0x20 && op <= 0x2E && op != 0x1D);
 }
 
+// A branch taken by a lower instruction. One word, so the loop reading it
+// back does not stall on a partial store.
+constexpr uint32_t kNoBranch = 0xFFFFFFFFu;
 struct Branch {
-  bool taken = false;
-  uint32_t target = 0;
+  uint32_t target = kNoBranch;
+  bool taken() const { return target != kNoBranch; }
 };
 
 void lower(Context& c, const VuUnit& u, uint32_t w, uint32_t pc, Branch& br) {
@@ -144,17 +148,17 @@ void lower(Context& c, const VuUnit& u, uint32_t w, uint32_t pc, Branch& br) {
     case 0x1B: set_vi(c, it, (c.vmac | vi(c, is)) & 0xFFFF); return;          // FMOR
     case 0x1C: set_vi(c, it, c.vclip & 0xFFF); return;                        // FCGET
     case 0x20:  // B
-      br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      br.target = pc + 8 + uint32_t(imm11(w) * 8);
       return;
     case 0x21:  // BAL
       set_vi(c, it, (pc + 16) / 8);
-      br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      br.target = pc + 8 + uint32_t(imm11(w) * 8);
       return;
-    case 0x24: br = {true, vi(c, is) * 8u}; return;  // JR
+    case 0x24: br.target = vi(c, is) * 8u; return;  // JR
     case 0x25: {                                     // JALR
       const uint32_t target = vi(c, is) * 8u;
       set_vi(c, it, (pc + 16) / 8);
-      br = {true, target};
+      br.target = target;
       return;
     }
     case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F: {
@@ -168,7 +172,7 @@ void lower(Context& c, const VuUnit& u, uint32_t w, uint32_t pc, Branch& br) {
         case 0x2E: t = a <= 0; break;  // IBLEZ
         case 0x2F: t = a >= 0; break;  // IBGEZ
       }
-      if (t) br = {true, pc + 8 + uint32_t(imm11(w) * 8)};
+      if (t) br.target = pc + 8 + uint32_t(imm11(w) * 8);
       return;
     }
     case 0x40: {
@@ -288,7 +292,7 @@ uint64_t vu0_run(Context& c, uint32_t start) {
   return pairs;
 }
 
-uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
+uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
   const uint32_t kMicroMask = u.micro_size - 1;
   uint32_t pc = start & kMicroMask & ~7u;
   Branch pending;          // branch taken by the previous pair (delay slot)
@@ -346,13 +350,203 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
 
     if (end_next) break;
     if (ebit) end_next = true;
-    if (pending.taken) {
+    if (pending.taken()) {
       pc = pending.target & kMicroMask;
       pending = {};
     } else {
       pc = (pc + 8) & kMicroMask;
     }
-    if (br.taken) pending = br;
+    if (br.taken()) pending = br;
+    if (pairs >= kMaxPairs) {
+      std::fprintf(stderr, "[vu%d] microprogram at %04x did not end after %llu pairs\n", u.index, start,
+                   (unsigned long long)pairs);
+      break;
+    }
+  }
+  if (end_pc) *end_pc = (pc + 8) & kMicroMask;
+  return pairs;
+}
+
+// ---------------------------------------------------------------------------
+// Fast path: the same semantics as vu_run_reference, with every instruction
+// pair decoded once. Decoded pairs are cached per micro memory and checked
+// against the words in memory on each fetch, so MPG uploads and direct
+// writes need no invalidation. Work the reference does for every pair is
+// skipped where the decoded pair shows it cannot matter: NOPs, the VF
+// save/restore when the lower instruction does not touch VF registers, and
+// the flag exchange when it does not touch flags.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using OpFn = void (*)(Context&, uint32_t, uint32_t);
+
+const OpFn kOpFns[] = {
+#define X(ID, MN, FMT, FLAGS) &sem::op_##ID,
+#include "r5900/ops.inc"
+#undef X
+};
+
+enum class LowerKind : uint8_t { Nop, Plain, Flags };
+
+struct Pair {
+  uint32_t lo_w = 0, up_w = 0;
+  bool valid = false;
+  bool ibit = false, ebit = false;
+  bool upper_nop = false, sets_flags = false;
+  uint8_t ud = 0, up_dest = 0;
+  bool keep_ud = false;  // the lower instruction may read or write VF[ud]
+  LowerKind lower = LowerKind::Nop;
+  OpFn up_fn = nullptr;
+  uint32_t up_m = 0;  // macro encoding of the upper instruction
+};
+
+struct Cache {
+  const uint8_t* micro = nullptr;
+  std::vector<Pair> pairs;
+};
+
+Cache& cache_for(const VuUnit& u) {
+  static Cache caches[4];
+  for (Cache& k : caches)
+    if (k.micro == u.micro) return k;
+  for (Cache& k : caches)
+    if (!k.micro) {
+      k.micro = u.micro;
+      k.pairs.assign(u.micro_size / 8, Pair{});
+      return k;
+    }
+  caches[0] = Cache{u.micro, std::vector<Pair>(u.micro_size / 8)};
+  return caches[0];
+}
+
+// Lower instructions that read or write the flag registers: the FC/FS/FM
+// group, and DIV, SQRT and RSQRT (divide flags).
+bool lower_uses_flags(uint32_t w) {
+  const uint32_t op = w >> 25;
+  if (op >= 0x10 && op <= 0x1C) return true;
+  if (op == 0x40 && (w & 0x3F) >= 0x3C) {
+    const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
+    return ext == 0x38 || ext == 0x39 || ext == 0x3A;
+  }
+  return false;
+}
+
+// Lower instructions that only use VI registers, flags or control flow.
+bool lower_vi_only(uint32_t w) {
+  const uint32_t op = w >> 25;
+  switch (op) {
+    case 0x04: case 0x05: case 0x08: case 0x09:
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
+    case 0x18: case 0x1A: case 0x1B: case 0x1C:
+    case 0x20: case 0x21: case 0x24: case 0x25:
+    case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+      return true;
+    case 0x40:
+      if ((w & 0x3F) >= 0x3C) {  // XTOP, XITOP, WAITP, ILWR, ISWR, MTIR... not MFIR (writes VF)
+        const uint32_t ext = (w & 3) | ((w >> 4) & 0x7C);
+        return ext == 0x68 || ext == 0x69 || ext == 0x7B || ext == 0x3E || ext == 0x3F;
+      }
+      return true;  // IADD, ISUB, IADDI, IAND, IOR
+    default:
+      return false;
+  }
+}
+
+constexpr uint32_t kLowerNop = 0x8000033Cu;
+constexpr uint32_t kUpperNopMask = 0x07FFFFFFu;  // ignore the I/E/M/D/T bits
+constexpr uint32_t kUpperNop = 0x000002FFu;
+
+void decode_pair(Pair& p, uint32_t lo_w, uint32_t up_w) {
+  p = Pair{};
+  p.valid = true;
+  p.lo_w = lo_w;
+  p.up_w = up_w;
+  p.ibit = up_w & 0x80000000u;
+  p.ebit = up_w & 0x40000000u;
+  p.upper_nop = (up_w & kUpperNopMask) == kUpperNop;
+  p.ud = uint8_t(upper_dest(up_w));
+  p.up_dest = uint8_t(dest_(up_w));
+  p.sets_flags = !p.upper_nop && upper_sets_flags(up_w);
+  p.up_m = kCop2Co | (up_w & 0x01FFFFFFu);
+  p.up_fn = kOpFns[size_t(r5900::decode(p.up_m, 0).op)];
+  if (p.ibit || lo_w == kLowerNop) {
+    p.lower = LowerKind::Nop;
+  } else {
+    p.lower = lower_uses_flags(lo_w) ? LowerKind::Flags : LowerKind::Plain;
+    p.keep_ud = p.ud != 0 && !lower_vi_only(lo_w);
+  }
+}
+
+}  // namespace
+
+uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
+  Cache& cache = cache_for(u);
+  const uint32_t kMicroMask = u.micro_size - 1;
+  uint32_t pc = start & kMicroMask & ~7u;
+  Branch pending;
+  bool end_next = false;
+  uint64_t pairs = 0;
+  struct Flags {
+    uint32_t mac, status, clip;
+  };
+  constexpr int kLatency = 4;
+  Flags hist[kLatency];
+  for (Flags& f : hist) f = {c.vmac, c.vstatus, c.vclip};
+  for (;;) {
+    uint32_t lo_w, up_w;
+    std::memcpy(&lo_w, u.micro + pc, 4);
+    std::memcpy(&up_w, u.micro + pc + 4, 4);
+    Pair& p = cache.pairs[pc >> 3];
+    if (!p.valid || p.lo_w != lo_w || p.up_w != up_w) decode_pair(p, lo_w, up_w);
+    ++pairs;
+
+    Reg128 before, after;
+    if (p.keep_ud) before = c.vf[p.ud];
+    if (!p.upper_nop) {
+      p.up_fn(c, p.up_m, pc + 4);
+      if (p.sets_flags) update_flags(c, p.ud ? c.vf[p.ud] : c.vacc, p.up_dest);
+    }
+    c.vf[0] = Reg128{};
+    c.vf[0].f[3] = 1.0f;
+    if (p.keep_ud) after = c.vf[p.ud];
+
+    const Flags latest{c.vmac, c.vstatus, c.vclip};
+    const Flags visible = hist[pairs % kLatency];
+    hist[pairs % kLatency] = latest;
+
+    Branch br;
+    if (p.ibit) {
+      std::memcpy(&c.vi_reg, &lo_w, 4);
+    } else if (p.lower != LowerKind::Nop) {
+      if (p.keep_ud) c.vf[p.ud] = before;
+      if (p.lower == LowerKind::Flags) {
+        c.vmac = visible.mac;
+        c.vstatus = visible.status;
+        c.vclip = visible.clip;
+        lower(c, u, lo_w, pc, br);
+        const Flags written{c.vmac, c.vstatus, c.vclip};
+        c.vmac = latest.mac;
+        c.vstatus = written.status != visible.status ? written.status : latest.status;
+        c.vclip = written.clip != visible.clip ? written.clip : latest.clip;
+        if (c.vstatus != latest.status || c.vclip != latest.clip)
+          for (Flags& f : hist) f.status = c.vstatus, f.clip = c.vclip;
+      } else {
+        lower(c, u, lo_w, pc, br);
+      }
+      if (p.keep_ud) c.vf[p.ud] = after;
+      c.vi[0] = 0;
+    }
+
+    if (end_next) break;
+    if (p.ebit) end_next = true;
+    if (pending.taken()) {
+      pc = pending.target & kMicroMask;
+      pending = {};
+    } else {
+      pc = (pc + 8) & kMicroMask;
+    }
+    if (br.taken()) pending = br;
     if (pairs >= kMaxPairs) {
       std::fprintf(stderr, "[vu%d] microprogram at %04x did not end after %llu pairs\n", u.index, start,
                    (unsigned long long)pairs);

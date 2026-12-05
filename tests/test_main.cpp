@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Unit tests. Synthetic data only: no game files.
+#include <bit>
+#include <random>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -245,6 +247,95 @@ static void test_memory_mirrors() {
   CHECK(phys_addr(0x8066D6C0) == 0x0066D6C0);  // kseg0
   CHECK(phys_addr(0xA066D6C0) == 0x0066D6C0);  // kseg1
   CHECK(phys_addr(0x12001000) == 0x12001000);  // GS registers stay MMIO
+}
+
+// The fast VU interpreter must match the reference on random microprograms.
+static void test_vu_fast_matches_reference() {
+  std::mt19937 rng(1234);
+  auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
+  const uint32_t kExt[] = {0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3C, 0x3D, 0x3E, 0x3F, 0x40,
+                           0x41, 0x42, 0x43, 0x64, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x78, 0x79, 0x7A,
+                           0x7C, 0x7D, 0x7E, 0x68, 0x69, 0x7B};
+  auto random_upper = [&]() {
+    for (;;) {
+      uint32_t w = rng() & 0x01FFFFFFu;
+      if ((w & 0x3F) >= 0x30 && (w & 0x3F) < 0x3C) continue;  // lower-only macro forms
+      if ((w & 0x3F) >= 0x3C && (((w & 3) | ((w >> 4) & 0x7C)) >= 0x30)) continue;
+      const auto in = ballas::r5900::decode(0x4A000000u | w, 0);
+      if (in.op == ballas::r5900::Op::INVALID) continue;
+      if (rnd(8) == 0) w = 0x2FF;  // NOP
+      if (rnd(6) == 0) w |= 0x80000000u;  // I bit
+      return w;
+    }
+  };
+  auto random_lower = [&]() -> uint32_t {
+    const uint32_t dest = rnd(16) << 21, t = rnd(32) << 16, f = rnd(32) << 11;
+    switch (rnd(9)) {
+      case 0: return 0x8000033Cu;
+      case 1: { const uint32_t ops[] = {0x00, 0x01, 0x04, 0x05}; return (ops[rnd(4)] << 25) | dest | t | f | rnd(2048); }
+      case 2: return ((0x08 + rnd(2)) << 25) | t | f | rnd(1u << 15);  // IADDIU/ISUBIU (bits overlap: fine)
+      case 3: { const uint32_t ops[] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C};
+                return (ops[rnd(12)] << 25) | (rng() & 0x01FFFFFFu); }
+      case 4: { const uint32_t fn[] = {0x30, 0x31, 0x32, 0x34, 0x35};
+                return 0x80000000u | t | f | (rnd(16) << 6) | fn[rnd(5)]; }
+      default: {
+        const uint32_t ext = kExt[rnd(sizeof kExt / 4)];
+        return 0x80000000u | dest | t | f | ((ext >> 2) << 6) | 0x3C | (ext & 3);
+      }
+    }
+  };
+  int mismatches = 0;
+  for (int prog = 0; prog < 300 && mismatches < 5; ++prog) {
+    static uint8_t micro[16384], mem_a[16384], mem_b[16384];
+    const int n = 4 + int(rnd(60));
+    for (int i = 0; i < n; ++i) {
+      uint32_t up = random_upper();
+      if (i == n - 1) up |= 0x40000000u;  // E
+      const uint32_t lo = (up & 0x80000000u) ? std::bit_cast<uint32_t>(float(int(rnd(200)) - 100) / 8) : random_lower();
+      std::memcpy(micro + i * 8, &lo, 4);
+      std::memcpy(micro + i * 8 + 4, &up, 4);
+    }
+    const uint32_t nop[2] = {0x8000033Cu, 0x2FF};
+    std::memcpy(micro + n * 8, nop, 8);
+    for (auto& b : mem_a) b = uint8_t(rng());
+    std::memcpy(mem_b, mem_a, sizeof mem_a);
+    auto a = std::make_unique<Context>(), b = std::make_unique<Context>();
+    for (int r = 1; r < 32; ++r)
+      for (int l = 0; l < 4; ++l) a->vf[r].f[l] = float(int(rnd(2000)) - 1000) / 16;
+    a->vf[0] = {};
+    a->vf[0].f[3] = 1;
+    for (int r = 1; r < 16; ++r) a->vi[r] = uint16_t(rnd(1024));
+    for (int l = 0; l < 4; ++l) a->vacc.f[l] = float(int(rnd(100)));
+    a->vq = 2;
+    *b = *a;
+    ballas::vu::VuUnit ua;
+    ua.index = 1;
+    ua.data = mem_a;
+    ua.data_size = sizeof mem_a;
+    ua.micro = micro;
+    ua.micro_size = sizeof micro;
+    ballas::vu::VuUnit ub = ua;
+    ub.data = mem_b;
+    // Twice through the fast path, so the second run uses cached decodes.
+    for (int pass = 0; pass < 2; ++pass) {
+      uint32_t ea = 0, eb = 0;
+      const uint64_t pa = ballas::vu::vu_run_reference(*a, ua, 0, &ea);
+      const uint64_t pb = ballas::vu::vu_run(*b, ub, 0, &eb);
+      bool same = pa == pb && ea == eb && std::memcmp(a->vf, b->vf, sizeof a->vf) == 0 &&
+                  std::memcmp(a->vi, b->vi, sizeof a->vi) == 0 && std::memcmp(&a->vacc, &b->vacc, 16) == 0 &&
+                  std::bit_cast<uint32_t>(a->vq) == std::bit_cast<uint32_t>(b->vq) &&
+                  std::bit_cast<uint32_t>(a->vp) == std::bit_cast<uint32_t>(b->vp) &&
+                  std::bit_cast<uint32_t>(a->vi_reg) == std::bit_cast<uint32_t>(b->vi_reg) && a->vmac == b->vmac &&
+                  a->vstatus == b->vstatus && a->vclip == b->vclip && a->vr == b->vr &&
+                  std::memcmp(mem_a, mem_b, sizeof mem_a) == 0;
+      if (!same) {
+        std::printf("  vu program %d pass %d differs (%d pairs)\n", prog, pass, n);
+        ++mismatches;
+        break;
+      }
+    }
+  }
+  CHECK(mismatches == 0);
 }
 
 static void test_vu0_micro() {
@@ -646,6 +737,7 @@ int main() {
   test_gs_memory();
   test_gs_draw();
   test_gs_vulkan_matches_reference();
+  test_vu_fast_matches_reference();
   test_memory_mirrors();
   test_vu0_micro();
   test_semantics_fpu();

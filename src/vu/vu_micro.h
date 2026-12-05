@@ -33,6 +33,9 @@ struct VuUnit {
 // after the one that ended it (where MSCNT continues).
 uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc = nullptr);
 
+// The plain interpreter vu_run is checked against (same results).
+uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc = nullptr);
+
 // VU0, with the memories held in Context.
 uint64_t vu0_run(Context& c, uint32_t start);
 
