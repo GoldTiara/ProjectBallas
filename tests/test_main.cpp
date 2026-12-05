@@ -393,6 +393,19 @@ static void test_vu0_micro() {
   int32_t q[4];
   std::memcpy(q, c.vu0_mem + 16, 16);
   CHECK(q[0] == 1 && q[1] == -2 && q[2] == 2 && q[3] == 3);
+
+  // An upper instruction aimed at vf0 stores nothing but sets the flags from
+  // its result (games cull back faces this way): SUB.z vf0, vf0, vf1.
+  const uint32_t sub_vf0 = (2u << 21) | (1u << 16) | (0u << 11) | (0u << 6) | 0x2C;
+  const uint32_t prog2[] = {lower_nop, sub_vf0, lower_nop, upper_nop | 0x40000000, lower_nop, upper_nop};
+  std::memcpy(c.vu0_micro, prog2, sizeof prog2);
+  c.vf[1].f[2] = 3;
+  c.vf[2].f[0] = 10;
+  c.vmac = 0;
+  ballas::vu::vu0_run(c, 0);
+  CHECK((c.vmac & 0xF0u) == 0x20u);  // z negative: 0 - 3
+  CHECK(c.vf[0].f[2] == 0 && c.vf[0].f[3] == 1);
+  CHECK(c.vf[2].f[0] == 10);  // the scratch register is put back
 }
 
 static void test_sha1() {

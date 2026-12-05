@@ -87,6 +87,18 @@ bool upper_sets_flags(uint32_t w) {
   return op < 0x10 || (op >= 0x18 && op <= 0x1C) || (op >= 0x20 && op <= 0x2E && op != 0x1D);
 }
 
+// An arithmetic upper instruction aimed at vf0 stores nothing but still sets
+// the flags, which games use to test a sign (backface culling, for one).
+// Returns the instruction retargeted at a scratch register that is not one of
+// its sources, with *scratch set, or 0 when the instruction is not that case.
+uint32_t vf0_retarget(uint32_t w, uint32_t* scratch) {
+  if ((w & 0x3F) >= 0x3C || ((w >> 6) & 31) != 0 || !upper_sets_flags(w)) return 0;
+  uint32_t r = 1;
+  while (r == fs_(w) || r == ft_(w)) ++r;
+  *scratch = r;
+  return w | (r << 6);
+}
+
 // A branch taken by a lower instruction. One word, so the loop reading it
 // back does not stall on a partial store.
 constexpr uint32_t kNoBranch = 0xFFFFFFFFu;
@@ -557,10 +569,18 @@ uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t*
     // Upper first, keeping what the lower instruction must see.
     const uint32_t ud = upper_dest(up_w);
     const Reg128 before = c.vf[ud];
-    run_macro(c, up_w, pc + 4);
+    uint32_t scratch = 0;
+    if (const uint32_t to_scratch = vf0_retarget(up_w, &scratch)) {
+      const Reg128 keep = c.vf[scratch];
+      run_macro(c, to_scratch, pc + 4);
+      update_flags(c, c.vf[scratch], dest_(up_w));
+      c.vf[scratch] = keep;
+    } else {
+      run_macro(c, up_w, pc + 4);
+      if (upper_sets_flags(up_w)) update_flags(c, ud ? c.vf[ud] : c.vacc, dest_(up_w));
+    }
     c.vf[0] = Reg128{};
     c.vf[0].f[3] = 1.0f;
-    if (upper_sets_flags(up_w)) update_flags(c, ud ? c.vf[ud] : c.vacc, dest_(up_w));
     const Reg128 after = c.vf[ud];
     pipe.upper_done(c, h);
 
@@ -623,6 +643,7 @@ struct Pair {
   bool ibit = false, ebit = false;
   bool upper_nop = false, sets_flags = false;
   uint8_t ud = 0, up_dest = 0;
+  uint8_t scratch = 0;   // vf0-targeted upper: the register it runs into
   bool keep_ud = false;  // the lower instruction may read or write VF[ud]
   LowerKind lower = LowerKind::Nop;
   OpFn up_fn = nullptr;
@@ -698,6 +719,13 @@ void decode_pair(Pair& p, uint32_t lo_w, uint32_t up_w) {
   p.up_dest = uint8_t(dest_(up_w));
   p.sets_flags = !p.upper_nop && upper_sets_flags(up_w);
   p.up_m = kCop2Co | (up_w & 0x01FFFFFFu);
+  if (p.sets_flags) {
+    uint32_t scratch = 0;
+    if (const uint32_t to_scratch = vf0_retarget(up_w, &scratch)) {
+      p.scratch = uint8_t(scratch);
+      p.up_m = kCop2Co | (to_scratch & 0x01FFFFFFu);
+    }
+  }
   p.up_fn = kOpFns[size_t(r5900::decode(p.up_m, 0).op)];
   pair_hazards(lo_w, up_w, p.hz);
   if (p.ibit || lo_w == kLowerNop) {
@@ -729,7 +757,12 @@ uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
 
     Reg128 before, after;
     if (p.keep_ud) before = c.vf[p.ud];
-    if (!p.upper_nop) {
+    if (p.scratch) {
+      const Reg128 keep = c.vf[p.scratch];
+      p.up_fn(c, p.up_m, pc + 4);
+      update_flags(c, c.vf[p.scratch], p.up_dest);
+      c.vf[p.scratch] = keep;
+    } else if (!p.upper_nop) {
       p.up_fn(c, p.up_m, pc + 4);
       if (p.sets_flags) update_flags(c, p.ud ? c.vf[p.ud] : c.vacc, p.up_dest);
     }
