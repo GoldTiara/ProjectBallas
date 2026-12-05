@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "r5900/disasm.h"
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
 
@@ -81,6 +82,32 @@ void call(Context& c, uint32_t addr) {
   const Reg128 ra = c.gpr[31];
   interpret_call(c, addr);
   c.gpr[31] = ra;  // the caller's ra, as a real return would leave it
+}
+
+void jump(Context& c, uint32_t addr, uint32_t return_to) {
+  // Returns: to our caller through another register, to the code that
+  // entered recompiled code from the interpreter, or to an outer frame
+  // (the jump lands right after a call; the native call chain unwinds).
+  const uint32_t a = addr & 0x1FFFFFFFu;
+  if (a == (return_to & 0x1FFFFFFFu) || a == kReturnSentinel) return;
+  {
+    const r5900::Insn before = r5900::decode(mem::read<uint32_t>(c, addr - 8), addr - 8);
+    if (before.has_flag(r5900::F_LINK)) return;
+  }
+  if (lookup(c, addr) || (has_overrides() && find_override(c, addr))) {
+    // A tail call returns where we would. When addr starts code that the
+    // analysis split off the middle of a function (an undetected switch
+    // case, say), ra still holds the last call's return address, and that
+    // code would take it for its own return point and stop there, leaving
+    // the real function's frame on the stack. Compiled code reloads ra
+    // before it reads it, so handing over return_to in ra is safe.
+    c.gpr[31].sd[0] = int32_t(return_to);
+    call(c, addr);
+    return;
+  }
+  ++g_stats.interpreted;
+  c.pc = addr;
+  interpret(c, return_to);
 }
 
 Stats& stats() { return g_stats; }

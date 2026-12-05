@@ -90,6 +90,9 @@ class Generator {
 
     std::string out;
     out += "void " + function_name(m, f.start) + "(Context& c) {\n";
+    // The return address on entry: where a computed jump that leaves
+    // recompiled code must stop interpreting (see rt::jump).
+    out += "  [[maybe_unused]] const uint32_t entry_ra = c.gpr[31].uw[0];\n";
     for (uint32_t pc = f.start; pc < f.end && m.contains(pc);) {
       if (labels.count(pc)) out += label(pc) + ":;\n";
       const uint32_t w = word(pc);
@@ -116,7 +119,8 @@ class Generator {
       pc += 8;
     }
     // Falling off the end continues in the next function.
-    out += "  " + call_expr(m, f.end) + "\n}\n\n";
+    const std::string next = call_expr(m, f.end);
+    out += "  " + (next.rfind("rt::call", 0) != 0 ? next : "rt::jump(c, " + hex32(f.end) + ", entry_ra);") + "\n}\n\n";
     return out;
   }
 
@@ -134,7 +138,11 @@ class Generator {
     auto jump = [&](uint32_t target) -> std::string {
       // Backward branches poll, so loops without syscalls still see time pass.
       if (in_fn(target)) return std::string(target <= pc ? "rt::backedge(c); " : "") + "goto " + label(target) + ";";
-      return call_expr(m, target) + " return;";  // tail call
+      // Tail call to a known function; anything else continues some other
+      // code as part of this function (see rt::jump).
+      const std::string direct = call_expr(m, target);
+      if (direct.rfind("rt::call", 0) != 0) return direct + " return;";
+      return "rt::jump(c, " + hex32(target) + ", entry_ra); return;";
     };
     std::string o = "  {\n";
     if (in.has_flag(r5900::F_BRANCH)) {
@@ -163,13 +171,13 @@ class Generator {
           if (!seen.insert(t).second) continue;
           o += "      case " + hex32(t) + ": " + jump(t) + "\n";
         }
-        o += "      default: rt::call(c, tgt); return;\n    }\n";
+        o += "      default: rt::jump(c, tgt, entry_ra); return;\n    }\n";
       } else if (in.rs() == 31) {
         o += "    " + slot + "\n    return;\n";
       } else {
         ++sum_.dynamic_calls;
         o += "    const uint32_t tgt = c.gpr[" + std::to_string(in.rs()) + "].uw[0];\n";
-        o += "    " + slot + "\n    rt::call(c, tgt);\n    return;\n";
+        o += "    " + slot + "\n    rt::jump(c, tgt, entry_ra);\n    return;\n";
       }
     } else if (in.op == Op::JALR) {
       ++sum_.dynamic_calls;

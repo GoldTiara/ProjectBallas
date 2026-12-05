@@ -8,6 +8,12 @@
 
 namespace ballas {
 
+namespace {
+bool g_native_calls = true;
+}  // namespace
+
+void set_interpreter_native_calls(bool on) { g_native_calls = on; }
+
 using r5900::Op;
 
 int interpret_step(Context& c) {
@@ -16,8 +22,13 @@ int interpret_step(Context& c) {
   const r5900::Insn in = r5900::decode(w, pc);
 
   if (in.op == Op::ERET) {
-    c.cop0[12] &= ~2u;  // Status.EXL
-    c.pc = c.cop0[14];  // EPC
+    if (c.cop0[12] & 4u) {  // Status.ERL: return through ErrorEPC
+      c.cop0[12] &= ~4u;
+      c.pc = c.cop0[30];
+    } else {                // Status.EXL: return through EPC
+      c.cop0[12] &= ~2u;
+      c.pc = c.cop0[14];
+    }
     return 1;
   }
   if (!in.has_delay_slot()) {
@@ -58,6 +69,17 @@ int interpret_step(Context& c) {
     if (const rt::Override* o = rt::find_override(c, target)) {
       (*o)(c);
       c.pc = c.gpr[31].uw[0];  // returns through ra, like the replaced function
+      return 2;
+    }
+  }
+  // Calls (and tail jumps) into functions that have recompiled code leave the
+  // interpreter, so one interpreted caller does not drag its whole call tree
+  // with it.
+  if (taken && g_native_calls && in.has_flag(r5900::F_LINK)) {
+    if (const rt::RecompFn fn = rt::lookup(c, target)) {
+      fn(c);
+      // A call returns behind its delay slot; a tail jump returns to our caller.
+      c.pc = in.has_flag(r5900::F_LINK) ? pc + 8 : c.gpr[31].uw[0];
     }
   }
   return 2;
@@ -65,7 +87,7 @@ int interpret_step(Context& c) {
 
 RunResult interpret(Context& c, uint32_t stop_pc, uint64_t max_steps) {
   uint64_t steps = 0;
-  while (c.pc != stop_pc) {
+  while ((c.pc ^ stop_pc) & 0x1FFFFFFFu) {  // kseg0/kseg1 aliases of stop_pc count
     if (steps >= max_steps) return {StopReason::StepLimit, steps};
     steps += uint64_t(interpret_step(c));
     if (--c.poll_countdown == 0) {

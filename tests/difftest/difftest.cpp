@@ -106,6 +106,7 @@ int main() {
     std::memcpy(m->ram.data() + difftest::kBase, prog.words.data(), prog.words.size() * 4);
   }
 
+  set_interpreter_native_calls(false);  // the interpreter is the reference
   int failed = 0, passed = 0, missing = 0;
   difftest::Rng rng(12345);
   for (size_t i = 0; i < prog.functions.size(); ++i) {
@@ -127,6 +128,7 @@ int main() {
       std::memcpy(gen.spr.data(), ref.spr.data(), kScratchSize);
 
       const RunResult r = interpret_call(ref.c, addr, 1'000'000);
+      gen.c.gpr[31].sd[0] = int32_t(kReturnSentinel);  // as interpret_call sets it
       fn(gen.c);
       const char* diff = r.reason != StopReason::Returned ? "interpreter did not return" : compare(ref, gen);
       if (diff) {

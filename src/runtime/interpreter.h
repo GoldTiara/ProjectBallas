@@ -30,4 +30,9 @@ RunResult interpret(Context& c, uint32_t stop_pc, uint64_t max_steps = UINT64_MA
 // Calls the function at addr like jal would, and runs until it returns.
 RunResult interpret_call(Context& c, uint32_t addr, uint64_t max_steps = UINT64_MAX);
 
+// When on (the default), calls made by interpreted code run the callee's
+// recompiled code if it has some. Off keeps the interpreter a pure
+// reference (the differential test compares the two).
+void set_interpreter_native_calls(bool on);
+
 }  // namespace ballas

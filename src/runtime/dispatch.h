@@ -47,6 +47,12 @@ RecompFn lookup(Context& c, uint32_t addr);
 // otherwise.
 void call(Context& c, uint32_t addr);
 
+// A computed jump (jr) from recompiled code to an address it has no label
+// for. A jump to return_to is a return; a function start is a tail call. Anywhere else, the rest of the
+// current function runs in the interpreter until it returns to return_to
+// (the ra the function was entered with).
+void jump(Context& c, uint32_t addr, uint32_t return_to);
+
 // Native replacements for game functions (high-level emulation of a whole
 // function, or a skip). An override wins over recompiled code and over the
 // interpreter. It runs with the caller's registers and returns through ra.
