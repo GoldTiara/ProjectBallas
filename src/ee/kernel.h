@@ -135,6 +135,9 @@ class Kernel : public Hooks {
     sink_every_ = every;
   }
 
+  // Guest time in milliseconds (EE clock, without host time spent in the GS).
+  uint64_t guest_ms() const { return now_cycles() / 147456; }
+
  private:
   // Scheduling.
   Thread* current() { return threads_.at(current_).get(); }

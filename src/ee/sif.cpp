@@ -134,7 +134,7 @@ void Sif::handle_command(uint32_t a) {
       for (auto& [id, s] : servers_)
         if (s.iop_data == sd) { sid = id; srv = &s; }
       Call call{sid, fno, {}, recv_size, &c_};
-      if (trace) std::fprintf(stderr, "[sif]   call 0x%08x fn 0x%x (send %u, recv %u)\n", sid, fno, send_size, recv_size);
+      if (trace) std::fprintf(stderr, "[sif]   call 0x%08x fn 0x%x (send %u, recv %u -> %08x)\n", sid, fno, send_size, recv_size, recvbuf);
       if (srv) {
         const uint32_t base = srv->iop_buf & (kIopRamSize - 1);
         const uint32_t n = std::min(send_size, kIopRamSize - base);

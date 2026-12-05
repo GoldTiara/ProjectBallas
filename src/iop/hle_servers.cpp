@@ -72,9 +72,78 @@ struct CdState {
   }
 };
 
+// Streamed track (radio, cutscene audio) of the game's audio driver. The
+// table exchanged by "game audio 2" fn 1 has a 0xC4-byte stream section at
+// 0xA04. Request fields written by the EE:
+//   +0xAC track id (-1: none/stop)   +0xB8 start offset (ms, >= 0 to load)
+// State fields the driver writes back:
+//   +0xAC current track   +0xB4 current track again   +0xB8 status or position
+//   +0xBC length (ms)     +0xC0 paused flag (byte)
+// Status values: -6 idle, -1 loading, -2 loaded (waiting to play), -3
+// playing (the field then holds the play position in ms instead), -4 ending.
+// Playback starts when the EE keys on a voice of bank 0 (the stream bank).
+// No audio is produced: the position just follows the guest clock.
+class AudioTrack {
+ public:
+  void exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
+    if (t.size() < kStream + 0xC4) return;
+    const int32_t req = get(t, kStream + 0xAC), offset = get(t, kStream + 0xB8);
+    switch (status_) {
+      case kIdle:
+        if (req >= 0 && offset >= 0) { status_ = kLoading; current_ = req; }
+        break;
+      case kLoading:
+        status_ = req == -1 ? kIdle : kLoaded;
+        break;
+      case kLoaded:
+        if (req == -1) status_ = kIdle;
+        else if (stream_voice_started(t)) { status_ = kPlaying; start_ms_ = now_ms; }
+        break;
+      default:  // playing
+        if (req == -1) status_ = kIdle;
+        break;
+    }
+    if (status_ == kIdle) current_ = -1;
+    set(t, kStream + 0xAC, current_);
+    set(t, kStream + 0xB4, current_);
+    set(t, kStream + 0xB8, status_ == kPlaying ? int32_t(std::min<uint64_t>(now_ms - start_ms_, 0x7FFFFFFF)) : status_);
+    set(t, kStream + 0xBC, status_ == kPlaying ? kLengthMs : 0);
+    t[kStream + 0xC0] = 0;
+  }
+
+ private:
+  static constexpr size_t kStream = 0xA04, kVoices = 0x414;
+  static constexpr int32_t kIdle = -6, kLoading = -1, kLoaded = -2, kPlaying = -3;
+  static constexpr int32_t kLengthMs = 10 * 60 * 1000;  // unknown without decoding the track
+
+  // The voice section holds 48 voices: int16 status at +0x180 (>= 0: key
+  // on), bank at +0x1E0 and sound at +0x240.
+  static bool stream_voice_started(const std::vector<uint8_t>& t) {
+    for (size_t v = 0; v < 48; ++v) {
+      const int16_t status = get16(t, kVoices + 0x180 + v * 2), bank = get16(t, kVoices + 0x1E0 + v * 2);
+      if (status >= 0 && bank == 0) return true;
+    }
+    return false;
+  }
+  static int16_t get16(const std::vector<uint8_t>& t, size_t o) {
+    int16_t v;
+    std::memcpy(&v, &t[o], 2);
+    return v;
+  }
+  static int32_t get(const std::vector<uint8_t>& t, size_t o) {
+    int32_t v;
+    std::memcpy(&v, &t[o], 4);
+    return v;
+  }
+  static void set(std::vector<uint8_t>& t, size_t o, int32_t v) { std::memcpy(&t[o], &v, 4); }
+
+  int32_t status_ = kIdle, current_ = -1;
+  uint64_t start_ms_ = 0;
+};
+
 }  // namespace
 
-void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
+void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock) {
   auto cd = std::make_shared<CdState>();
   cd->disc = &disc;
   cd->sif = &sif;
@@ -358,14 +427,20 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc) {
     };
   };
   sif.add_server(0x80000701, "sdrdrv", silent("sdrdrv"));
-  // Second server of the game's audio driver. fn 0 is its init and must
-  // report success (nonzero).
-  sif.add_server(0x65686580, "game audio 2", [other = silent("game audio 2")](Call& c) -> Bytes {
+  // Second server of the game's audio driver (IOPAUDIO.IRX). fn 0 is its
+  // init and must report success (nonzero). fn 1 is the per-frame exchange:
+  // the EE sends its request table and gets the driver's state back in the
+  // same layout. Most of it is echoed, so every requested sound is
+  // "accepted"; the streamed track needs a model of the driver's state
+  // machine, because the game waits on it (see AudioTrack).
+  auto track = std::make_shared<AudioTrack>();
+  sif.add_server(0x65686580, "game audio 2", [track, clock, other = silent("game audio 2")](Call& c) -> Bytes {
     if (c.function == 0) return words({1, 0, 0, 0});
-    // fn 1 is the per-frame exchange: the EE sends its sound slot table and
-    // gets the driver's view of it back. Echoing it keeps every requested
-    // sound "accepted" until audio is emulated.
-    if (c.function == 1) return c.data;
+    if (c.function == 1) {
+      Bytes r = c.data;
+      track->exchange(r, clock ? clock() : 0);
+      return r;
+    }
     return other(c);
   });
   // The game's own IOP audio driver also streams disc data for the EE.

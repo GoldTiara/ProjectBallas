@@ -4,11 +4,16 @@
 // CDVDFSV (disc access), LOADFILE (module loading) and the IOP heap. They run
 // on the host and read the user's disc image directly.
 #pragma once
+#include <cstdint>
+#include <functional>
+
 #include "ee/sif.h"
 #include "iso/iso9660.h"
 
 namespace ballas::iop {
 
-void install_hle_servers(ee::Sif& sif, const iso::Image& disc);
+// clock returns the guest time in milliseconds (used for audio stream
+// positions); it may be empty.
+void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock = {});
 
 }  // namespace ballas::iop

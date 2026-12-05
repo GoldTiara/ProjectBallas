@@ -39,6 +39,7 @@ void dump_state(int) {
   const Context& c = *g_ctx;
   std::fprintf(stderr, "[ballas] pc=%08x ra=%08x sp=%08x v0=%08x a0=%08x a1=%08x\n", c.pc, c.gpr[31].uw[0],
                c.gpr[29].uw[0], c.gpr[2].uw[0], c.gpr[4].uw[0], c.gpr[5].uw[0]);
+  std::fprintf(stderr, "[ballas] overlay %u loaded\n", rt::loaded_overlay(*g_ctx));
   if (g_kernel) {
     g_kernel->dump_threads();
     const auto& gs = g_kernel->gs();
@@ -126,7 +127,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
-  iop::install_hle_servers(kernel.sif(), disc.image);
+  iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); });
   game::install_patches(patches);
   c.hooks = &kernel;
 
