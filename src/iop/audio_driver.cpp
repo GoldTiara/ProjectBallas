@@ -196,10 +196,10 @@ std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_bank(int16_t bank, in
     std::vector<uint8_t> adpcm(end - begin);
     if (!disc_.read(*pak, uint64_t(l.offset) + kHeader + begin, adpcm)) continue;
     auto s = std::make_shared<audio::Sound>();
-    int loop_frame = -1;
-    s->pcm = audio::decode_adpcm(adpcm.data(), adpcm.size(), &loop_frame);
+    s->pcm = audio::decode_adpcm(adpcm.data(), adpcm.size());
+    // Byte offset of the loop start in the sound's ADPCM, -1: plays once.
     const int32_t loop = get<int32_t>(e + 4);
-    s->loop_start = loop >= 0 ? loop / 16 * 28 : loop_frame >= 0 ? loop_frame * 28 : -1;
+    s->loop_start = loop >= 0 ? loop / 16 * 28 : -1;
     s->rate = std::max<uint16_t>(get<uint16_t>(e + 8), 1000);
     s->headroom = get<int16_t>(e + 10);
     out->sounds[i] = std::move(s);
@@ -257,8 +257,9 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     v.p.speed = float(get<int32_t>(t, 0x414 + size_t(i) * 4)) / 4096.0f;
     v.p.left = get<int16_t>(t, 0x4D4 + size_t(i) * 4);
     v.p.right = get<int16_t>(t, 0x4D6 + size_t(i) * 4);
-    v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0;
+    // Only sounds with a loop point loop, and only when the EE asks for it.
 
+    v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
     if (v.active) {
       v.pos += dt * double(v.p.speed) * double(v.s->rate);
       if (v.pos >= double(v.s->pcm.size()) && !v.p.loop) v.active = false;
@@ -268,6 +269,7 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     } else if (request >= 0 && (v.request < 0 || slot != v.slot || sound != v.sound)) {
       v.s = sound_of(slot, sound);
       v.active = v.s != nullptr;
+      v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
       v.pos = v.active ? double(request) / 1000.0 * double(v.s->rate) : 0;
       if (trace_) std::fprintf(stderr, "[audio] voice %d plays slot %d sound %d%s\n", i, slot, sound, v.active ? "" : " (missing)");
       if (v.active && mixer_) mixer_->start(i, v.s, v.p, v.pos);
