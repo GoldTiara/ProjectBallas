@@ -2,6 +2,7 @@
 #include "iop/audio_driver.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -262,7 +263,13 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
     if (v.active) {
       v.pos += dt * double(v.p.speed) * double(v.s->rate);
-      if (v.pos >= double(v.s->pcm.size()) && !v.p.loop) v.active = false;
+      const double n = double(v.s->pcm.size());
+      if (v.pos >= n) {
+        // Looping voices wrap like the SPU's play address does.
+        const double start = v.s->loop_start >= 0 && double(v.s->loop_start) < n ? double(v.s->loop_start) : 0.0;
+        if (v.p.loop) v.pos = start + std::fmod(v.pos - n, std::max(1.0, n - start));
+        else v.active = false;
+      }
     }
     if (slot < 0 || sound < 0) {
       // Stopped by the EE. (A sound that ran out is left to the mixer, which

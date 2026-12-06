@@ -30,10 +30,18 @@ bool AudioOut::open(std::string* error) {
 void AudioOut::push(const float* frames, int count) {
   if (!stream_ || count <= 0) return;
   constexpr int kBytesPerFrame = 2 * int(sizeof(float));
-  // Keep at most ~150 ms queued: beyond that, drop the oldest down to 50 ms.
+  // The device pulls in chunks of tens of milliseconds while the game
+  // delivers a vblank's worth (~17 ms) at a time: keep ~100 ms queued. When
+  // the queue runs low (start-up, or the game stalled), pad it with silence
+  // once rather than letting every pull come up short; when the game ran
+  // ahead, drop the oldest sound.
+  constexpr int kTarget = audio::kOutputRate / 10, kLow = audio::kOutputRate / 40, kHigh = audio::kOutputRate * 3 / 10;
   const int queued = SDL_GetAudioStreamQueued(stream_) / kBytesPerFrame;
-  if (queued > audio::kOutputRate * 15 / 100) {
-    std::vector<float> junk(size_t(queued - audio::kOutputRate / 20) * 2);
+  if (queued < kLow) {
+    const std::vector<float> silence(size_t(kTarget - queued) * 2, 0.0f);
+    SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)));
+  } else if (queued > kHigh) {
+    std::vector<float> junk(size_t(queued - kTarget) * 2);
     SDL_GetAudioStreamData(stream_, junk.data(), int(junk.size() * sizeof(float)));
   }
   std::vector<float> clamped(frames, frames + size_t(count) * 2);
