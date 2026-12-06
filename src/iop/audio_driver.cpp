@@ -20,7 +20,8 @@ namespace {
 // then 400 x {uint32 offset, int32 loop offset, uint16 rate, int16
 // headroom}}, followed by `size` bytes of SPU ADPCM.
 constexpr size_t kPakName = 52, kLookup = 12, kHeader = 4804, kEntry = 12, kMaxSounds = 400;
-constexpr size_t kStreamPakName = 16, kTrackHeader = 8068, kTrackInterleave = 0x10000;
+constexpr size_t kStreamPakName = 16, kTrackHeader = 8068, kTrackInterleave = 0x10000,
+                 kTrackChunk = 2 * kTrackInterleave + 0x1000;
 
 template <typename T>
 T get(const uint8_t* p) {
@@ -66,10 +67,9 @@ AudioDriver::AudioDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(di
 // Streamed tracks: AUDIO/STREAMS/<name>.PAK (names in STRMPAKS.DAT, 16-byte
 // records), located by TRAKLKUP.DAT records laid out like BANKLKUP's. A track
 // is an 8068-byte header (beat markers, then at 8000 up to 8 {length in
-// bytes, rate} channel records, in stereo pairs) and SPU ADPCM. Each pair
-// is stored in turn, its two channels interleaved in 64 KB blocks; the
-// audio is the pair with the highest rate (some tracks start with a pair
-// at 750 Hz, probably not meant to be heard).
+// bytes, rate} channel records) and SPU ADPCM in 132 KB chunks: 64 KB of the
+// left channel, 64 KB of the right one, then 4 KB of the 750 Hz channels
+// some tracks have (zeros in the others). The audio is the 24 kHz pair.
 std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, uint32_t* length_ms) {
   *length_ms = 0;
   if (track < 0 || size_t(track) >= tracks_.size() || tracks_[size_t(track)].pak >= stream_paks_.size()) return nullptr;
@@ -79,7 +79,7 @@ std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, 
   std::vector<uint8_t> data(l.size);
   if (!disc_.read(*pak, l.offset, data)) return nullptr;
   int main = -1;
-  uint32_t rate = 0, skip = 0;
+  uint32_t rate = 0;
   for (int k = 0; k < 4; ++k) {
     const uint32_t size = get<uint32_t>(data, 8000 + size_t(k) * 16), r = get<uint32_t>(data, 8004 + size_t(k) * 16);
     if (!size || !r) break;
@@ -89,16 +89,14 @@ std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, 
     }
   }
   if (main < 0) return nullptr;
-  for (int k = 0; k < main; ++k) skip += (2 * get<uint32_t>(data, 8000 + size_t(k) * 16) + kTrackInterleave - 1) / kTrackInterleave;
-  const uint32_t channel_bytes = get<uint32_t>(data, 8000 + size_t(main) * 16);
-  const size_t body = l.size - kTrackHeader;
+  const size_t channel_bytes = get<uint32_t>(data, 8000 + size_t(main) * 16);
   std::vector<uint8_t> ch[2];
-  for (size_t at = size_t(skip) * kTrackInterleave; at < body; at += 2 * kTrackInterleave) {
-    // A last, partial pair of blocks is split evenly.
-    const size_t n = std::min(kTrackInterleave, (body - at) / 2);
+  for (size_t at = kTrackHeader; ch[0].size() < channel_bytes && at < data.size(); at += kTrackChunk) {
+    const size_t n = std::min(kTrackInterleave, channel_bytes - ch[0].size());
     for (int c = 0; c < 2; ++c) {
-      const size_t from = kTrackHeader + at + size_t(c) * n;
-      ch[c].insert(ch[c].end(), data.begin() + long(from), data.begin() + long(from + n));
+      const size_t from = std::min(data.size(), at + size_t(c) * kTrackInterleave);
+      const size_t to = std::min(data.size(), from + n);
+      ch[c].insert(ch[c].end(), data.begin() + long(from), data.begin() + long(to));
     }
   }
   auto out = std::make_shared<Bank>();
