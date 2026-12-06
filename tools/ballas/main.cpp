@@ -4,8 +4,10 @@
 //
 //   ballas [game.iso] [options]
 //
-// Settings (ISO location, video, audio, fixes, mods) come from the settings
-// file (see docs/MODS.md); command-line options override them for one run.
+// Without a disc image on the command line it opens the launcher, where the
+// user picks the ISO and changes settings, fixes and mods (--no-launcher uses
+// the ISO from the settings instead). Settings come from the settings file
+// (see docs/MODS.md); command-line options override them for one run.
 //
 // Phase 2 (minimal runtime): the main executable is loaded into emulated
 // RDRAM and started under the HLE kernel. Code runs through the recompiled
@@ -34,6 +36,8 @@
 #include "game/patches.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
+#include "launcher/model.h"
+#include "launcher/ui.h"
 #include "mods/mods.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
@@ -76,7 +80,7 @@ void dump_state(int) {
 }  // namespace
 
 constexpr const char* kUsage =
-    "usage: ballas [game.iso] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
+    "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
     "              [--gs vulkan|software] [--ps2-colour] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
@@ -119,7 +123,11 @@ int main(int argc, char** argv) {
     }
   }
   std::string mods_dir = config::default_mods_dir();
-  bool want_list_fixes = false, want_list_mods = false;
+  bool want_list_fixes = false, want_list_mods = false, no_launcher = false;
+  // Options that override settings, applied after the launcher (if any) so
+  // they are never saved.
+  std::vector<std::pair<std::string, bool>> fix_overrides;
+  std::string renderer_override;
 
   std::string iso;
   bool trace = false, trace_sif = false;
@@ -135,12 +143,13 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--trace-syscalls") trace = true;
     else if (a == "--trace-sif") trace_sif = true;
-    else if (a == "--play-movies") settings.set_fix(config::fix_id::kSkipMovies, false);
+    else if (a == "--play-movies") fix_overrides.emplace_back(config::fix_id::kSkipMovies, false);
     else if (a == "--headless") headless = true;
     else if (a == "--no-audio") no_audio = true;
-    else if (a == "--ps2-colour") settings.set_fix(config::fix_id::kFullColour, false);
+    else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
-    else if (a == "--gs" && i + 1 < argc) settings.renderer = argv[++i];
+    else if (a == "--gs" && i + 1 < argc) renderer_override = argv[++i];
+    else if (a == "--no-launcher") no_launcher = true;
     else if (a == "--config" && i + 1 < argc) ++i;  // read above
     else if (a == "--fix" && i + 1 < argc) {
       const std::string spec = argv[++i];
@@ -150,7 +159,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --fix %s: expected <id>=on|off with an id from --list-fixes\n", spec.c_str());
         return 2;
       }
-      settings.set_fix(id, val == "on");
+      fix_overrides.emplace_back(id, val == "on");
     }
     else if (a == "--list-fixes") want_list_fixes = true;
     else if (a == "--mods-dir" && i + 1 < argc) mods_dir = argv[++i];
@@ -170,6 +179,26 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  auto apply_overrides = [&] {
+    for (const auto& [id, on] : fix_overrides) settings.set_fix(id, on);
+    if (!renderer_override.empty()) settings.renderer = renderer_override;
+  };
+  if (iso.empty() && !headless && !no_launcher && !want_list_fixes && !want_list_mods) {
+    launcher::Model model;
+    std::string lerr;
+    if (!model.load(settings_path, mods_dir, &lerr)) std::fprintf(stderr, "[launcher] %s\n", lerr.c_str());
+    switch (launcher::run(model, &lerr)) {
+      case launcher::Result::Play:
+        settings = model.settings();
+        iso = settings.iso_path;
+        break;
+      case launcher::Result::Quit: return 0;
+      case launcher::Result::Failed:
+        std::fprintf(stderr, "[launcher] cannot open the launcher (%s)\n", lerr.c_str());
+        break;
+    }
+  }
+  apply_overrides();
   if (want_list_fixes || want_list_mods) {
     if (want_list_fixes) list_fixes(settings);
     if (want_list_mods) list_mods(mods_dir, mods::scan(mods_dir), settings);
@@ -209,11 +238,12 @@ int main(int argc, char** argv) {
   // Community mods: only checked and reported for now; nothing is loaded yet.
   if (!settings.mods.empty()) {
     const mods::Scan found = mods::scan(mods_dir);
-    const mods::Plan plan = mods::plan(found, settings.mods, ver ? ver->serial : std::string_view{});
+    const mods::Plan plan = mods::plan(found, settings.mods, ver ? ver->serial : std::string_view{"unknown"});
     for (const mods::Manifest* m : plan.load)
       std::fprintf(stderr, "[mods] %s %s (not applied yet: there is no mod loader in this build)\n", m->id.c_str(),
                    m->version.c_str());
-    for (const std::string& p : plan.problems) std::fprintf(stderr, "[mods] left out: %s\n", p.c_str());
+    for (const mods::Problem& p : plan.problems)
+      std::fprintf(stderr, "[mods] left out: %s: %s\n", p.id.c_str(), p.reason.c_str());
   }
 
   // Emulated memory.

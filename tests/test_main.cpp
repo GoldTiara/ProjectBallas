@@ -19,6 +19,7 @@
 #include "config/settings.h"
 #include "mods/mods.h"
 #include "iop/pad.h"
+#include "launcher/model.h"
 #include "elf/mwo3.h"
 #include "iso/iso9660.h"
 #include "r5900/disasm.h"
@@ -1111,6 +1112,47 @@ static void test_mods() {
   std::filesystem::remove_all(dir);
 }
 
+static void test_launcher_model() {
+  using namespace ballas::launcher;
+  const auto dir = std::filesystem::temp_directory_path() / "ballas_test_launcher";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "mods" / "a");
+  std::filesystem::create_directories(dir / "mods" / "b");
+  std::ofstream(dir / "mods" / "a" / "mod.ini") << "[mod]\nid = a\napi = 1\n";
+  std::ofstream(dir / "mods" / "b" / "mod.ini") << "[mod]\nid = b\napi = 1\nrequires = a\n";
+  std::ofstream(dir / "junk.iso") << "not a disc";
+
+  CHECK(check_iso("").state == IsoCheck::State::Empty);
+  CHECK(check_iso((dir / "none.iso").string()).state == IsoCheck::State::Missing);
+  CHECK(check_iso((dir / "junk.iso").string()).state == IsoCheck::State::Invalid);
+
+  Model m;
+  std::string err;
+  const std::string settings = (dir / "settings.ini").string();
+  CHECK(m.load(settings, (dir / "mods").string(), &err));
+  CHECK(m.scan().mods.size() == 2 && !m.can_play());
+  m.set_mod_enabled("b", true);
+  CHECK(!m.problem("b").empty());  // a is not enabled
+  m.set_mod_enabled("a", true);    // goes last: still after b
+  CHECK(!m.problem("b").empty());
+  m.move_mod("a", -1);
+  CHECK(m.problem("b").empty() && m.plan().load.size() == 2);
+  m.move_mod("a", -5);  // already first
+  CHECK((m.settings().mods == std::vector<std::string>{"a", "b"}));
+  m.set_mod_enabled("a", false);
+  CHECK(!m.mod_enabled("a") && m.problem("a").empty());
+  m.set_iso((dir / "junk.iso").string());
+  m.settings().set_fix(ballas::config::fix_id::kSkipMovies, false);
+  CHECK(m.save(&err));
+
+  Model again;
+  CHECK(again.load(settings, (dir / "mods").string(), &err));
+  CHECK(again.settings().mods == std::vector<std::string>{"b"});
+  CHECK(again.iso().state == IsoCheck::State::Invalid);
+  CHECK(!again.settings().fix(ballas::config::fix_id::kSkipMovies));
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
   test_sha1();
   test_disasm();
@@ -1131,6 +1173,7 @@ int main() {
   test_pad_input();
   test_settings();
   test_mods();
+  test_launcher_model();
   test_semantics_fpu();
   test_interpreter();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);

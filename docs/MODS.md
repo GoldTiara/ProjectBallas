@@ -1,14 +1,15 @@
 # Settings, fixes and mods
 
-This describes the files the runner (`ballas`) reads and the launcher will
-edit. Nothing here contains game data: settings point at the user's own ISO,
+This describes the files the runner (`ballas`) reads and the launcher
+edits. Nothing here contains game data: settings point at the user's own ISO,
 and mods are installed by the user.
 
 ## Settings file
 
 `$XDG_CONFIG_HOME/projectballas/settings.ini` (by default
 `~/.config/projectballas/settings.ini`; `--config <file>` picks another). The
-runner only reads it; command-line options override it for one run. A missing
+launcher writes it when the user saves or presses Play; the runner reads it,
+and command-line options override it for one run without being saved. A missing
 file means the defaults below.
 
 ```ini
@@ -79,7 +80,8 @@ files = files                # replacement files for the disc (relative path)
 native = radar.so            # native hooks (relative path)
 ```
 
-`ballas --list-mods` shows what is installed and enabled. At start the runner
+The launcher's Mods tab and `ballas --list-mods` show what is installed and
+enabled; in the launcher mods are switched on and reordered. At start the runner
 works out a load plan: it walks `[mods] order`, and leaves out (with a reason)
 any mod that is not installed, targets another mod API or another disc,
 requires a mod that is not loading before it, or conflicts with one that is.

@@ -35,7 +35,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
-| Launcher (pick the ISO, settings, fixes, mods) | | not started (toolkit being chosen) |
+| Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
 | Video playback (IPU) | | not started (intro movies are skipped) |
 | Saves (memory cards) | | not started |
 
@@ -74,14 +74,21 @@ Other commands:
 ### Running the game
 
 ```bash
+./build/ballas
+```
+
+Without a disc image this opens the launcher: choose your ISO, the fixes,
+mods, video and audio options, then Play. The choices are saved in
+`~/.config/projectballas/settings.ini`. To skip the launcher, give the ISO
+directly, or use `--no-launcher` to start the one saved in the settings:
+
+```bash
 ./build/ballas path/to/game.iso
 ```
 
-The ISO can also be set once in the settings file
-(`~/.config/projectballas/settings.ini`, `[game] iso = ...`), together with
-video, audio, the fixes and the enabled mods; then `./build/ballas` is
-enough. Command-line options override the file for one run. The layout of the
-file and of community mods is in [docs/MODS.md](docs/MODS.md).
+Command-line options override the settings for one run and are never saved.
+The settings file and the format of community mods are described in
+[docs/MODS.md](docs/MODS.md).
 
 Without generated code the runner executes the game in the reference
 interpreter, which is slow. For full speed, generate the C++ and link it in
@@ -115,6 +122,7 @@ number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cr
 
 Other options:
 
+- `--no-launcher`: start the ISO saved in the settings without showing the launcher (also the case with `--headless`).
 - `--config <file>`: read settings from another file.
 - `--list-fixes`: list the fixes and whether each is on; `--fix <id>=on|off` sets one for this run.
 - `--list-mods`, `--mods-dir <dir>`: list installed mods (by default in `~/.local/share/projectballas/mods`).
@@ -164,3 +172,5 @@ or share them.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+`third_party/imgui` is [Dear ImGui](https://github.com/ocornut/imgui) 1.93.1, unmodified, under the MIT license (`third_party/imgui/LICENSE.txt`).

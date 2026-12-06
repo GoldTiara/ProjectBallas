@@ -51,6 +51,7 @@ add_library(ballas_core STATIC
   src/config/settings.cpp
   src/config/fixes.cpp
   src/mods/mods.cpp
+  src/launcher/model.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
@@ -96,8 +97,24 @@ target_include_directories(ballas_gs_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DI
 target_link_libraries(ballas_gs_vulkan PUBLIC ballas_core Vulkan::Vulkan)
 target_compile_options(ballas_gs_vulkan PRIVATE -Wno-missing-field-initializers)
 
+# Launcher UI: Dear ImGui (third_party/imgui, MIT) on SDL3 + Vulkan.
+add_library(imgui STATIC
+  third_party/imgui/imgui.cpp
+  third_party/imgui/imgui_draw.cpp
+  third_party/imgui/imgui_tables.cpp
+  third_party/imgui/imgui_widgets.cpp
+  third_party/imgui/backends/imgui_impl_sdl3.cpp
+  third_party/imgui/backends/imgui_impl_vulkan.cpp
+)
+target_include_directories(imgui SYSTEM PUBLIC third_party/imgui third_party/imgui/backends)
+target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
+target_compile_options(imgui PRIVATE -w)
+add_library(ballas_launcher STATIC src/launcher/ui.cpp)
+target_link_libraries(ballas_launcher PUBLIC ballas_core imgui)
+target_compile_options(ballas_launcher PRIVATE -Wno-missing-field-initializers)
+
 add_executable(ballas tools/ballas/main.cpp)
-target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan)
+target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan ballas_launcher)
 if(BALLAS_GENERATED_DIR)
   file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
   add_library(ballas_generated STATIC ${BALLAS_GENERATED_SOURCES})

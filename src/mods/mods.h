@@ -49,14 +49,18 @@ struct Scan {
 // empty scan.
 Scan scan(const std::string& mods_dir);
 
+struct Problem {
+  std::string id;      // the enabled mod left out
+  std::string reason;  // e.g. "not installed"
+};
 struct Plan {
   std::vector<const Manifest*> load;  // in load order
-  std::vector<std::string> problems;  // enabled mods left out, and why
+  std::vector<Problem> problems;      // enabled mods left out, and why
 };
 // Decides which of the enabled mods (in the user's order) load for a game
-// with the given disc serial. A mod is left out when it is not installed,
-// targets another API or game, conflicts with a mod already loading, or
-// requires a mod that does not load before it.
+// with the given disc serial (empty: not known yet, so not checked). A mod is
+// left out when it is not installed, targets another API or game, conflicts
+// with a mod already loading, or requires a mod that does not load before it.
 Plan plan(const Scan& scan, const std::vector<std::string>& enabled, std::string_view serial);
 
 }  // namespace ballas::mods

@@ -155,7 +155,7 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 
 - Replacement files: a mod's `files/` directory mirrors the disc, and the CD HLE serves the highest mod's copy before the ISO's (the ISO is never modified).
 - Native hooks: a shared library with a versioned C entry point that registers function overrides by address (the mechanism the game patches use), with names from the function map (helped by gta-reversed).
-- A launcher built on the same settings (toolkit being chosen), later also an in-game menu for the fixes that can change live.
+- A launcher (`src/launcher/`, decided 2026-12-06: Dear ImGui on SDL3 + Vulkan, vendored in `third_party/imgui`) opens when no ISO is given: it checks the chosen disc against the known versions, edits video, audio, fixes and the mod load order, and saves the settings before the game starts. Its logic (`launcher/model.*`) has no UI code, so an in-game menu for the fixes that can change live can reuse it. The launcher has its own window and Vulkan device for now; drawing ImGui inside the game's display needs the display's swapchain to allow colour attachments.
 
 ## 5. Roadmap and current state
 
@@ -170,9 +170,9 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 | 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes | in progress: cutscenes and free roam work; no video playback or saves |
 | 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution | VU1 recompilation done and the game holds its 30 fps; higher resolution not started |
 | 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
-| 9. Mods and fixes | Hook API, optional fixes, launcher | First documented mods and fixes | in progress: settings file, fix registry and mod manifests with load order done; no launcher UI, file overrides or native mod API yet |
+| 9. Mods and fixes | Hook API, optional fixes, launcher | First documented mods and fixes | in progress: settings file, fix registry, mod manifests with load order, and the launcher done; no file overrides or native mod API yet |
 
-Next steps: rendering quality (the cutscene halo, triangular shadows, higher resolution and anti-aliasing), then memory cards and video playback. In parallel: the launcher UI on top of the settings file, then file overrides for mods.
+Next steps: rendering quality (the cutscene halo, triangular shadows, higher resolution and anti-aliasing), then memory cards and video playback. In parallel: file overrides for mods, then the native mod API and an in-game menu.
 
 ## 6. Decisions
 
@@ -180,4 +180,5 @@ Next steps: rendering quality (the cutscene halo, triangular shadows, higher res
 - **Recompiler:** our own, with PS2Recomp as reference only (decided 2026-12-04).
 - **Language and build:** C++20, CMake, clang. Python for analysis scripts (decided 2026-12-04).
 - **Function map:** addresses and names are committed (metadata, not game code), keeping only what is needed.
+- **Launcher UI:** Dear ImGui on SDL3 + Vulkan, vendored (MIT); no new system dependency, same code for Windows and for a later in-game menu (decided 2026-12-06).
 - **Repository language:** English for code, docs and git history.

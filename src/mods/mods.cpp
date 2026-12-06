@@ -123,28 +123,28 @@ Plan plan(const Scan& scan, const std::vector<std::string>& enabled, std::string
     if (!seen.insert(id).second) continue;  // listed twice: the first place counts
     const auto it = std::find_if(scan.mods.begin(), scan.mods.end(), [&](const Manifest& m) { return m.id == id; });
     if (it == scan.mods.end()) {
-      out.problems.push_back(id + ": not installed");
+      out.problems.push_back({id, "not installed"});
       continue;
     }
     const Manifest& m = *it;
     if (m.api != kApiVersion) {
-      out.problems.push_back(id + ": written for mod API " + std::to_string(m.api) + ", this build has " +
-                             std::to_string(kApiVersion));
+      out.problems.push_back({id, "written for mod API " + std::to_string(m.api) + ", this build has " +
+                                      std::to_string(kApiVersion)});
       continue;
     }
-    if (!m.games.empty() && !contains(m.games, serial)) {
-      out.problems.push_back(id + ": not made for " + std::string(serial));
+    if (!serial.empty() && !m.games.empty() && !contains(m.games, serial)) {
+      out.problems.push_back({id, "not made for " + std::string(serial)});
       continue;
     }
     std::string why;
     for (const std::string& r : m.requires_)
-      if (!contains(loaded, r)) why = "requires " + r + ", which must be enabled and come before it";
+      if (!contains(loaded, r)) why = "needs " + r + " enabled and earlier in the order";
     for (const std::string& other : loaded) {
       const auto o = std::find_if(scan.mods.begin(), scan.mods.end(), [&](const Manifest& x) { return x.id == other; });
       if (contains(m.conflicts, other) || contains(o->conflicts, m.id)) why = "conflicts with " + other;
     }
     if (!why.empty()) {
-      out.problems.push_back(id + ": " + why);
+      out.problems.push_back({id, why});
       continue;
     }
     loaded.push_back(id);
