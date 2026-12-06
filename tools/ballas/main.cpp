@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
   const bool have_window = !headless && display_open;
   // Sound: the game's voices are mixed on the host and played through SDL
   // when there is a window.
-  audio::Mixer mixer(iop::SfxDriver::kVoices);
+  audio::Mixer mixer(iop::AudioDriver::kVoices);
   host::AudioOut audio_out;
   bool audio_open = false;
   if (have_window && !no_audio) {

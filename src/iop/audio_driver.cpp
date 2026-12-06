@@ -19,6 +19,7 @@ namespace {
 // then 400 x {uint32 offset, int32 loop offset, uint16 rate, int16
 // headroom}}, followed by `size` bytes of SPU ADPCM.
 constexpr size_t kPakName = 52, kLookup = 12, kHeader = 4804, kEntry = 12, kMaxSounds = 400;
+constexpr size_t kStreamPakName = 16, kTrackHeader = 8068, kTrackInterleave = 0x10000;
 
 template <typename T>
 T get(const uint8_t* p) {
@@ -42,7 +43,7 @@ bool read_file(const iso::Image& disc, const char* path, std::vector<uint8_t>& o
 
 }  // namespace
 
-SfxDriver::SfxDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(disc), mixer_(mixer) {
+AudioDriver::AudioDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(disc), mixer_(mixer) {
   trace_ = std::getenv("BALLAS_TRACE_AUDIO") != nullptr;
   std::vector<uint8_t> b;
   if (read_file(disc, "AUDIO/CONFIG/BANKLKUP.DAT", b))
@@ -52,9 +53,130 @@ SfxDriver::SfxDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(disc),
     for (size_t o = 0; o + kPakName <= b.size(); o += kPakName)
       paks_.emplace_back(reinterpret_cast<const char*>(b.data() + o), strnlen(reinterpret_cast<const char*>(b.data() + o), kPakName));
   if (lookup_.empty() || paks_.empty()) std::fprintf(stderr, "[audio] sound bank tables not found on the disc\n");
+  if (read_file(disc, "AUDIO/CONFIG/TRAKLKUP.DAT", b))
+    for (size_t o = 0; o + kLookup <= b.size(); o += kLookup)
+      tracks_.push_back({b[o], get<uint32_t>(b, o + 4), get<uint32_t>(b, o + 8)});
+  if (read_file(disc, "AUDIO/CONFIG/STRMPAKS.DAT", b))
+    for (size_t o = 0; o + kStreamPakName <= b.size(); o += kStreamPakName)
+      stream_paks_.emplace_back(reinterpret_cast<const char*>(b.data() + o),
+                                strnlen(reinterpret_cast<const char*>(b.data() + o), kStreamPakName));
 }
 
-std::shared_ptr<const SfxDriver::Bank> SfxDriver::load_bank(int16_t bank, int16_t only_sound) {
+// Streamed tracks: AUDIO/STREAMS/<name>.PAK (names in STRMPAKS.DAT, 16-byte
+// records), located by TRAKLKUP.DAT records laid out like BANKLKUP's. A track
+// is an 8068-byte header (beat markers, then at 8000 up to 8 {length in
+// bytes, rate} channel records, in stereo pairs) and SPU ADPCM. Each pair
+// is stored in turn, its two channels interleaved in 64 KB blocks; the
+// audio is the pair with the highest rate (some tracks start with a pair
+// at 750 Hz, probably not meant to be heard).
+std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, uint32_t* length_ms) {
+  *length_ms = 0;
+  if (track < 0 || size_t(track) >= tracks_.size() || tracks_[size_t(track)].pak >= stream_paks_.size()) return nullptr;
+  const TrackLookup& l = tracks_[size_t(track)];
+  const auto pak = disc_.find("AUDIO/STREAMS/" + stream_paks_[l.pak] + ".PAK");
+  if (!pak || l.size <= kTrackHeader) return nullptr;
+  std::vector<uint8_t> data(l.size);
+  if (!disc_.read(*pak, l.offset, data)) return nullptr;
+  int main = -1;
+  uint32_t rate = 0, skip = 0;
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t size = get<uint32_t>(data, 8000 + size_t(k) * 16), r = get<uint32_t>(data, 8004 + size_t(k) * 16);
+    if (!size || !r) break;
+    if (r > rate) {
+      rate = r;
+      main = k;
+    }
+  }
+  if (main < 0) return nullptr;
+  for (int k = 0; k < main; ++k) skip += (2 * get<uint32_t>(data, 8000 + size_t(k) * 16) + kTrackInterleave - 1) / kTrackInterleave;
+  const uint32_t channel_bytes = get<uint32_t>(data, 8000 + size_t(main) * 16);
+  const size_t body = l.size - kTrackHeader;
+  std::vector<uint8_t> ch[2];
+  for (size_t at = size_t(skip) * kTrackInterleave; at < body; at += 2 * kTrackInterleave) {
+    // A last, partial pair of blocks is split evenly.
+    const size_t n = std::min(kTrackInterleave, (body - at) / 2);
+    for (int c = 0; c < 2; ++c) {
+      const size_t from = kTrackHeader + at + size_t(c) * n;
+      ch[c].insert(ch[c].end(), data.begin() + long(from), data.begin() + long(from + n));
+    }
+  }
+  auto out = std::make_shared<Bank>();
+  for (int c = 0; c < 2; ++c) {
+    const size_t length = std::min<size_t>(channel_bytes, ch[c].size());
+    auto s = std::make_shared<audio::Sound>();
+    // Every frame carries loop flags (the SPU plays a ring buffer): decode
+    // them all, up to the channel's length.
+    s->pcm.resize(length / 16 * 28);
+    audio::AdpcmState st;
+    for (size_t f = 0; f < length / 16; ++f) audio::decode_adpcm_frame(ch[c].data() + f * 16, s->pcm.data() + f * 28, st);
+    s->rate = rate;
+    out->sounds.push_back(std::move(s));
+  }
+  *length_ms = uint32_t(uint64_t(out->sounds[0]->pcm.size()) * 1000 / rate);
+  return out;
+}
+
+// Stream section, at 0xA04 in the table. Request fields written by the EE:
+//   +0xAC track id (-1: none/stop)   +0xB8 start offset (ms, >= 0 to load)
+// State fields the driver writes back:
+//   +0xAC current track   +0xB4 current track again   +0xB8 status or position
+//   +0xBC length (ms)     +0xC0 paused flag (byte)
+// Status values: -6 idle, -1 loading, -2 loaded (waiting to play), -3
+// playing (the field then holds the play position in ms instead), -4 ending.
+// Playback starts when the EE starts a voice of bank slot 0.
+void AudioDriver::exchange_stream(std::vector<uint8_t>& t) {
+  constexpr size_t kStream = 0xA04;
+  constexpr int32_t kIdle = -6, kLoading = -1, kLoaded = -2, kPlaying = -3;
+  if (t.size() < kStream + 0xC4) return;
+  const int32_t req = get<int32_t>(t, kStream + 0xAC), offset = get<int32_t>(t, kStream + 0xB8);
+  const Voice* playing = nullptr;
+  for (const Voice& v : voices_)
+    if (v.active && v.slot == 0) {
+      playing = &v;
+      break;
+    }
+  switch (stream_status_) {
+    case kIdle:
+      if (req >= 0 && offset >= 0) {
+        stream_status_ = kLoading;
+        stream_track_ = req;
+      }
+      break;
+    case kLoading:
+      if (req == -1) {
+        stream_status_ = kIdle;
+      } else {
+        slots_[0].data = load_track(stream_track_, &stream_length_ms_);
+        if (trace_) std::fprintf(stderr, "[audio] track %d loaded, %u ms\n", stream_track_, stream_length_ms_);
+        stream_status_ = kLoaded;
+      }
+      break;
+    case kLoaded:
+      if (req == -1) stream_status_ = kIdle;
+      else if (playing) stream_status_ = kPlaying;
+      break;
+    default:
+      if (req == -1) stream_status_ = kIdle;
+      break;
+  }
+  if (stream_status_ == kIdle) {
+    stream_track_ = -1;
+    slots_[0].data.reset();
+    stream_length_ms_ = 0;
+  }
+  int32_t position = stream_status_;
+  if (stream_status_ == kPlaying) {
+    position = int32_t(stream_length_ms_);
+    if (playing) position = int32_t(std::min(playing->pos / double(playing->s->rate) * 1000.0, double(stream_length_ms_)));
+  }
+  put<int32_t>(t, kStream + 0xAC, stream_track_);
+  put<int32_t>(t, kStream + 0xB4, stream_track_);
+  put<int32_t>(t, kStream + 0xB8, position);
+  put<int32_t>(t, kStream + 0xBC, stream_status_ == kPlaying ? int32_t(stream_length_ms_) : 0);
+  t[kStream + 0xC0] = 0;
+}
+
+std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_bank(int16_t bank, int16_t only_sound) {
   const auto key = std::make_pair(bank, only_sound);
   if (auto it = cache_.find(key); it != cache_.end()) return it->second;
   if (bank < 0 || size_t(bank) >= lookup_.size() || lookup_[size_t(bank)].pak >= paks_.size()) return nullptr;
@@ -87,7 +209,7 @@ std::shared_ptr<const SfxDriver::Bank> SfxDriver::load_bank(int16_t bank, int16_
   return out;
 }
 
-std::shared_ptr<const audio::Sound> SfxDriver::sound_of(int16_t slot, int16_t sound) const {
+std::shared_ptr<const audio::Sound> AudioDriver::sound_of(int16_t slot, int16_t sound) const {
   if (slot < 0 || slot >= kSlots || sound < 0) return nullptr;
   const Slot& s = slots_[slot];
   if (!s.data) return nullptr;
@@ -96,13 +218,13 @@ std::shared_ptr<const audio::Sound> SfxDriver::sound_of(int16_t slot, int16_t so
   return size_t(sound) < s.data->sounds.size() ? s.data->sounds[size_t(sound)] : nullptr;
 }
 
-void SfxDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
+void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
   if (t.size() < 0x6B4 + kVoices) return;
   const double dt = last_ms_ ? double(now_ms - last_ms_) / 1000.0 : 0.0;
   last_ms_ = now_ms;
 
   // Bank slots: loads complete at once.
-  for (int i = 0; i < kSlots; ++i) {
+  for (int i = 1; i < kSlots; ++i) {  // slot 0: the streamed track
     const int16_t bank = get<int16_t>(t, size_t(i) * 2), sound = get<int16_t>(t, 0x78 + size_t(i) * 2);
     Slot& s = slots_[i];
     if (bank != s.bank || sound != s.sound) {
@@ -135,7 +257,7 @@ void SfxDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     v.p.speed = float(get<int32_t>(t, 0x414 + size_t(i) * 4)) / 4096.0f;
     v.p.left = get<int16_t>(t, 0x4D4 + size_t(i) * 4);
     v.p.right = get<int16_t>(t, 0x4D6 + size_t(i) * 4);
-    v.p.loop = t[0x6B4 + size_t(i)] != 0;
+    v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0;
 
     if (v.active) {
       v.pos += dt * double(v.p.speed) * double(v.s->rate);
@@ -162,6 +284,7 @@ void SfxDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     const double ms = v.active ? v.pos / double(v.s->rate) * 1000.0 : -1.0;
     put<int16_t>(t, 0x594 + size_t(i) * 2, int16_t(v.active ? std::min(ms, 32767.0) : -1));
   }
+  exchange_stream(t);
 }
 
 }  // namespace ballas::iop
