@@ -130,25 +130,42 @@ void AudioDriver::exchange_stream(std::vector<uint8_t>& t) {
   constexpr int32_t kIdle = -6, kLoading = -1, kLoaded = -2, kPlaying = -3;
   if (t.size() < kStream + 0xC4) return;
   const int32_t req = get<int32_t>(t, kStream + 0xAC), offset = get<int32_t>(t, kStream + 0xB8);
+  if (trace_) {
+    static std::string last;
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "track %d offset %d status %d", req, offset, stream_status_);
+    if (last != buf) std::fprintf(stderr, "[audio] stream at %llu ms: %s\n", (unsigned long long)last_ms_, buf);
+    last = buf;
+  }
   const Voice* playing = nullptr;
   for (const Voice& v : voices_)
     if (v.active && v.slot == 0) {
       playing = &v;
       break;
     }
+  // A start offset (>= 0) with a track is a load command, in any state: the
+  // track is played from that offset (cutscenes resume their track there).
+  if (req >= 0 && offset >= 0) {
+    for (int i = 0; i < kVoices; ++i)
+      if (voices_[i].active && voices_[i].slot == 0) {
+        voices_[i].active = false;
+        voices_[i].s.reset();
+        if (mixer_) mixer_->stop(i);
+      }
+    playing = nullptr;
+    stream_status_ = kLoading;
+    stream_track_ = req;
+    stream_offset_ms_ = uint32_t(offset);
+  }
   switch (stream_status_) {
     case kIdle:
-      if (req >= 0 && offset >= 0) {
-        stream_status_ = kLoading;
-        stream_track_ = req;
-      }
       break;
     case kLoading:
       if (req == -1) {
         stream_status_ = kIdle;
       } else {
         slots_[0].data = load_track(stream_track_, &stream_length_ms_);
-        if (trace_) std::fprintf(stderr, "[audio] track %d loaded, %u ms\n", stream_track_, stream_length_ms_);
+        if (trace_) std::fprintf(stderr, "[audio] track %d loaded, %u ms, from %u ms\n", stream_track_, stream_length_ms_, stream_offset_ms_);
         stream_status_ = kLoaded;
       }
       break;
@@ -280,7 +297,12 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
       v.s = sound_of(slot, sound);
       v.active = v.s != nullptr;
       v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
-      v.pos = v.active ? double(request) / 1000.0 * double(v.s->rate) : 0;
+      // Stream voices start at the track's load offset.
+      // The offset can be past the end (radio and ambience tracks are
+      // offset by the game clock): it wraps.
+      double from_ms = double(request) + (slot == 0 ? double(stream_offset_ms_) : 0.0);
+      if (slot == 0 && stream_length_ms_) from_ms = std::fmod(from_ms, double(stream_length_ms_));
+      v.pos = v.active ? from_ms / 1000.0 * double(v.s->rate) : 0;
       if (trace_) std::fprintf(stderr, "[audio] voice %d plays slot %d sound %d vol %d %d speed %.2f%s\n", i, slot, sound, v.p.left, v.p.right, v.p.speed, v.active ? "" : " (missing)");
       if (v.active && mixer_) mixer_->start(i, v.s, v.p, v.pos);
     }

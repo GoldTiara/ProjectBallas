@@ -84,7 +84,7 @@ class AudioDriver {
   std::vector<TrackLookup> tracks_;
   std::vector<std::string> stream_paks_;
   int32_t stream_status_ = -6, stream_track_ = -1;
-  uint32_t stream_length_ms_ = 0;
+  uint32_t stream_length_ms_ = 0, stream_offset_ms_ = 0;
   uint64_t last_ms_ = 0;
   bool trace_ = false;
 };
