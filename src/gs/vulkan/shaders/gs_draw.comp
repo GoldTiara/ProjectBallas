@@ -388,7 +388,10 @@ void draw(uint index, int x, int y) {
   Frag f;
   f.x = x;
   f.y = y;
-  f.z = uint(clamp(double(a.z) * l0 + double(b.z) * l1 + double(d.z) * l2, 0.0, 4294967295.0));
+  // Depth must come out exact where it is constant (the radar masks with
+  // z = 0xFFFFFF against map tiles at 0xFFFFFE), so allow for rounding error.
+  f.z = a.z == b.z && a.z == d.z ? a.z
+      : uint(clamp(double(a.z) * l0 + double(b.z) * l1 + double(d.z) * l2 + 1.0 / 1024.0, 0.0, 4294967295.0));
   vec4 ca = unpackUnorm4x8(a.rgba) * 255.0, cb = unpackUnorm4x8(b.rgba) * 255.0, cd = unpackUnorm4x8(d.rgba) * 255.0;
   ivec4 c = ivec4(ca * f0 + cb * f1 + cd * f2);
   f.r = c.x; f.g = c.y; f.b = c.z; f.a = c.w;

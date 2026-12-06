@@ -821,7 +821,9 @@ void Gs::draw_triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
       Fragment f;
       f.x = x;
       f.y = y;
-      f.z = uint32_t(std::clamp(mix(a.z, b.z, d.z), 0.0, 4294967295.0));
+      // Exact where depth is constant (the radar masks with z = 0xFFFFFF
+      // against map tiles at 0xFFFFFE), so allow for rounding error.
+      f.z = a.z == b.z && a.z == d.z ? a.z : uint32_t(std::clamp(mix(a.z, b.z, d.z) + 1.0 / 1024.0, 0.0, 4294967295.0));
       if (p.iip) {
         f.r = int(mix(a.r, b.r, d.r));
         f.g = int(mix(a.g, b.g, d.g));
