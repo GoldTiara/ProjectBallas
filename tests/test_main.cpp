@@ -1051,14 +1051,14 @@ static void test_settings() {
   CHECK(s.fix(fix_id::kFullColour));  // default
   s.read(ini);
   CHECK(s.iso_path == " /a b.iso " && s.window_width == 640 && s.window_height == 960);
-  s.set_fix(fix_id::kAlignRadiosity, false);
+  s.set_fix(fix_id::kRemoveRadiosityHalo, false);
   s.mods = {"one", "two"};
   s.write(ini);
   Ini back;
   CHECK(back.parse(ini.str(), &err));
   Settings t;
   t.read(back);
-  CHECK(t.iso_path == s.iso_path && !t.fix(fix_id::kAlignRadiosity) && t.fix(fix_id::kSkipMovies));
+  CHECK(t.iso_path == s.iso_path && !t.fix(fix_id::kRemoveRadiosityHalo) && t.fix(fix_id::kSkipMovies));
   CHECK(t.mods == s.mods);
   CHECK(back.get_or("video", "mystery", "") == "keep");  // unknown keys survive
   for (const FixInfo& f : fixes()) CHECK(find_fix(f.id) == &f);
@@ -1071,7 +1071,7 @@ static void test_settings() {
   CHECK(save_settings(path, t, fresh, &err));
   Settings u;
   Ini loaded;
-  CHECK(load_settings(path, u, loaded, &err) && u.mods == t.mods && !u.fix(fix_id::kAlignRadiosity));
+  CHECK(load_settings(path, u, loaded, &err) && u.mods == t.mods && !u.fix(fix_id::kRemoveRadiosityHalo));
   Settings missing;
   CHECK(load_settings((dir / "none.ini").string(), missing, loaded, &err) && missing.iso_path.empty());
   std::filesystem::remove_all(dir);

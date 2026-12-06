@@ -10,9 +10,10 @@ constexpr FixInfo kFixes[] = {
      "Shows frames in the full colour they were drawn with instead of the PS2's dithered 16-bit output. "
      "Needs the Vulkan renderer.",
      FixKind::Enhancement, true, true},
-    {fix_id::kAlignRadiosity, "Align the radiosity glow",
-     "The game draws its radiosity glow a few pixels up and to the left of the scene, which leaves a dark halo "
-     "around characters and objects against a bright sky. This samples those passes centred.",
+    {fix_id::kRemoveRadiosityHalo, "Remove the radiosity halo",
+     "The game adds a blurred, brightened copy of the frame back over it (radiosity). Next to dark objects the sky "
+     "gets less of that glow, which shows as a dark halo around characters against a bright sky. This drops the "
+     "glow, as PCSX2's patch for this game does.",
      FixKind::Fix, true, true},
     {fix_id::kSkipMovies, "Skip movies",
      "Skips the intro and other movies, which cannot play yet (there is no MPEG-2 decoder).", FixKind::Workaround,

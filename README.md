@@ -130,6 +130,7 @@ Other options:
 - `--no-audio`: no sound output; `--audio-wav <file>` also writes the mixed sound to a WAV file (works headless).
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
 - `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
+- `--ps2-radiosity`: keep the game's radiosity glow, which leaves a dark halo around characters against a bright sky (dropped by default; the same as `--fix remove_radiosity_halo=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.
 - `--play-movies`: try to play the intro movies (skipped by default; there is no IPU yet).
 - `--deterministic`: fixed clock and guest time independent of the host, so runs repeat exactly (for debugging and benchmarks; with `--stats` it also prints a RAM hash).

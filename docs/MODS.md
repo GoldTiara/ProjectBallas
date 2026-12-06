@@ -27,7 +27,7 @@ enabled = true
 
 [fixes]                           # see `ballas --list-fixes`
 full_colour = true
-align_radiosity = true
+remove_radiosity_halo = true
 skip_movies = true
 
 [mods]
@@ -47,7 +47,7 @@ kind and a default:
 | id | kind | default | what it does |
 |---|---|---|---|
 | `full_colour` | enhancement | on | 24-bit output instead of the PS2's dithered 16-bit frame (`--ps2-colour` turns it off) |
-| `align_radiosity` | fix | on | draws the radiosity glow centred, removing the dark halo around characters |
+| `remove_radiosity_halo` | fix | on | drops the radiosity glow, which leaves a dark halo around characters against a bright sky (`--ps2-radiosity` turns it off) |
 | `skip_movies` | workaround | on | skips movies, which cannot play yet (`--play-movies` turns it off) |
 
 `--fix <id>=on|off` sets any of them for one run. A fix marked `live` can be

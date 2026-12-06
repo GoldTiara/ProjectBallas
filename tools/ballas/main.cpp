@@ -82,7 +82,7 @@ void dump_state(int) {
 constexpr const char* kUsage =
     "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
-    "              [--gs vulkan|software] [--ps2-colour] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--gs vulkan|software] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
 
@@ -90,7 +90,7 @@ namespace {
 
 void list_fixes(const config::Settings& settings) {
   for (const config::FixInfo& f : config::fixes())
-    std::printf("%-16s %-3s  %-11s  %s\n    %s\n", std::string(f.id).c_str(), settings.fix(f.id) ? "on" : "off",
+    std::printf("%-22s %-3s  %-11s  %s\n    %s\n", std::string(f.id).c_str(), settings.fix(f.id) ? "on" : "off",
                 std::string(config::fix_kind_name(f.kind)).c_str(), std::string(f.title).c_str(),
                 std::string(f.description).c_str());
 }
@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
     else if (a == "--headless") headless = true;
     else if (a == "--no-audio") no_audio = true;
     else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
+    else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
     else if (a == "--gs" && i + 1 < argc) renderer_override = argv[++i];
     else if (a == "--no-launcher") no_launcher = true;
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
   }
   kernel.gs().set_full_colour(settings.fix(config::fix_id::kFullColour));
+  kernel.gs().set_radiosity(!settings.fix(config::fix_id::kRemoveRadiosityHalo));
 
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
                            audio_open || wav ? &mixer : nullptr);
