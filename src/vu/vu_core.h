@@ -408,29 +408,50 @@ struct Flags {
   uint32_t mac, status, clip;
 };
 
+// What a compiled pair has to handle, known from its program (see the
+// emitter). The interpreter handles everything.
+inline constexpr uint32_t kStepPending = 1u << 0;  // the previous pair may have branched
+inline constexpr uint32_t kStepEnd = 1u << 1;      // the previous pair may have had the E bit
+inline constexpr uint32_t kStepQ = 1u << 2;        // the program computes Q (DIV, SQRT, RSQRT)
+inline constexpr uint32_t kStepP = 1u << 3;        // the program computes P (EFU)
+inline constexpr uint32_t kStepFlags = 1u << 4;    // the program reads or writes MAC, status or clip flags directly
+inline constexpr uint32_t kStepAll = 0x1Fu;
+
 class Pipeline {
  public:
   explicit Pipeline(const Context& c) : visible_{c.vmac, c.vstatus, c.vclip} {}
 
   // Issues a pair: stalls for its inputs, then retires what is done by then.
-  void issue(Context& c, const Hazards& h) {
+  // F (kStep*) leaves out what the program cannot need: Q or P in flight
+  // (none, without the instructions that compute them), and retiring flag
+  // events, which nothing reads before the next pair that does retire them.
+  template <uint32_t F = kStepAll>
+  BALLAS_VU_INLINE void issue(Context& c, const Hazards& h) {
     uint64_t need = t_;
     for (int i = 0; i < h.nreads; ++i) {
       const uint64_t* r = ready_[h.reads[i].reg];
       for (int l = 0; l < 4; ++l)
         if ((h.reads[i].lanes >> l) & 1) need = std::max(need, r[l]);
     }
-    if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
-    if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
+    if constexpr ((F & kStepQ) != 0)
+      if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
+    if constexpr ((F & kStepP) != 0)
+      if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
     t_ = need;
-    if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
-    if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
-    while (n_ && events_[head_].at <= t_) {
-      visible_ = events_[head_].flags;
-      head_ = (head_ + 1) & 7;
-      --n_;
-    }
+    if constexpr ((F & kStepQ) != 0)
+      if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
+    if constexpr ((F & kStepP) != 0)
+      if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
+    if constexpr ((F & kStepFlags) != 0)
+      while (n_ && events_[head_].at <= t_) {
+        visible_ = events_[head_].flags;
+        head_ = (head_ + 1) & 7;
+        --n_;
+      }
   }
+
+  // No Q or P result in flight.
+  bool qp_idle() const { return !q_busy_ && !p_busy_; }
 
   // After the upper instruction ran: its flags and result arrive later.
   void upper_done(const Context& c, const Hazards& h) {
@@ -630,17 +651,35 @@ struct RunState {
 
 // Moves to the next pair. Returns true when the pair just run ended the
 // program (s.pc then still names it).
+template <uint32_t F = kStepAll>
 BALLAS_VU_INLINE bool advance(RunState& s, bool ebit, Branch br, uint32_t mask) {
-  if (s.end_next) return true;
+  if constexpr ((F & kStepEnd) != 0)
+    if (s.end_next) return true;
   if (ebit) s.end_next = true;
-  if (s.pending.taken()) {
-    s.pc = s.pending.target & mask;
-    s.pending = {};
+  if constexpr ((F & kStepPending) != 0) {
+    if (s.pending.taken()) {
+      s.pc = s.pending.target & mask;
+      s.pending = {};
+    } else {
+      s.pc = (s.pc + 8) & mask;
+    }
   } else {
     s.pc = (s.pc + 8) & mask;
   }
   if (br.taken()) s.pending = br;
   return false;
+}
+
+// Lower instructions that branch or jump.
+constexpr bool lower_branches(uint32_t lo_w, uint32_t up_w) {
+  if (up_w & 0x80000000u) return false;  // I bit: the lower word is an immediate
+  switch (lo_w >> 25) {
+    case 0x20: case 0x21: case 0x24: case 0x25:
+    case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+      return true;
+    default:
+      return false;
+  }
 }
 
 // One instruction pair with constant words, for compiled programs. UpFn and
@@ -649,11 +688,11 @@ BALLAS_VU_INLINE bool advance(RunState& s, bool ebit, Branch br, uint32_t mask) 
 // vu_micro.cpp.
 // Flattened: everything it calls (the semantics, the pipeline model) is
 // inlined, so the constant words fold through all of it.
-template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn>
+template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, uint32_t F = kStepAll>
 [[gnu::flatten]] BALLAS_VU_INLINE bool step(Context& c, const VuUnit& u, RunState& s, uint32_t mask) {
   static constexpr PairInfo k = decode_pair_info(LO, UP);
   ++s.pairs;
-  s.pipe.issue(c, k.hz);
+  s.pipe.template issue<F>(c, k.hz);
 
   Reg128 before{}, after{};
   if constexpr (k.keep_ud) before = c.vf[k.ud];
@@ -687,6 +726,6 @@ template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn>
     c.vi[0] = 0;
   }
   s.pipe.next();
-  return advance(s, k.ebit, br, mask);
+  return advance<F>(s, k.ebit, br, mask);
 }
 }  // namespace ballas::vu::core

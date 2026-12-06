@@ -189,9 +189,18 @@ int main(int argc, char** argv) {
       static uint64_t last_flips = 0;
       const uint64_t flips = kernel.gs().stats().flips;
       const double secs = std::chrono::duration<double>(now - last).count();
-      std::fprintf(stderr, "[stats] vblank %llu: %.1f s wall, %.1f fps, %llu compiled VU entries, %llu checked, %llu differ\n",
+      static uint64_t last_pairs = 0, last_ns = 0;
+      const uint64_t pairs = vu::pairs_run(1), ns = vu::run_ns(1);
+      std::fprintf(stderr,
+                   "[stats] vblank %llu: %.1f s wall, %.1f fps, %.1f M VU1 pairs/s (%.1f ns each, %.0f%% busy), %llu compiled VU entries, %llu checked, "
+                   "%llu differ\n",
                    (unsigned long long)kernel.stats().vblanks, secs, secs > 0 ? double(flips - last_flips) / secs : 0.0,
-                   (unsigned long long)vu::compiled_entries(), (unsigned long long)runs, (unsigned long long)bad);
+                   secs > 0 ? double(pairs - last_pairs) / secs / 1e6 : 0.0,
+                   pairs > last_pairs ? double(ns - last_ns) / double(pairs - last_pairs) : 0.0,
+                   secs > 0 ? double(ns - last_ns) / secs / 1e7 : 0.0, (unsigned long long)vu::compiled_entries(),
+                   (unsigned long long)runs, (unsigned long long)bad);
+      last_pairs = pairs;
+      last_ns = ns;
       if (deterministic) {  // to check that runs repeat
         uint64_t h = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < rdram.size(); i += 8) {

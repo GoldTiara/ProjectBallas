@@ -2,6 +2,7 @@
 #include "vu/vu_micro.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -375,7 +376,11 @@ uint64_t run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc, bool
   for (;;) {
     if (entry) {
       entry = false;
-      const CompiledProgram* prog = use_compiled ? find_compiled(u, s.pc) : nullptr;
+      // Compiled pairs leave out what cannot happen inside their program
+      // (core::kStep*): a branch pending or an E bit seen before it was
+      // entered, or Q or P still in flight.
+      const bool clean = !s.pending.taken() && !s.end_next && s.pipe.qp_idle();
+      const CompiledProgram* prog = use_compiled && clean ? find_compiled(u, s.pc) : nullptr;
       if (prog) {
         ++reg.entries;
         if (prog->run(c, u, s)) break;
@@ -442,12 +447,28 @@ uint64_t run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc, bool
 
 }  // namespace
 
+namespace {
+uint64_t g_pairs_run[2] = {};
+uint64_t g_run_ns[2] = {};
+}
+
 uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc) {
   const Registry& r = registry();
-  if (r.count == 0 || r.mode == CompiledMode::Off) return run(c, u, start, end_pc, false);
-  if (r.mode == CompiledMode::Check) return run_checked(c, u, start, end_pc);
-  return run(c, u, start, end_pc, true);
+  const auto t0 = std::chrono::steady_clock::now();
+  uint64_t pairs;
+  if (r.count == 0 || r.mode == CompiledMode::Off)
+    pairs = run(c, u, start, end_pc, false);
+  else if (r.mode == CompiledMode::Check)
+    pairs = run_checked(c, u, start, end_pc);
+  else
+    pairs = run(c, u, start, end_pc, true);
+  g_pairs_run[u.index & 1] += pairs;
+  g_run_ns[u.index & 1] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+  return pairs;
 }
+
+uint64_t pairs_run(int unit) { return g_pairs_run[unit & 1]; }
+uint64_t run_ns(int unit) { return g_run_ns[unit & 1]; }
 
 void register_compiled(int unit, const CompiledProgram* programs, size_t count) {
   Registry& r = registry();

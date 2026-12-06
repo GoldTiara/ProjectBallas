@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <sstream>
+#include <vector>
 
 #include "r5900/disasm.h"
 #include "vu/vu_core.h"
@@ -44,10 +45,52 @@ std::string program_name(const VuProgram& p, size_t index) {
   return b;
 }
 
+// What each pair of a program has to handle at run time (vu::core::kStep*).
+// A compiled program is only entered with no branch pending, no E bit seen
+// and no Q or P in flight (see vu_micro.cpp), so inside it a pending branch
+// or an E bit can only come from the pair that ran just before.
+std::vector<uint32_t> step_features(const VuProgram& p) {
+  namespace core = vu::core;
+  const uint32_t mask = p.micro_size - 1;
+  std::vector<int> at(p.micro_size / 8, -1);
+  for (size_t i = 0; i < p.pairs.size(); ++i) at[(p.pairs[i].pc & mask) >> 3] = int(i);
+  uint32_t common = 0;
+  std::vector<uint32_t> f(p.pairs.size(), 0);
+  auto mark = [&](uint32_t pc, uint32_t bit) {
+    if (const int i = at[(pc & mask) >> 3]; i >= 0) f[size_t(i)] |= bit;
+  };
+  for (const VuPair& q : p.pairs) {
+    const core::PairInfo k = core::decode_pair_info(q.lo, q.up);
+    if (k.hz.q_lat || k.hz.waitq) common |= core::kStepQ;
+    if (k.hz.p_lat || k.hz.waitp) common |= core::kStepP;
+    if (k.lower_flags) common |= core::kStepFlags;
+    const uint32_t next = (q.pc + 8) & mask;
+    if (k.ebit) mark(next, core::kStepEnd);
+    if (!core::lower_branches(q.lo, q.up)) continue;
+    mark(next, core::kStepPending);
+    // The pair after the delay slot: the target when the branch is taken.
+    const int d = at[next >> 3];
+    if (d < 0) continue;
+    const VuPair& slot = p.pairs[size_t(d)];
+    const bool slot_end = (slot.up & 0x40000000u) != 0, slot_branch = core::lower_branches(slot.lo, slot.up);
+    if (!slot_end && !slot_branch) continue;
+    const uint32_t bits = (slot_end ? core::kStepEnd : 0) | (slot_branch ? core::kStepPending : 0);
+    const uint32_t op = q.lo >> 25;
+    if (op == 0x24 || op == 0x25) {  // JR, JALR: any pair
+      common |= bits;
+    } else {
+      mark((q.pc + 8 + uint32_t(core::imm11(q.lo) * 8)) & mask, bits);
+    }
+  }
+  for (uint32_t& x : f) x |= common;
+  return f;
+}
+
 // The body of one program: a dispatch on the pc, with each pair falling
 // through to the next one in memory when the run continues there.
 void emit_program(std::ostringstream& o, const VuProgram& p, const std::string& name) {
   const uint32_t mask = p.micro_size - 1;
+  const std::vector<uint32_t> features = step_features(p);
   // Validation data: runs of consecutive pairs.
   o << "const uint32_t " << name << "_words[] = {\n";
   for (const VuPair& q : p.pairs) o << "  " << hex(q.lo, 8) << ", " << hex(q.up, 8) << ",\n";
@@ -73,7 +116,7 @@ void emit_program(std::ostringstream& o, const VuProgram& p, const std::string& 
     const std::string lo_fn = (!k.lower_nop && k.lower_macro) ? op_ref(k.lo_m) : "nullptr";
     o << "      case " << hex(q.pc) << ":\n";
     o << "        if (step<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", "
-      << lo_fn << ">(c, u, s, " << hex(mask) << ")) return true;\n";
+      << lo_fn << ", " << hex(features[i]) << ">(c, u, s, " << hex(mask) << ")) return true;\n";
     const uint32_t next = (q.pc + 8) & mask;
     if (i + 1 < p.pairs.size() && p.pairs[i + 1].pc == next) {
       o << "        if (s.pc != " << hex(next) << ") break;\n";

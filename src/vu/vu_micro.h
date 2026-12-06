@@ -38,6 +38,11 @@ struct VuUnit {
 // after the one that ended it (where MSCNT continues).
 uint64_t vu_run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc = nullptr);
 
+// Instruction pairs vu_run has executed on a unit, in total.
+uint64_t pairs_run(int unit);
+// Host time spent in vu_run on a unit, in nanoseconds.
+uint64_t run_ns(int unit);
+
 // The plain interpreter vu_run is checked against (same results).
 uint64_t vu_run_reference(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc = nullptr);
 
