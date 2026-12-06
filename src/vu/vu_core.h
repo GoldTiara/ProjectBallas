@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <emmintrin.h>
+
 #include "r5900/disasm.h"
 #include "r5900/semantics.h"
 #include "vu/vu_micro.h"
@@ -50,13 +52,14 @@ inline void run_macro(Context& c, uint32_t w, uint32_t pc) {
 // MAC flags (Z in bits 0-3, S in 4-7; x is the highest bit of each group)
 // and the matching status bits, from the lanes an instruction wrote.
 BALLAS_VU_INLINE void update_flags(Context& c, const Reg128& r, uint32_t dest) {
-  uint32_t mac = 0;
-  for (int i = 0; i < 4; ++i) {
-    if (!lane(dest, i)) continue;
-    const uint32_t bit = 3 - i;
-    if ((r.uw[i] & 0x7FFFFFFF) == 0) mac |= 1u << bit;
-    if (r.uw[i] & 0x80000000u) mac |= 1u << (bit + 4);
-  }
+  // Lane i (x = 0) of a movemask is bit i; MAC flags have x in the highest
+  // bit of each group, the same order as dest.
+  constexpr uint8_t kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+  const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(&r));
+  const __m128i mag = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
+  const uint32_t zero = uint32_t(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(mag, _mm_setzero_si128()))));
+  const uint32_t sign = uint32_t(_mm_movemask_ps(_mm_castsi128_ps(v)));
+  const uint32_t mac = (kReverse[zero] & dest) | ((kReverse[sign] & dest) << 4);
   c.vmac = mac;
   uint32_t st = c.vstatus & 0xFF0;  // keep sticky and divide flags
   if (mac & 0x0F) st |= 0x01 | 0x40;

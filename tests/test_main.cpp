@@ -352,6 +352,111 @@ static void test_vu_fast_matches_reference() {
   CHECK(mismatches == 0);
 }
 
+// The four-lane forms of the COP2 arithmetic against the per-lane rules
+// (fin/fout around every step), on edge values: zeros, denormals, infinities,
+// NaNs, FLT_MAX and random bits.
+static void test_vu_simd_matches_scalar() {
+  using namespace ballas::sem;
+  std::mt19937 rng(77);
+  const uint32_t kEdge[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x7F800000u, 0xFF800000u,
+                            0x7FC00000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F800000u, 0xBF800000u, 0x00800000u,
+                            0x7F000000u, 0xFF000000u, 0x01000000u};
+  auto value = [&]() { return (rng() & 1) ? kEdge[rng() % (sizeof kEdge / 4)] : uint32_t(rng()); };
+  enum Kind { Add, Sub, Mul, Max, Min };
+  enum Src { Vec, Bc, Q, I };
+  struct Op {
+    uint32_t w;  // without dest/ft/fs/fd
+    Kind kind;
+    Src src;
+    bool acc;
+    int mac;  // 0: none, 1: add, -1: sub
+  };
+  std::vector<Op> ops;
+  auto upper = [](uint32_t funct) { return funct; };
+  auto special = [](uint32_t op) { return ((op >> 2) << 6) | 0x3C | (op & 3); };
+  for (uint32_t bc = 0; bc < 4; ++bc) {
+    ops.push_back({upper(0x00 + bc), Add, Bc, false, 0});
+    ops.push_back({upper(0x04 + bc), Sub, Bc, false, 0});
+    ops.push_back({upper(0x08 + bc), Mul, Bc, false, 1});
+    ops.push_back({upper(0x0C + bc), Mul, Bc, false, -1});
+    ops.push_back({upper(0x10 + bc), Max, Bc, false, 0});
+    ops.push_back({upper(0x14 + bc), Min, Bc, false, 0});
+    ops.push_back({upper(0x18 + bc), Mul, Bc, false, 0});
+    ops.push_back({special(0x00 + bc), Add, Bc, true, 0});
+    ops.push_back({special(0x04 + bc), Sub, Bc, true, 0});
+    ops.push_back({special(0x08 + bc), Mul, Bc, true, 1});
+    ops.push_back({special(0x0C + bc), Mul, Bc, true, -1});
+    ops.push_back({special(0x18 + bc), Mul, Bc, true, 0});
+  }
+  const Op rest[] = {
+      {upper(0x1C), Mul, Q, false, 0},  {upper(0x1D), Max, I, false, 0},  {upper(0x1E), Mul, I, false, 0},
+      {upper(0x1F), Min, I, false, 0},  {upper(0x20), Add, Q, false, 0},  {upper(0x21), Mul, Q, false, 1},
+      {upper(0x22), Add, I, false, 0},  {upper(0x23), Mul, I, false, 1},  {upper(0x24), Sub, Q, false, 0},
+      {upper(0x25), Mul, Q, false, -1}, {upper(0x26), Sub, I, false, 0},  {upper(0x27), Mul, I, false, -1},
+      {upper(0x28), Add, Vec, false, 0}, {upper(0x29), Mul, Vec, false, 1}, {upper(0x2A), Mul, Vec, false, 0},
+      {upper(0x2B), Max, Vec, false, 0}, {upper(0x2C), Sub, Vec, false, 0}, {upper(0x2D), Mul, Vec, false, -1},
+      {upper(0x2F), Min, Vec, false, 0}, {special(0x1C), Mul, Q, true, 0}, {special(0x1E), Mul, I, true, 0},
+      {special(0x20), Add, Q, true, 0}, {special(0x21), Mul, Q, true, 1}, {special(0x22), Add, I, true, 0},
+      {special(0x23), Mul, I, true, 1}, {special(0x24), Sub, Q, true, 0}, {special(0x25), Mul, Q, true, -1},
+      {special(0x26), Sub, I, true, 0}, {special(0x27), Mul, I, true, -1}, {special(0x28), Add, Vec, true, 0},
+      {special(0x29), Mul, Vec, true, 1}, {special(0x2A), Mul, Vec, true, 0}, {special(0x2C), Sub, Vec, true, 0},
+      {special(0x2D), Mul, Vec, true, -1}};
+  for (const Op& o : rest) ops.push_back(o);
+
+  auto c = std::make_unique<Context>();
+  Context ref;
+  int bad = 0;
+  for (int iter = 0; iter < 20000; ++iter) {
+    const Op& o = ops[rng() % ops.size()];
+    const uint32_t dest = rng() & 15, ft = rng() & 31, fs = rng() & 31, fd = rng() & 31;
+    const uint32_t w = 0x4A000000u | (dest << 21) | (ft << 16) | (fs << 11) | (o.acc ? 0 : fd << 6) | o.w;
+    for (int r = 1; r < 32; ++r)
+      for (int l = 0; l < 4; ++l) c->vf[r].uw[l] = value();
+    for (int l = 0; l < 4; ++l) c->vacc.uw[l] = value();
+    c->vq = std::bit_cast<float>(value());
+    c->vi_reg = std::bit_cast<float>(value());
+    std::memcpy(ref.vf, c->vf, sizeof ref.vf);
+    ref.vacc = c->vacc;
+    const auto in = ballas::r5900::decode(w, 0);
+    CHECK(in.op != ballas::r5900::Op::INVALID);
+    execute(*c, in.op, w, 0);
+
+    // The per-lane rules.
+    const Reg128 s = ref.vf[fs], t = ref.vf[ft], acc = ref.vacc;
+    Reg128& dst = o.acc ? ref.vacc : ref.vf[fd];
+    if (o.acc || fd != 0) {
+      for (int i = 0; i < 4; ++i) {
+        if (!lane_on(dest, i)) continue;
+        const float a = vin(s, i);
+        float b = 0;
+        switch (o.src) {
+          case Vec: b = vin(t, i); break;
+          case Bc: b = vin(t, int(w & 3)); break;
+          case Q: b = c->vq; break;
+          case I: b = c->vi_reg; break;
+        }
+        uint32_t r = 0;
+        if (o.mac) {
+          r = fout(fin(acc.uw[i]) + float(o.mac) * fin(fout(a * b)));
+        } else {
+          switch (o.kind) {
+            case Add: r = fout(a + b); break;
+            case Sub: r = fout(a - b); break;
+            case Mul: r = fout(fin(fout(a * b))); break;
+            case Max: r = fout(a > b ? a : b); break;
+            case Min: r = fout(a < b ? a : b); break;
+          }
+        }
+        dst.uw[i] = r;
+      }
+    }
+    if (std::memcmp(ref.vf, c->vf, sizeof ref.vf) != 0 || std::memcmp(&ref.vacc, &c->vacc, 16) != 0) {
+      if (++bad <= 5) std::printf("  vu simd mismatch: %08x\n", w);
+    }
+  }
+  CHECK(bad == 0);
+}
+
 static void test_vu0_micro() {
   auto ctx = std::make_unique<Context>();
   Context& c = *ctx;
@@ -797,6 +902,7 @@ int main() {
   test_gs_draw();
   test_gs_vulkan_matches_reference();
   test_vu_fast_matches_reference();
+  test_vu_simd_matches_scalar();
   test_memory_mirrors();
   test_vu0_micro();
   test_pad_input();

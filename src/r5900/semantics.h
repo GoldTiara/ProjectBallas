@@ -21,6 +21,8 @@
 #include <cstring>
 #include <limits>
 
+#include <emmintrin.h>
+
 #include "r5900/disasm.h"
 #include "runtime/context.h"
 #include "runtime/memory.h"
@@ -687,111 +689,100 @@ constexpr bool lane_on(uint32_t dest, int i) { return (dest >> (3 - i)) & 1; }
 
 inline float vin(const Reg128& r, int i) { return fin(r.uw[i]); }
 
-// out[i] = f(fs[i], b(i)) for enabled lanes; written to vf[fd] (or ACC).
-template <typename B, typename F>
-[[gnu::always_inline]] inline void vu_bin(Context& c, uint32_t w, Reg128& dst, bool to_vf0_ok, B b, F f) {
-  if (!to_vf0_ok) return;
-  const Reg128 s = c.vf[FS(w)];
-  Reg128 o = dst;
-  for (int i = 0; i < 4; ++i)
-    if (lane_on(DEST(w), i)) o.uw[i] = fout(f(vin(s, i), b(i)));
-  dst = o;
+// The four lanes at once (SSE2). fin and fout apply the same rule to bits
+// (exponent 0 -> signed zero, exponent 255 -> signed FLT_MAX), so one clamp
+// serves both; results are bit-identical to the per-lane forms.
+namespace v4 {
+[[gnu::always_inline]] inline __m128i clamp(__m128i u) {
+  const __m128i expm = _mm_set1_epi32(0x7F800000), signm = _mm_set1_epi32(int32_t(0x80000000u));
+  const __m128i e = _mm_and_si128(u, expm), s = _mm_and_si128(u, signm);
+  const __m128i zero = _mm_cmpeq_epi32(e, _mm_setzero_si128()), big = _mm_cmpeq_epi32(e, expm);
+  u = _mm_or_si128(_mm_andnot_si128(zero, u), _mm_and_si128(zero, s));
+  const __m128i maxv = _mm_or_si128(s, _mm_set1_epi32(int32_t(kFltMaxBits)));
+  return _mm_or_si128(_mm_andnot_si128(big, u), _mm_and_si128(big, maxv));
 }
-inline Reg128& vfd(Context& c, uint32_t w) { return c.vf[FD(w)]; }
-
-#define BALLAS_VU_FAMILY(NAME, EXPR)                                                                       \
-  BALLAS_OP(V##NAME) {                                                                                     \
-    const Reg128 t = c.vf[FT(w)];                                                                          \
-    vu_bin(c, w, vfd(c, w), FD(w) != 0, [&](int i) { return vin(t, i); },                                \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##bc) {                                                                                 \
-    const float tb = vin(c.vf[FT(w)], int(BC(w)));                                                         \
-    vu_bin(c, w, vfd(c, w), FD(w) != 0, [&](int) { return tb; },                                         \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##q) {                                                                                  \
-    const float q = c.vq;                                                                                  \
-    vu_bin(c, w, vfd(c, w), FD(w) != 0, [&](int) { return q; },                                          \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##i) {                                                                                  \
-    const float iv = c.vi_reg;                                                                             \
-    vu_bin(c, w, vfd(c, w), FD(w) != 0, [&](int) { return iv; },                                         \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
+[[gnu::always_inline]] inline __m128 in(const Reg128& r) {
+  return _mm_castsi128_ps(clamp(_mm_load_si128(reinterpret_cast<const __m128i*>(&r))));
+}
+[[gnu::always_inline]] inline __m128i out(__m128 f) { return clamp(_mm_castps_si128(f)); }
+// Lanes enabled by an instruction's dest field (bit 3 = x = uw[0]).
+[[gnu::always_inline]] inline __m128i dest_mask(uint32_t dest) {
+  return _mm_set_epi32(-int32_t(dest & 1), -int32_t((dest >> 1) & 1), -int32_t((dest >> 2) & 1),
+                       -int32_t((dest >> 3) & 1));
+}
+// Writes the enabled lanes of v to dst.
+[[gnu::always_inline]] inline void store(Reg128& dst, __m128i v, uint32_t dest) {
+  __m128i* p = reinterpret_cast<__m128i*>(&dst);
+  if (dest == 15) {
+    _mm_store_si128(p, v);
+    return;
   }
+  const __m128i m = dest_mask(dest);
+  _mm_store_si128(p, _mm_or_si128(_mm_and_si128(m, v), _mm_andnot_si128(m, _mm_load_si128(p))));
+}
+// The second operand: all of ft, one ft lane (bc), Q or I (taken as they are).
+enum class Src { Vec, Bc, Q, I };
+template <Src S>
+[[gnu::always_inline]] inline __m128 operand(const Context& c, uint32_t w) {
+  if constexpr (S == Src::Vec) return in(c.vf[FT(w)]);
+  if constexpr (S == Src::Bc) return _mm_set1_ps(vin(c.vf[FT(w)], int(BC(w))));
+  if constexpr (S == Src::Q) return _mm_set1_ps(c.vq);
+  if constexpr (S == Src::I) return _mm_set1_ps(c.vi_reg);
+}
+}  // namespace v4
 
-#define BALLAS_VU_ACC_FAMILY(NAME, EXPR)                                                                   \
-  BALLAS_OP(V##NAME) {                                                                                     \
-    const Reg128 t = c.vf[FT(w)];                                                                          \
-    vu_bin(c, w, c.vacc, true, [&](int i) { return vin(t, i); },                                         \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##bc) {                                                                                 \
-    const float tb = vin(c.vf[FT(w)], int(BC(w)));                                                         \
-    vu_bin(c, w, c.vacc, true, [&](int) { return tb; },                                                  \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##q) {                                                                                  \
-    const float q = c.vq;                                                                                  \
-    vu_bin(c, w, c.vacc, true, [&](int) { return q; },                                                   \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }                                                                                                        \
-  BALLAS_OP(V##NAME##i) {                                                                                  \
-    const float iv = c.vi_reg;                                                                             \
-    vu_bin(c, w, c.vacc, true, [&](int) { return iv; },                                                  \
-           [&](float a, float b) { (void)a; (void)b; return EXPR; });                                      \
-  }
+enum class VuBin { Add, Sub, Mul, Max, Min };
+template <VuBin K>
+[[gnu::always_inline]] inline __m128 vu_bin4(__m128 a, __m128 b) {
+  if constexpr (K == VuBin::Add) return _mm_add_ps(a, b);
+  if constexpr (K == VuBin::Sub) return _mm_sub_ps(a, b);
+  if constexpr (K == VuBin::Mul) return _mm_mul_ps(a, b);  // fin(fout(a * b)): the final clamp covers it
+  if constexpr (K == VuBin::Max) return _mm_max_ps(a, b);  // a > b ? a : b
+  if constexpr (K == VuBin::Min) return _mm_min_ps(a, b);  // a < b ? a : b
+}
 
-// The accumulator is read lane by lane before it is overwritten, so the
-// multiply-accumulate forms capture it first.
-#define ACC_LANE(i) fin(acc0.uw[i])
+// out = f(fs, operand) for enabled lanes, to vf[fd] or ACC.
+template <VuBin K, v4::Src S, bool ToAcc>
+[[gnu::always_inline]] inline void vu_bin(Context& c, uint32_t w) {
+  if (!ToAcc && !FD(w)) return;
+  const __m128 r = vu_bin4<K>(v4::in(c.vf[FS(w)]), v4::operand<S>(c, w));
+  v4::store(ToAcc ? c.vacc : c.vf[FD(w)], v4::out(r), DEST(w));
+}
 
-BALLAS_VU_FAMILY(ADD, a + b)
-BALLAS_VU_FAMILY(SUB, a - b)
-BALLAS_VU_FAMILY(MUL, fin(fout(a * b)))
-BALLAS_VU_FAMILY(MAX, a > b ? a : b)
-BALLAS_VU_FAMILY(MINI, a < b ? a : b)
-BALLAS_VU_ACC_FAMILY(ADDA, a + b)
-BALLAS_VU_ACC_FAMILY(SUBA, a - b)
-BALLAS_VU_ACC_FAMILY(MULA, fin(fout(a * b)))
+#define BALLAS_VU_FAMILY(NAME, K, ACC)                                         \
+  BALLAS_OP(V##NAME) { vu_bin<VuBin::K, v4::Src::Vec, ACC>(c, w); }          \
+  BALLAS_OP(V##NAME##bc) { vu_bin<VuBin::K, v4::Src::Bc, ACC>(c, w); }       \
+  BALLAS_OP(V##NAME##q) { vu_bin<VuBin::K, v4::Src::Q, ACC>(c, w); }         \
+  BALLAS_OP(V##NAME##i) { vu_bin<VuBin::K, v4::Src::I, ACC>(c, w); }
+BALLAS_VU_FAMILY(ADD, Add, false)
+BALLAS_VU_FAMILY(SUB, Sub, false)
+BALLAS_VU_FAMILY(MUL, Mul, false)
+BALLAS_VU_FAMILY(MAX, Max, false)
+BALLAS_VU_FAMILY(MINI, Min, false)
+BALLAS_VU_FAMILY(ADDA, Add, true)
+BALLAS_VU_FAMILY(SUBA, Sub, true)
+BALLAS_VU_FAMILY(MULA, Mul, true)
 #undef BALLAS_VU_FAMILY
-#undef BALLAS_VU_ACC_FAMILY
 
-// fd = ACC +/- fs * x, per lane.
-template <typename B>
-[[gnu::always_inline]] inline void vu_mac(Context& c, uint32_t w, Reg128& dst, bool enabled, float sign, B b) {
-  if (!enabled) return;
-  const Reg128 s = c.vf[FS(w)], acc = c.vacc;
-  Reg128 o = dst;
-  for (int i = 0; i < 4; ++i)
-    if (lane_on(DEST(w), i))
-      o.uw[i] = fout(fin(acc.uw[i]) + sign * fin(fout(vin(s, i) * b(i))));
-  dst = o;
+// fd = ACC +/- fs * x, per lane (the product is clamped before the sum).
+template <bool Sub, v4::Src S, bool ToAcc>
+[[gnu::always_inline]] inline void vu_mac(Context& c, uint32_t w) {
+  if (!ToAcc && !FD(w)) return;
+  const __m128 p = _mm_castsi128_ps(v4::out(_mm_mul_ps(v4::in(c.vf[FS(w)]), v4::operand<S>(c, w))));
+  const __m128 acc = v4::in(c.vacc);
+  const __m128 r = Sub ? _mm_sub_ps(acc, p) : _mm_add_ps(acc, p);
+  v4::store(ToAcc ? c.vacc : c.vf[FD(w)], v4::out(r), DEST(w));
 }
-#define BALLAS_VU_MAC(NAME, DST, ENABLED, SIGN)                                                       \
-  BALLAS_OP(V##NAME) {                                                                                \
-    const Reg128 t = c.vf[FT(w)];                                                                     \
-    vu_mac(c, w, DST, ENABLED, SIGN, [&](int i) { return vin(t, i); });                             \
-  }                                                                                                   \
-  BALLAS_OP(V##NAME##bc) {                                                                            \
-    const float tb = vin(c.vf[FT(w)], int(BC(w)));                                                    \
-    vu_mac(c, w, DST, ENABLED, SIGN, [&](int) { return tb; });                                      \
-  }                                                                                                   \
-  BALLAS_OP(V##NAME##q) {                                                                             \
-    const float q = c.vq;                                                                             \
-    vu_mac(c, w, DST, ENABLED, SIGN, [&](int) { return q; });                                       \
-  }                                                                                                   \
-  BALLAS_OP(V##NAME##i) {                                                                             \
-    const float iv = c.vi_reg;                                                                        \
-    vu_mac(c, w, DST, ENABLED, SIGN, [&](int) { return iv; });                                      \
-  }
-BALLAS_VU_MAC(MADD, c.vf[FD(w)], FD(w) != 0, 1.0f)
-BALLAS_VU_MAC(MSUB, c.vf[FD(w)], FD(w) != 0, -1.0f)
-BALLAS_VU_MAC(MADDA, c.vacc, true, 1.0f)
-BALLAS_VU_MAC(MSUBA, c.vacc, true, -1.0f)
+#define BALLAS_VU_MAC(NAME, SUB, ACC)                                       \
+  BALLAS_OP(V##NAME) { vu_mac<SUB, v4::Src::Vec, ACC>(c, w); }            \
+  BALLAS_OP(V##NAME##bc) { vu_mac<SUB, v4::Src::Bc, ACC>(c, w); }         \
+  BALLAS_OP(V##NAME##q) { vu_mac<SUB, v4::Src::Q, ACC>(c, w); }           \
+  BALLAS_OP(V##NAME##i) { vu_mac<SUB, v4::Src::I, ACC>(c, w); }
+BALLAS_VU_MAC(MADD, false, false)
+BALLAS_VU_MAC(MSUB, true, false)
+BALLAS_VU_MAC(MADDA, false, true)
+BALLAS_VU_MAC(MSUBA, true, true)
 #undef BALLAS_VU_MAC
-#undef ACC_LANE
 
 BALLAS_OP(VOPMULA) {
   const Reg128 s = c.vf[FS(w)], t = c.vf[FT(w)];
