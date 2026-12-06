@@ -26,6 +26,7 @@ class VulkanBackend final : public Backend {
   void load_clut(uint64_t tex0, uint64_t texclut) override;
   void sync(Memory& mem) override;
   bool sync_late(Memory& mem) override;
+  const uint32_t* shadow16() const override;
 
   // Replaces local memory with `mem` (for tests and state loads).
   void load_memory(const Memory& mem);

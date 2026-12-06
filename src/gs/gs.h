@@ -83,6 +83,9 @@ class Gs {
   // finish its work first: the frame may be the one displayed at the previous
   // late call.
   bool read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool late = false);
+  // Shows 16-bit frames in the full colour they were drawn with, where the
+  // backend keeps it (on by default), instead of the PS2's 16-bit output.
+  void set_full_colour(bool on) { full_colour_ = on; }
 
   Memory& mem() { return mem_; }
   const Stats& stats() const { return stats_; }
@@ -136,6 +139,7 @@ class Gs {
   uint64_t texa_ = 0, texclut_ = 0, fogcol_ = 0, colclamp_ = 1, pabe_ = 0, dthe_ = 0, dimx_ = 0;
   uint64_t bitbltbuf_ = 0, trxpos_ = 0, trxreg_ = 0;
   float packed_q_ = 1.0f;
+  bool full_colour_ = true;
 
   Vertex queue_[3];
   int queued_ = 0;     // vertices held for the current primitive

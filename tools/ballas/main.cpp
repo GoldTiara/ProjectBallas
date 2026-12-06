@@ -70,7 +70,7 @@ void dump_state(int) {
 
 constexpr const char* kUsage =
     "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
-    "              [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--gs vulkan|software] [--ps2-colour] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
 
@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
   bool no_audio = false;
+  bool ps2_colour = false;
   std::string audio_wav;
   std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
     else if (a == "--play-movies") patches.skip_movies = false;
     else if (a == "--headless") headless = true;
     else if (a == "--no-audio") no_audio = true;
+    else if (a == "--ps2-colour") ps2_colour = true;
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
     else if (a == "--gs" && i + 1 < argc) gs_renderer = argv[++i];
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
@@ -259,6 +261,7 @@ int main(int argc, char** argv) {
     if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
   }
+  kernel.gs().set_full_colour(!ps2_colour);
 
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
                            audio_open || wav ? &mixer : nullptr);

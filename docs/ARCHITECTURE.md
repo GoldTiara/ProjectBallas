@@ -138,7 +138,7 @@ Two levels, in this order:
 
 Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were considered but are not used).
 
-**As implemented:** the baseline is a GS emulator rather than a PCSX2-style hardware renderer. `Gs` (`src/gs/gs.*`) decodes registers and assembles primitives; a backend does the pixel work. The software backend in `gs.cpp` is the correctness reference. The Vulkan backend (`src/gs/vulkan/`) rasterizes in compute shaders straight into an emulated 4 MB GS local memory, with the GS's own swizzled formats, so render-to-texture, CLUT loads and readbacks behave exactly as on hardware. The cost is that output is at the PS2's native resolution (640x448). Higher resolution, anti-aliasing and full-colour output need either upscaled shadow buffers alongside GS memory or the high-level renderer. The window shows the frame one step late, so the CPU records the next frame while the GPU draws the current one.
+**As implemented:** the baseline is a GS emulator rather than a PCSX2-style hardware renderer. `Gs` (`src/gs/gs.*`) decodes registers and assembles primitives; a backend does the pixel work. The software backend in `gs.cpp` is the correctness reference. The Vulkan backend (`src/gs/vulkan/`) rasterizes in compute shaders straight into an emulated 4 MB GS local memory, with the GS's own swizzled formats, so render-to-texture, CLUT loads and readbacks behave exactly as on hardware. The cost is that output is at the PS2's native resolution (640x448). The game's final frame is 16-bit with dithering; alongside GS memory the Vulkan backend keeps a 24-bit shadow of every 16-bit pixel it writes (valid while it agrees with memory to within one 5-bit step), and the display reads that shadow, so the output keeps full colour while guest-visible memory stays exactly as on hardware (`--ps2-colour` shows the 16-bit frame instead). Higher resolution and anti-aliasing need upscaled shadow buffers of the same kind, or the high-level renderer. The window shows the frame one step late, so the CPU records the next frame while the GPU draws the current one.
 
 ### 4.5 IOP
 
@@ -163,14 +163,14 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 | 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter | done; the real game runs on generated code |
 | 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging | done |
 | 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work | streaming and input done through HLE (no R3000); memory cards missing |
-| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render | done, including bilinear/trilinear texture filtering, mipmaps and dithering; known artifact: ghosting around characters |
+| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render | done, including bilinear/trilinear texture filtering, mipmaps, dithering and full-colour output; known artifacts: dark halo around characters in cutscenes, triangular shadows |
 | 5. Audio | SPU2 + IOPAUDIO, radio streams | Menu sound and in-car radio | done through IOPAUDIO HLE; overall volume still to tune |
 | 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes | in progress: cutscenes and free roam work; no video playback or saves |
 | 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution | VU1 recompilation done and the game holds its 30 fps; higher resolution not started |
 | 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
 | 9. Mods and fixes | Hook API, optional fixes | First documented mods and fixes | function overrides exist (used by the game patches); no mod API yet |
 
-Next steps: rendering quality (full-colour output, the ghosting artifact, higher resolution and anti-aliasing), then memory cards and video playback.
+Next steps: rendering quality (the cutscene halo, triangular shadows, higher resolution and anti-aliasing), then memory cards and video playback.
 
 ## 6. Decisions
 

@@ -81,6 +81,23 @@ class Backend {
     sync(mem);
     return true;
   }
+  // Full-colour shadow of 16-bit frame buffers, as of the memory the last
+  // sync or sync_late filled: one word per 16-bit pixel, indexed by its byte
+  // address / 2, holding the colour before it was cut to 5 bits per channel
+  // (R in the low byte, bit 31 set when valid). Null when not kept.
+  virtual const uint32_t* shadow16() const { return nullptr; }
 };
+
+// Full-colour value of a 16-bit pixel `v` from its shadow word `s`, or of v
+// itself when the shadow no longer matches (the memory was written since).
+inline uint32_t shadow_colour(uint32_t s, uint32_t v) {
+  const uint32_t r = (v & 31) << 3, g = ((v >> 5) & 31) << 3, b = ((v >> 10) & 31) << 3;
+  if (s >> 31) {
+    // Dithering moves a channel by at most one 5-bit step.
+    auto near = [](uint32_t full, uint32_t five) { return uint32_t(int(full >> 3) - int(five >> 3) + 1) <= 2; };
+    if (near(s & 0xFF, r) && near((s >> 8) & 0xFF, g) && near((s >> 16) & 0xFF, b)) return s & 0xFFFFFF;
+  }
+  return r | (g << 8) | (b << 16);
+}
 
 }  // namespace ballas::gs

@@ -931,12 +931,16 @@ bool Gs::decode_display(const DisplayRegs& r, std::vector<uint32_t>& rgba, int& 
   height = int((bits(display, 44, 11) + 1) / magv);
   if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return false;
   rgba.assign(size_t(width) * size_t(height), 0);
+  // A GPU backend keeps the full colour of 16-bit frames: show that instead of
+  // the 5-bit channels (the PS2's own output is that dithered 16-bit image).
+  const uint32_t* shadow = backend_ && full_colour_ ? backend_->shadow16() : nullptr;
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       const uint32_t v = mem_.read(psm, fbp, fbw, dbx + uint32_t(x), dby + uint32_t(y));
       uint32_t out;
       if (psm == kPsmCt16 || psm == kPsmCt16S)
-        out = ((v & 31) << 3) | (((v >> 5) & 31) << 11) | (((v >> 10) & 31) << 19);
+        out = shadow ? shadow_colour(shadow[Memory::addr16(fbp, fbw, dbx + uint32_t(x), dby + uint32_t(y), psm) >> 1], v)
+                     : ((v & 31) << 3) | (((v >> 5) & 31) << 11) | (((v >> 10) & 31) << 19);
       else
         out = v & 0xFFFFFF;
       rgba[size_t(y) * size_t(width) + size_t(x)] = out | 0xFF000000u;

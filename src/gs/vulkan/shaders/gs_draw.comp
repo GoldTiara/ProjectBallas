@@ -6,6 +6,7 @@
 // rasterizer (Gs::draw_*, shade, sample, texel in src/gs/gs.cpp).
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "gs_common.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -35,6 +36,21 @@ struct State {
 layout(std430, set = 0, binding = 1) readonly buffer Prims { Prim prims[]; };
 layout(std430, set = 0, binding = 2) readonly buffer States { State states[]; };
 layout(std430, set = 0, binding = 4) readonly buffer Clut { uint clut[512]; };
+// Full-colour shadow of 16-bit frame buffers: a word per 16-bit pixel (byte
+// address / 2), the colour before it was cut to 5 bits, bit 31 when valid.
+layout(std430, set = 0, binding = 6) buffer Shadow { uint shadow16[]; };
+
+// Full-colour value of 16-bit pixel v from its shadow word sw, or v's own
+// colour when the shadow no longer matches. Keep in step with backend.h.
+uvec3 shadow_colour(uint sw, uint v) {
+  uvec3 c = uvec3((v & 31u) << 3, ((v >> 5) & 31u) << 3, ((v >> 10) & 31u) << 3);
+  if ((sw >> 31) != 0u) {
+    uvec3 f = uvec3(sw & 0xFFu, (sw >> 8) & 0xFFu, (sw >> 16) & 0xFFu);
+    ivec3 d = ivec3(f >> 3) - ivec3(c >> 3);
+    if (all(lessThanEqual(abs(d), ivec3(1)))) return f;
+  }
+  return c;
+}
 
 layout(push_constant) uniform Params {
   int origin_x, origin_y;
@@ -114,15 +130,7 @@ void mip_base(State st, int level, out uint tbp, out uint tbw) {
   tbw = bits(m, int(20u * k + 14u), 6);
 }
 
-uint fetch(State st, uint tbp, uint tbw, int w, int h, int level, int u, int v) {
-  uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
-  uint minu = bits(st.clamp_, 4, 10), maxu = bits(st.clamp_, 14, 10), minv = bits(st.clamp_, 24, 10), maxv = bits(st.clamp_, 34, 10);
-  if (wms == 2u) { minu >>= uint(level); maxu >>= uint(level); }
-  if (wmt == 2u) { minv >>= uint(level); maxv >>= uint(level); }
-  u = wrap(u, w, wms, minu, maxu);
-  v = wrap(v, h, wmt, minv, maxv);
-  return texel(st, tbp, tbw, u & 2047, v & 2047);
-}
+ivec4 texc(uint t) { return ivec4(t & 0xFFu, (t >> 8) & 0xFFu, (t >> 16) & 0xFFu, t >> 24); }
 
 // Texel of mip level `level` at that level's texel coordinates, nearest or
 // bilinear (4-bit weights, texel centres at +0.5), as the GS filters.
@@ -131,18 +139,27 @@ uint filtered(State st, int level, float uf, float vf, bool linear) {
   int w = 1 << max(tw - level, 0), h = 1 << max(th - level, 0);
   uint tbp, tbw;
   mip_base(st, level, tbp, tbw);
-  if (!linear) return fetch(st, tbp, tbw, w, h, level, int(floor(uf)), int(floor(vf)));
-  int ui = int(floor(uf * 16.0)) - 8, vi = int(floor(vf * 16.0)) - 8;
-  int u0 = ui >> 4, v0 = vi >> 4, fu = ui & 15, fv = vi & 15;
-  uint t00 = fetch(st, tbp, tbw, w, h, level, u0, v0), t10 = fetch(st, tbp, tbw, w, h, level, u0 + 1, v0);
-  uint t01 = fetch(st, tbp, tbw, w, h, level, u0, v0 + 1), t11 = fetch(st, tbp, tbw, w, h, level, u0 + 1, v0 + 1);
-  uint o = 0u;
-  for (int sh = 0; sh < 32; sh += 8) {
-    int a0 = int((t00 >> sh) & 0xFFu), a1 = int((t10 >> sh) & 0xFFu), b0 = int((t01 >> sh) & 0xFFu), b1 = int((t11 >> sh) & 0xFFu);
-    int top = a0 * (16 - fu) + a1 * fu, bot = b0 * (16 - fu) + b1 * fu;
-    o |= uint((top * (16 - fv) + bot * fv) >> 8) << sh;
+  uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
+  uint minu = bits(st.clamp_, 4, 10), maxu = bits(st.clamp_, 14, 10), minv = bits(st.clamp_, 24, 10), maxv = bits(st.clamp_, 34, 10);
+  if (wms == 2u) { minu >>= uint(level); maxu >>= uint(level); }
+  if (wmt == 2u) { minv >>= uint(level); maxv >>= uint(level); }
+  // Nearest is bilinear with zero weights: one fetch path keeps the shader
+  // small, which matters more than the arithmetic saved.
+  int ui = linear ? int(floor(uf * 16.0)) - 8 : int(floor(uf)) << 4;
+  int vi = linear ? int(floor(vf * 16.0)) - 8 : int(floor(vf)) << 4;
+  int fu = ui & 15, fv = vi & 15;
+  int u0 = wrap(ui >> 4, w, wms, minu, maxu) & 2047, v0 = wrap(vi >> 4, h, wmt, minv, maxv) & 2047;
+  int u1 = wrap((ui >> 4) + 1, w, wms, minu, maxu) & 2047, v1 = wrap((vi >> 4) + 1, h, wmt, minv, maxv) & 2047;
+  // One texel fetch in a loop rather than four inlined: the fetch is large
+  // (swizzle and CLUT), and four copies slow every draw down.
+  ivec4 acc = ivec4(0);
+  [[dont_unroll]] for (int i = 0; i < 4; ++i) {
+    int wgt = ((i & 1) != 0 ? fu : 16 - fu) * ((i & 2) != 0 ? fv : 16 - fv);
+    if (wgt == 0) continue;
+    acc += texc(texel(st, tbp, tbw, (i & 1) != 0 ? u1 : u0, (i & 2) != 0 ? v1 : v0)) * wgt;
   }
-  return o;
+  uvec4 o = uvec4(acc >> 8);
+  return o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
 }
 
 void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, inout int a) {
@@ -168,27 +185,33 @@ void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, ino
     lod = (q > 0.0 ? -log2(q) : 64.0) * float(1u << bits(t1, 19, 2)) + k;
   }
   uint mmin = bits(t1, 6, 3);
-  uint t;
+  // Pick one or two mip levels and their blend, then filter each through a
+  // single call site.
+  int l = 0, levels = 1, fl = 0;
+  bool lin;
   if (lod < 0.0) {
-    t = filtered(st, 0, uf, vf, bits(t1, 5, 1) != 0u);
+    lin = bits(t1, 5, 1) != 0u;
   } else if (mmin < 2u || mmin > 5u) {
-    t = filtered(st, 0, uf, vf, mmin == 1u);
+    lin = mmin == 1u;
   } else {
-    bool lin = mmin >= 4u;
+    lin = mmin >= 4u;
     lod = min(lod, float(mxl));
     if (mmin == 2u || mmin == 4u) {
-      int l = min(int(floor(lod + 0.5)), mxl);
-      t = filtered(st, l, ldexp(uf, -l), ldexp(vf, -l), lin);
+      l = min(int(floor(lod + 0.5)), mxl);
     } else {
-      int l = int(floor(lod));
-      int fl = int((lod - float(l)) * 16.0);
-      uint c0 = filtered(st, l, ldexp(uf, -l), ldexp(vf, -l), lin);
-      uint c1 = l < mxl ? filtered(st, l + 1, ldexp(uf, -l - 1), ldexp(vf, -l - 1), lin) : c0;
-      t = 0u;
-      for (int sh = 0; sh < 32; sh += 8)
-        t |= uint((int((c0 >> sh) & 0xFFu) * (16 - fl) + int((c1 >> sh) & 0xFFu) * fl) >> 4) << sh;
+      l = int(floor(lod));
+      fl = int((lod - float(l)) * 16.0);
+      if (l < mxl && fl != 0) levels = 2;
     }
   }
+  ivec4 acc = ivec4(0);
+  [[dont_unroll]] for (int i = 0; i < levels; ++i) {
+    int li = l + i;
+    uint c = filtered(st, li, ldexp(uf, -li), ldexp(vf, -li), lin);
+    acc += texc(c) * (levels == 1 ? 16 : (i == 0 ? 16 - fl : fl));
+  }
+  uvec4 o = uvec4(acc >> 4);
+  uint t = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
   int tr = int(t & 0xFFu), tg = int((t >> 8) & 0xFFu), tb = int((t >> 16) & 0xFFu), ta = int(t >> 24);
   bool tcc = bits(st.tex0, 34, 1) != 0u;
   switch (bits(st.tex0, 35, 2)) {
@@ -267,11 +290,15 @@ void shade(State st, Frag f) {
   int dr, dg, db, da;
   uint fcls = fpsm >= PSMZ32 ? fpsm & ~0x30u : fpsm;  // a depth format holds colour like CT
   bool fb16 = fcls == PSMCT16 || fcls == PSMCT16S;
+  uint shadow_i = 0u;
+  ivec3 sdst = ivec3(0);  // full-colour destination, for the shadow
   if (fb16) {
     dr = int((dst & 31u) << 3);
     dg = int(((dst >> 5) & 31u) << 3);
     db = int(((dst >> 10) & 31u) << 3);
     da = (dst & 0x8000u) != 0u ? 0x80 : 0;
+    shadow_i = addr16(fbp, fbw, x, y, fpsm) >> 1;
+    sdst = ivec3(shadow_colour(shadow16[shadow_i], dst));
   } else {
     dr = int(dst & 0xFFu);
     dg = int((dst >> 8) & 0xFFu);
@@ -305,8 +332,21 @@ void shade(State st, Frag f) {
     ivec3 vb = sb == 0u ? cs : sb == 1u ? cd : z3;
     ivec3 vd = sd == 0u ? cs : sd == 1u ? cd : z3;
     ivec3 o = (((va - vb) * ca) >> 7) + vd;
+    if (fb16) {
+      // The same blend against the full-colour destination, for the shadow;
+      // memory keeps the GS's own result.
+      ivec3 sa3 = sa == 0u ? cs : sa == 1u ? sdst : z3;
+      ivec3 sb3 = sb == 0u ? cs : sb == 1u ? sdst : z3;
+      ivec3 sd3 = sd == 0u ? cs : sd == 1u ? sdst : z3;
+      sdst = (((sa3 - sb3) * ca) >> 7) + sd3;
+    }
     r = o.x; g = o.y; b = o.z;
+  } else {
+    sdst = ivec3(r, g, b);
   }
+  // The colour as a 32-bit frame would hold it, for the shadow.
+  uint full = bits(st.colclamp, 0, 1) != 0u ? uint(clamp255(sdst.x) | (clamp255(sdst.y) << 8) | (clamp255(sdst.z) << 16))
+                                           : uint((sdst.x & 0xFF) | ((sdst.y & 0xFF) << 8) | ((sdst.z & 0xFF) << 16));
   if ((st.flags & FLAG_DTHE) != 0u && fb16) {
     // DIMX: a 4x4 matrix of signed 3-bit offsets, row y & 3, column x & 3.
     int d = int(bits(st.dimx, int((y & 3u) * 16u + (x & 3u) * 4u), 3) << 29) >> 29;
@@ -327,6 +367,7 @@ void shade(State st, Frag f) {
       uint m = ((fbmsk >> 3) & 0x1Fu) | (((fbmsk >> 11) & 0x1Fu) << 5) | (((fbmsk >> 19) & 0x1Fu) << 10) |
                ((fbmsk >> 31) << 15);
       o = (dst & m) | (o & ~m);
+      shadow16[shadow_i] = (m & 0x7FFFu) == 0u ? full | 0x80000000u : 0u;
     } else {
       o = uint(r | (g << 8) | (b << 16) | ((a & 0xFF) << 24));
       o = (dst & fbmsk) | (o & ~fbmsk);
