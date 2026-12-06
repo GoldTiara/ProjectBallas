@@ -843,9 +843,24 @@ void Gs::draw_triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
   }
 }
 
+// Recognises the 4x upscale that adds the radiosity glow back: it samples
+// the buffer of an in-place 2:1 downsample whose first texel is at 2.5.
+bool Gs::is_radiosity_glow(const Context& c, const Vertex& a, const Vertex& b) {
+  const uint32_t tbp = bits(c.tex0, 0, 14), fbp = bits(c.frame, 0, 9) * 32;
+  const int dx = std::abs(b.x - a.x), du = std::abs(int(b.u) - int(a.u));
+  if (dx == 0) return false;
+  if (tbp == fbp && bits(c.tex0, 20, 6) == bits(c.frame, 24, 6) && (a.x <= b.x ? a : b).u == 40 &&
+      (a.y <= b.y ? a : b).v == 40 && std::abs(du - 2 * dx) <= dx / 16) {
+    radiosity_tbp_ = tbp;
+    return false;
+  }
+  return tbp == radiosity_tbp_ && tbp != fbp && std::abs(4 * du - dx) <= dx / 16;
+}
+
 void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
   const Prim p = current_prim();
   const Context& c = ctx_[p.ctxt];
+  if (p.tme && p.fst && is_radiosity_glow(c, v0, v1) && !radiosity_) return;
   const Vertex& lo_x = v0.x <= v1.x ? v0 : v1;
   const Vertex& hi_x = v0.x <= v1.x ? v1 : v0;
   const Vertex& lo_y = v0.y <= v1.y ? v0 : v1;

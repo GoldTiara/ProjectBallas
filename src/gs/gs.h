@@ -86,6 +86,11 @@ class Gs {
   // Shows 16-bit frames in the full colour they were drawn with, where the
   // backend keeps it (on by default), instead of the PS2's 16-bit output.
   void set_full_colour(bool on) { full_colour_ = on; }
+  // The game's radiosity pass adds a blurred, brightened copy of the frame
+  // back over it. Near a dark object the sky gets less of that glow, which
+  // reads as a dark halo. Off by default here: the glow is dropped, as PCSX2's
+  // patch for this game does.
+  void set_radiosity(bool on) { radiosity_ = on; }
 
   Memory& mem() { return mem_; }
   const Stats& stats() const { return stats_; }
@@ -106,6 +111,7 @@ class Gs {
   void draw_line(const Vertex& a, const Vertex& b);
   void draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c);
   void draw_sprite(const Vertex& a, const Vertex& b);
+  bool is_radiosity_glow(const Context& c, const Vertex& a, const Vertex& b);
   Prim current_prim() const;
 
   // Pixel pipeline. Colour/alpha are 0-255 (alpha 0x80 = 1.0).
@@ -140,6 +146,8 @@ class Gs {
   uint64_t bitbltbuf_ = 0, trxpos_ = 0, trxreg_ = 0;
   float packed_q_ = 1.0f;
   bool full_colour_ = true;
+  bool radiosity_ = false;
+  uint32_t radiosity_tbp_ = ~0u;  // buffer of the last radiosity downsample
 
   Vertex queue_[3];
   int queued_ = 0;     // vertices held for the current primitive
