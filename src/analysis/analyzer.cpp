@@ -59,6 +59,7 @@ class ModuleAnalyzer {
   bool in_code(uint32_t a) const { return (a & 3) == 0 && a >= m_.code_start && a < m_.code_end; }
   Insn at(uint32_t a) const { return r5900::decode(m_.word(a), a); }
   uint32_t limit_after(uint32_t start) const;
+  uint32_t strong_limit_after(uint32_t start) const;
   TraceOut trace(uint32_t start, uint32_t limit, bool strict) const;
   bool resolve_jump_table(uint32_t jr_addr, uint32_t start, uint32_t limit, JumpTable& jt) const;
   std::optional<uint32_t> const_value(uint32_t from, int reg, uint32_t start, int depth) const;
@@ -79,6 +80,12 @@ class ModuleAnalyzer {
   uint32_t strong_lo_ = 0, strong_hi_ = 0;      // span of functions seeded by entry/jal
   bool initialized_ = false;
 };
+
+uint32_t ModuleAnalyzer::strong_limit_after(uint32_t start) const {
+  for (auto it = seeds_.upper_bound(start); it != seeds_.end() && it->first < m_.code_end; ++it)
+    if (it->second & (kSeedEntry | kSeedJal | kSeedExternalJal)) return it->first;
+  return m_.code_end;
+}
 
 uint32_t ModuleAnalyzer::limit_after(uint32_t start) const {
   auto it = seeds_.upper_bound(start);
@@ -236,7 +243,19 @@ TraceOut ModuleAnalyzer::trace(uint32_t start, uint32_t limit, bool strict) cons
       if (in.op == Op::JR) {
         if (in.rs() != 31) {
           JumpTable jt;
-          if (resolve_jump_table(a, start, limit, jt)) {
+          bool ok = resolve_jump_table(a, start, limit, jt);
+          if (!ok) {
+            // A case label can look like an entry point (switch tables are
+            // runs of code pointers, like vtables); only calls bound the
+            // function here.
+            const uint32_t strong = strong_limit_after(start);
+            if (strong > limit) {
+              jt = JumpTable{};
+              ok = resolve_jump_table(a, start, strong, jt);
+              if (ok) limit = strong;
+            }
+          }
+          if (ok) {
             for (uint32_t t : jt.targets) work.push_back(t);
             f.jump_tables.push_back(std::move(jt));
           } else {
@@ -350,9 +369,16 @@ bool ModuleAnalyzer::round(const std::set<uint32_t>& external_calls) {
   trace_all();
 
   // Weak candidates: code pointers in data, lui/addiu constants, prologue scan.
+  // Switch jump tables hold case labels inside their function, not entry
+  // points: taking them for functions would cut the switch's function short.
+  std::unordered_set<uint32_t> table_words;
+  for (auto& [start, t] : traced_)
+    for (const JumpTable& jt : t.fn.jump_tables)
+      for (size_t k = 0; k < jt.targets.size(); ++k) table_words.insert(jt.table_addr + uint32_t(k) * 4);
   std::vector<std::pair<uint32_t, uint32_t>> cands;  // (addr, kind)
   for (uint32_t a = m_.base; a + 4 <= m_.end(); a += 4) {
     if (a < m_.code_end && covered_[(a - m_.base) / 4]) continue;
+    if (table_words.count(a)) continue;
     const uint32_t v = m_.word(a);
     if (!in_code(v)) continue;
     // Accept data pointers to a prologue, or runs of code pointers (vtables).
