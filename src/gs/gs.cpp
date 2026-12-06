@@ -90,6 +90,8 @@ void Gs::write(uint8_t reg, uint64_t data) {
     }
     case kClamp_1: case kClamp_2: ctx_[reg - kClamp_1].clamp = data; return;
     case kTex1_1: case kTex1_2: ctx_[reg - kTex1_1].tex1 = data; return;
+    case kMiptbp1_1: case kMiptbp1_2: ctx_[reg - kMiptbp1_1].miptbp1 = data; return;
+    case kMiptbp2_1: case kMiptbp2_2: ctx_[reg - kMiptbp2_1].miptbp2 = data; return;
     case kXyoffset_1: case kXyoffset_2: ctx_[reg - kXyoffset_1].xyoffset = data; return;
     case kPrmodecont: prmodecont_ = data; return;
     case kPrmode: prmode_ = data; return;
@@ -302,9 +304,9 @@ void Gs::load_clut(uint64_t tex0) {
 // ---------------------------------------------------------------------------
 
 // Returns the texel as A8B8G8R8 with alpha already expanded (0x80 = 1.0).
-uint32_t Gs::texel(const Context& c, int u, int v) {
+uint32_t Gs::texel(const Context& c, uint32_t tbp, uint32_t tbw, int u, int v) {
   const uint64_t t0 = c.tex0;
-  const uint32_t tbp = bits(t0, 0, 14), tbw = bits(t0, 14, 6), psm = bits(t0, 20, 6);
+  const uint32_t psm = bits(t0, 20, 6);
   const uint32_t cpsm = bits(t0, 51, 4), csa = bits(t0, 56, 5);
   const uint32_t ta0 = bits(texa_, 0, 8), ta1 = bits(texa_, 32, 8);
   const bool aem = bits(texa_, 15, 1);
@@ -339,6 +341,55 @@ uint32_t Gs::texel(const Context& c, int u, int v) {
   return from16(clut_[k]);
 }
 
+// Base pointer and width of mip level `level` (0..6), from TEX0 and MIPTBP1/2.
+static void mip_base(uint64_t tex0, uint64_t miptbp1, uint64_t miptbp2, int level, uint32_t& tbp, uint32_t& tbw) {
+  if (level == 0) {
+    tbp = bits(tex0, 0, 14);
+    tbw = bits(tex0, 14, 6);
+    return;
+  }
+  const uint64_t m = level <= 3 ? miptbp1 : miptbp2;
+  const int k = (level - 1) % 3;
+  tbp = bits(m, 20 * k, 14);
+  tbw = bits(m, 20 * k + 14, 6);
+}
+
+uint32_t Gs::filtered(const Context& c, int level, float uf, float vf, bool linear) {
+  const int tw = int(std::min<uint32_t>(bits(c.tex0, 26, 4), 10)), th = int(std::min<uint32_t>(bits(c.tex0, 30, 4), 10));
+  const int w = 1 << std::max(tw - level, 0), h = 1 << std::max(th - level, 0);
+  uint32_t tbp, tbw;
+  mip_base(c.tex0, c.miptbp1, c.miptbp2, level, tbp, tbw);
+  const uint32_t wms = bits(c.clamp, 0, 2), wmt = bits(c.clamp, 2, 2);
+  uint32_t minu = bits(c.clamp, 4, 10), maxu = bits(c.clamp, 14, 10), minv = bits(c.clamp, 24, 10), maxv = bits(c.clamp, 34, 10);
+  if (wms == 2) minu >>= level, maxu >>= level;
+  if (wmt == 2) minv >>= level, maxv >>= level;
+  auto wrap = [](int x, int size, uint32_t mode, uint32_t mn, uint32_t mx) {
+    switch (mode) {
+      case 0: return x & (size - 1);
+      case 1: return std::clamp(x, 0, size - 1);
+      case 2: return std::clamp(x, int(mn), int(mx));
+      default: return int((uint32_t(x) & mn) | mx);
+    }
+  };
+  auto fetch = [&](int u, int v) {
+    u = wrap(u, w, wms, minu, maxu);
+    v = wrap(v, h, wmt, minv, maxv);
+    return texel(c, tbp, tbw, u & 2047, v & 2047);
+  };
+  if (!linear) return fetch(int(std::floor(uf)), int(std::floor(vf)));
+  // Bilinear with 4-bit weights, texel centres at +0.5.
+  const int ui = int(std::floor(uf * 16.0f)) - 8, vi = int(std::floor(vf * 16.0f)) - 8;
+  const int u0 = ui >> 4, v0 = vi >> 4, fu = ui & 15, fv = vi & 15;
+  const uint32_t t00 = fetch(u0, v0), t10 = fetch(u0 + 1, v0), t01 = fetch(u0, v0 + 1), t11 = fetch(u0 + 1, v0 + 1);
+  uint32_t out = 0;
+  for (int sh = 0; sh < 32; sh += 8) {
+    const int a0 = int((t00 >> sh) & 0xFF), a1 = int((t10 >> sh) & 0xFF), b0 = int((t01 >> sh) & 0xFF), b1 = int((t11 >> sh) & 0xFF);
+    const int top = a0 * (16 - fu) + a1 * fu, bot = b0 * (16 - fu) + b1 * fu;
+    out |= uint32_t((top * (16 - fv) + bot * fv) >> 8) << sh;
+  }
+  return out;
+}
+
 void Gs::sample(const Context& c, const Prim& p, const Fragment& f, int& r, int& g, int& b, int& a) {
   const uint32_t tw = std::min<uint32_t>(bits(c.tex0, 26, 4), 10), th = std::min<uint32_t>(bits(c.tex0, 30, 4), 10);
   const int w = 1 << tw, h = 1 << th;
@@ -351,18 +402,40 @@ void Gs::sample(const Context& c, const Prim& p, const Fragment& f, int& r, int&
     uf = f.s / q * float(w);
     vf = f.t / q * float(h);
   }
-  int u = int(std::floor(uf)), v = int(std::floor(vf));
-  auto wrap = [](int x, int size, uint32_t mode, uint32_t mn, uint32_t mx) {
-    switch (mode) {
-      case 0: return x & (size - 1);
-      case 1: return std::clamp(x, 0, size - 1);
-      case 2: return std::clamp(x, int(mn), int(mx));
-      default: return int((uint32_t(x) & mn) | mx);
+  // Level of detail (TEX1): LOD = K, or (log2(1/|Q|) << L) + K.
+  const uint64_t t1 = c.tex1;
+  const int mxl = int(std::min<uint32_t>(bits(t1, 2, 3), 6));
+  const float k = float(int32_t(uint32_t(bits(t1, 32, 12)) << 20) >> 20) / 16.0f;
+  float lod = k;
+  if (!bits(t1, 0, 1)) {
+    const float q = p.fst ? 1.0f : std::fabs(f.q);
+    lod = (q > 0 ? -std::log2(q) : 64.0f) * float(1 << bits(t1, 19, 2)) + k;
+  }
+  // Magnification (LOD < 0) uses MMAG; minification uses MMIN: 0/1 nearest or
+  // linear on level 0, 2-5 mipmapped (nearest or linear within a level,
+  // nearest level or a blend of two).
+  const uint32_t mmin = bits(t1, 6, 3);
+  uint32_t t;
+  if (lod < 0) {
+    t = filtered(c, 0, uf, vf, bits(t1, 5, 1));
+  } else if (mmin < 2 || mmin > 5) {
+    t = filtered(c, 0, uf, vf, mmin == 1);
+  } else {
+    const bool lin = mmin >= 4;
+    lod = std::min(lod, float(mxl));
+    if (mmin == 2 || mmin == 4) {
+      const int l = std::min(int(std::floor(lod + 0.5f)), mxl);
+      t = filtered(c, l, std::ldexp(uf, -l), std::ldexp(vf, -l), lin);
+    } else {
+      const int l = int(std::floor(lod));
+      const int fl = int((lod - float(l)) * 16.0f);
+      const uint32_t c0 = filtered(c, l, std::ldexp(uf, -l), std::ldexp(vf, -l), lin);
+      const uint32_t c1 = l < mxl ? filtered(c, l + 1, std::ldexp(uf, -l - 1), std::ldexp(vf, -l - 1), lin) : c0;
+      t = 0;
+      for (int sh = 0; sh < 32; sh += 8)
+        t |= uint32_t((int((c0 >> sh) & 0xFF) * (16 - fl) + int((c1 >> sh) & 0xFF) * fl) >> 4) << sh;
     }
-  };
-  u = wrap(u, w, bits(c.clamp, 0, 2), bits(c.clamp, 4, 10), bits(c.clamp, 14, 10));
-  v = wrap(v, h, bits(c.clamp, 2, 2), bits(c.clamp, 24, 10), bits(c.clamp, 34, 10));
-  const uint32_t t = texel(c, u & 2047, v & 2047);
+  }
   const int tr = t & 0xFF, tg = (t >> 8) & 0xFF, tb = (t >> 16) & 0xFF, ta = t >> 24;
   const bool tcc = bits(c.tex0, 34, 1);
   switch (bits(c.tex0, 35, 2)) {
@@ -494,6 +567,11 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
     }
     r = out[0]; g = out[1]; b = out[2];
   }
+  if (bits(dthe_, 0, 1) && (fcls == kPsmCt16 || fcls == kPsmCt16S)) {
+    // DIMX: a 4x4 matrix of signed 3-bit offsets, row y & 3, column x & 3.
+    const int d = int(int32_t(uint32_t(bits(dimx_, (f.y & 3) * 16 + (f.x & 3) * 4, 3)) << 29) >> 29);
+    r += d; g += d; b += d;
+  }
   if (bits(colclamp_, 0, 1)) {
     r = clamp255(r); g = clamp255(g); b = clamp255(b);
   } else {
@@ -596,8 +674,12 @@ DrawState Gs::draw_state(const Prim& p) const {
   s.fogcol = fogcol_;
   s.colclamp = colclamp_;
   s.pabe = pabe_;
+  s.tex1 = c.tex1;
+  s.miptbp1 = c.miptbp1;
+  s.miptbp2 = c.miptbp2;
+  s.dimx = dimx_;
   s.flags = (p.iip ? kFlagIip : 0) | (p.tme ? kFlagTme : 0) | (p.fge ? kFlagFge : 0) |
-            (p.abe ? kFlagAbe : 0) | (p.fst ? kFlagFst : 0);
+            (p.abe ? kFlagAbe : 0) | (p.fst ? kFlagFst : 0) | (bits(dthe_, 0, 1) ? kFlagDthe : 0);
   return s;
 }
 

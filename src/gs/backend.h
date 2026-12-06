@@ -18,6 +18,7 @@ namespace ballas::gs {
 struct DrawState {
   uint64_t frame = 0, zbuf = 0, test = 0, alpha = 0, tex0 = 0, clamp = 0, fba = 0, scissor = 0;
   uint64_t texa = 0, fogcol = 0, colclamp = 0, pabe = 0;
+  uint64_t tex1 = 0, miptbp1 = 0, miptbp2 = 0, dimx = 0;
   uint32_t flags = 0;  // DrawFlags
   uint32_t pad = 0;
 
@@ -25,7 +26,7 @@ struct DrawState {
 };
 
 enum DrawFlags : uint32_t {
-  kFlagIip = 1, kFlagTme = 2, kFlagFge = 4, kFlagAbe = 8, kFlagFst = 16,
+  kFlagIip = 1, kFlagTme = 2, kFlagFge = 4, kFlagAbe = 8, kFlagFst = 16, kFlagDthe = 32,
 };
 
 // One vertex in GS window space.
@@ -58,7 +59,7 @@ struct DrawPrim {
 };
 static_assert(sizeof(DrawVertex) == 48);
 static_assert(sizeof(DrawPrim) == 192);
-static_assert(sizeof(DrawState) == 104);
+static_assert(sizeof(DrawState) == 136);
 
 class Backend {
  public:

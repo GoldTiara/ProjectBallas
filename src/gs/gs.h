@@ -90,7 +90,7 @@ class Gs {
  private:
   struct Context {
     uint64_t xyoffset = 0, tex0 = 0, tex1 = 0, clamp = 0, scissor = 0, alpha = 0, test = 0;
-    uint64_t fba = 0, frame = 0, zbuf = 0;
+    uint64_t fba = 0, frame = 0, zbuf = 0, miptbp1 = 0, miptbp2 = 0;
   };
   struct Prim {
     uint32_t type = 0;
@@ -116,7 +116,9 @@ class Gs {
   };
   void shade(const Prim& p, const Context& c, Fragment& f);
   void sample(const Context& c, const Prim& p, const Fragment& f, int& r, int& g, int& b, int& a);
-  uint32_t texel(const Context& c, int u, int v);
+  uint32_t texel(const Context& c, uint32_t tbp, uint32_t tbw, int u, int v);
+  // Filtered texel of mip level `level` at texel coordinates (u, v) of that level.
+  uint32_t filtered(const Context& c, int level, float u, float v, bool linear);
   void load_clut(uint64_t tex0);
 
   void start_transfer();

@@ -28,6 +28,7 @@ struct Prim {
 struct State {
   uint64_t frame, zbuf, test, alpha, tex0, clamp_, fba, scissor;
   uint64_t texa, fogcol, colclamp, pabe;
+  uint64_t tex1, miptbp1, miptbp2, dimx;
   uint flags, pad;
 };
 
@@ -44,7 +45,7 @@ const uint kMaxPrims = 4096u;
 shared uint covered[kMaxPrims / 32u];
 
 const uint TYPE_POINT = 0u, TYPE_TRIANGLE = 1u, TYPE_SPRITE = 2u;
-const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u;
+const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u, FLAG_DTHE = 32u;
 
 struct Frag {
   int x, y;
@@ -61,8 +62,8 @@ bool is_indexed(uint psm) {
 }
 
 // Texel as A8B8G8R8, alpha already expanded.
-uint texel(State st, int u, int v) {
-  uint tbp = bits(st.tex0, 0, 14), tbw = bits(st.tex0, 14, 6), psm = bits(st.tex0, 20, 6);
+uint texel(State st, uint tbp, uint tbw, int u, int v) {
+  uint psm = bits(st.tex0, 20, 6);
   uint cpsm = bits(st.tex0, 51, 4), csa = bits(st.tex0, 56, 5);
   uint ta0 = bits(st.texa, 0, 8), ta1 = bits(st.texa, 32, 8);
   bool aem = bits(st.texa, 15, 1) != 0u;
@@ -100,11 +101,56 @@ int wrap(int x, int size, uint mode, uint mn, uint mx) {
   }
 }
 
+// Base pointer and width of mip level `level`, from TEX0 and MIPTBP1/2.
+void mip_base(State st, int level, out uint tbp, out uint tbw) {
+  if (level == 0) {
+    tbp = bits(st.tex0, 0, 14);
+    tbw = bits(st.tex0, 14, 6);
+    return;
+  }
+  uint64_t m = level <= 3 ? st.miptbp1 : st.miptbp2;
+  uint k = uint((level - 1) % 3);
+  tbp = bits(m, int(20u * k), 14);
+  tbw = bits(m, int(20u * k + 14u), 6);
+}
+
+uint fetch(State st, uint tbp, uint tbw, int w, int h, int level, int u, int v) {
+  uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
+  uint minu = bits(st.clamp_, 4, 10), maxu = bits(st.clamp_, 14, 10), minv = bits(st.clamp_, 24, 10), maxv = bits(st.clamp_, 34, 10);
+  if (wms == 2u) { minu >>= uint(level); maxu >>= uint(level); }
+  if (wmt == 2u) { minv >>= uint(level); maxv >>= uint(level); }
+  u = wrap(u, w, wms, minu, maxu);
+  v = wrap(v, h, wmt, minv, maxv);
+  return texel(st, tbp, tbw, u & 2047, v & 2047);
+}
+
+// Texel of mip level `level` at that level's texel coordinates, nearest or
+// bilinear (4-bit weights, texel centres at +0.5), as the GS filters.
+uint filtered(State st, int level, float uf, float vf, bool linear) {
+  int tw = int(min(bits(st.tex0, 26, 4), 10u)), th = int(min(bits(st.tex0, 30, 4), 10u));
+  int w = 1 << max(tw - level, 0), h = 1 << max(th - level, 0);
+  uint tbp, tbw;
+  mip_base(st, level, tbp, tbw);
+  if (!linear) return fetch(st, tbp, tbw, w, h, level, int(floor(uf)), int(floor(vf)));
+  int ui = int(floor(uf * 16.0)) - 8, vi = int(floor(vf * 16.0)) - 8;
+  int u0 = ui >> 4, v0 = vi >> 4, fu = ui & 15, fv = vi & 15;
+  uint t00 = fetch(st, tbp, tbw, w, h, level, u0, v0), t10 = fetch(st, tbp, tbw, w, h, level, u0 + 1, v0);
+  uint t01 = fetch(st, tbp, tbw, w, h, level, u0, v0 + 1), t11 = fetch(st, tbp, tbw, w, h, level, u0 + 1, v0 + 1);
+  uint o = 0u;
+  for (int sh = 0; sh < 32; sh += 8) {
+    int a0 = int((t00 >> sh) & 0xFFu), a1 = int((t10 >> sh) & 0xFFu), b0 = int((t01 >> sh) & 0xFFu), b1 = int((t11 >> sh) & 0xFFu);
+    int top = a0 * (16 - fu) + a1 * fu, bot = b0 * (16 - fu) + b1 * fu;
+    o |= uint((top * (16 - fv) + bot * fv) >> 8) << sh;
+  }
+  return o;
+}
+
 void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, inout int a) {
   uint tw = min(bits(st.tex0, 26, 4), 10u), th = min(bits(st.tex0, 30, 4), 10u);
   int w = 1 << tw, h = 1 << th;
+  bool fst = (st.flags & FLAG_FST) != 0u;
   float uf, vf;
-  if ((st.flags & FLAG_FST) != 0u) {
+  if (fst) {
     uf = f.u;
     vf = f.v;
   } else {
@@ -112,10 +158,37 @@ void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, ino
     uf = f.s / q * float(w);
     vf = f.t / q * float(h);
   }
-  int u = int(floor(uf)), v = int(floor(vf));
-  u = wrap(u, w, bits(st.clamp_, 0, 2), bits(st.clamp_, 4, 10), bits(st.clamp_, 14, 10));
-  v = wrap(v, h, bits(st.clamp_, 2, 2), bits(st.clamp_, 24, 10), bits(st.clamp_, 34, 10));
-  uint t = texel(st, u & 2047, v & 2047);
+  // Level of detail (TEX1): LOD = K, or (log2(1/|Q|) << L) + K.
+  uint64_t t1 = st.tex1;
+  int mxl = int(min(bits(t1, 2, 3), 6u));
+  float k = float(int(bits(t1, 32, 12) << 20) >> 20) / 16.0;
+  float lod = k;
+  if (bits(t1, 0, 1) == 0u) {
+    float q = fst ? 1.0 : abs(f.q);
+    lod = (q > 0.0 ? -log2(q) : 64.0) * float(1u << bits(t1, 19, 2)) + k;
+  }
+  uint mmin = bits(t1, 6, 3);
+  uint t;
+  if (lod < 0.0) {
+    t = filtered(st, 0, uf, vf, bits(t1, 5, 1) != 0u);
+  } else if (mmin < 2u || mmin > 5u) {
+    t = filtered(st, 0, uf, vf, mmin == 1u);
+  } else {
+    bool lin = mmin >= 4u;
+    lod = min(lod, float(mxl));
+    if (mmin == 2u || mmin == 4u) {
+      int l = min(int(floor(lod + 0.5)), mxl);
+      t = filtered(st, l, ldexp(uf, -l), ldexp(vf, -l), lin);
+    } else {
+      int l = int(floor(lod));
+      int fl = int((lod - float(l)) * 16.0);
+      uint c0 = filtered(st, l, ldexp(uf, -l), ldexp(vf, -l), lin);
+      uint c1 = l < mxl ? filtered(st, l + 1, ldexp(uf, -l - 1), ldexp(vf, -l - 1), lin) : c0;
+      t = 0u;
+      for (int sh = 0; sh < 32; sh += 8)
+        t |= uint((int((c0 >> sh) & 0xFFu) * (16 - fl) + int((c1 >> sh) & 0xFFu) * fl) >> 4) << sh;
+    }
+  }
   int tr = int(t & 0xFFu), tg = int((t >> 8) & 0xFFu), tb = int((t >> 16) & 0xFFu), ta = int(t >> 24);
   bool tcc = bits(st.tex0, 34, 1) != 0u;
   switch (bits(st.tex0, 35, 2)) {
@@ -233,6 +306,11 @@ void shade(State st, Frag f) {
     ivec3 vd = sd == 0u ? cs : sd == 1u ? cd : z3;
     ivec3 o = (((va - vb) * ca) >> 7) + vd;
     r = o.x; g = o.y; b = o.z;
+  }
+  if ((st.flags & FLAG_DTHE) != 0u && fb16) {
+    // DIMX: a 4x4 matrix of signed 3-bit offsets, row y & 3, column x & 3.
+    int d = int(bits(st.dimx, int((y & 3u) * 16u + (x & 3u) * 4u), 3) << 29) >> 29;
+    r += d; g += d; b += d;
   }
   if (bits(st.colclamp, 0, 1) != 0u) {
     r = clamp255(r); g = clamp255(g); b = clamp255(b);

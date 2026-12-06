@@ -30,7 +30,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU1 microprogram compiler (`ballas-recomp --vu1`) | `src/vu/vu_core.h`, `src/recomp/vu_emitter.*` | done |
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
-| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; native resolution only, no dithering yet |
+| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; native resolution only |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
