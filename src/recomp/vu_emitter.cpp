@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <map>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -45,93 +47,407 @@ std::string program_name(const VuProgram& p, size_t index) {
   return b;
 }
 
-// What each pair of a program has to handle at run time (vu::core::kStep*).
-// A compiled program is only entered with no branch pending, no E bit seen
-// and no Q or P in flight (see vu_micro.cpp), so inside it a pending branch
-// or an E bit can only come from the pair that ran just before.
-std::vector<uint32_t> step_features(const VuProgram& p) {
-  namespace core = vu::core;
-  const uint32_t mask = p.micro_size - 1;
-  std::vector<int> at(p.micro_size / 8, -1);
-  for (size_t i = 0; i < p.pairs.size(); ++i) at[(p.pairs[i].pc & mask) >> 3] = int(i);
-  uint32_t common = 0;
-  std::vector<uint32_t> f(p.pairs.size(), 0);
-  auto mark = [&](uint32_t pc, uint32_t bit) {
-    if (const int i = at[(pc & mask) >> 3]; i >= 0) f[size_t(i)] |= bit;
+// ---------------------------------------------------------------------------
+// Static pipeline timing. A compiled program starts with nothing in flight
+// (see vu_micro.cpp), so the emitter can run the pipeline model of
+// vu_core.h itself: for each pair it knows how long the pair stalls, which
+// flag update is visible to it and when Q and P arrive. The generated code
+// keeps only the values: flag snapshots in local variables, Q and P in
+// flight. Where the same pair is reached in different pipeline states it is
+// emitted once per state (a node), and control flow between nodes is goto.
+//
+// When the run leaves what the program covers (a pair it does not hold, a
+// computed jump to an unknown target, too many states), the program writes
+// the pipeline state back into RunState and returns false: the interpreter
+// continues exactly from there.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kDyn = 0xFFFFFFFEu;  // pending JR/JALR, target in jt
+constexpr size_t kMaxStatesPerPair = 16;
+
+// The pipeline at the start of a pair, relative to its issue time before
+// any stall. Flag values live in variables (see StaticProgram::var).
+struct Abs {
+  struct Event {
+    uint8_t rel;
+    int16_t var;
   };
-  for (const VuPair& q : p.pairs) {
-    const core::PairInfo k = core::decode_pair_info(q.lo, q.up);
-    if (k.hz.q_lat || k.hz.waitq) common |= core::kStepQ;
-    if (k.hz.p_lat || k.hz.waitp) common |= core::kStepP;
-    if (k.lower_flags) common |= core::kStepFlags;
-    const uint32_t next = (q.pc + 8) & mask;
-    if (k.ebit) mark(next, core::kStepEnd);
-    if (!core::lower_branches(q.lo, q.up)) continue;
-    mark(next, core::kStepPending);
-    // The pair after the delay slot: the target when the branch is taken.
-    const int d = at[next >> 3];
-    if (d < 0) continue;
-    const VuPair& slot = p.pairs[size_t(d)];
-    const bool slot_end = (slot.up & 0x40000000u) != 0, slot_branch = core::lower_branches(slot.lo, slot.up);
-    if (!slot_end && !slot_branch) continue;
-    const uint32_t bits = (slot_end ? core::kStepEnd : 0) | (slot_branch ? core::kStepPending : 0);
-    const uint32_t op = q.lo >> 25;
-    if (op == 0x24 || op == 0x25) {  // JR, JALR: any pair
-      common |= bits;
-    } else {
-      mark((q.pc + 8 + uint32_t(core::imm11(q.lo) * 8)) & mask, bits);
+  uint8_t rdy[32][4] = {};  // cycles until each VF lane is ready
+  Event ev[8] = {};         // flag events in flight, oldest first
+  uint8_t nev = 0;
+  int16_t vis = 0;  // the variable holding the visible flags
+  bool qb = false, pb = false;
+  uint8_t qrel = 0, prel = 0;
+  uint32_t pend = vu::core::kNoBranch;  // branch taken by the previous pair
+  bool end_next = false;
+
+  void tick(unsigned n) {
+    for (auto& r : rdy)
+      for (uint8_t& l : r) l = uint8_t(l > n ? l - n : 0);
+    for (int i = 0; i < nev; ++i) ev[i].rel = uint8_t(ev[i].rel > n ? ev[i].rel - n : 0);
+    qrel = uint8_t(qrel > n ? qrel - n : 0);
+    prel = uint8_t(prel > n ? prel - n : 0);
+  }
+  void pop_event() {
+    vis = ev[0].var;
+    for (int i = 1; i < nev; ++i) ev[i - 1] = ev[i];
+    --nev;
+  }
+  bool uses(int16_t v) const {
+    if (vis == v) return true;
+    for (int i = 0; i < nev; ++i)
+      if (ev[i].var == v) return true;
+    return false;
+  }
+  std::string key() const {
+    std::string k(reinterpret_cast<const char*>(rdy), sizeof rdy);
+    k += char(nev);
+    for (int i = 0; i < nev; ++i) {
+      k += char(ev[i].rel);
+      k.append(reinterpret_cast<const char*>(&ev[i].var), 2);
+    }
+    k.append(reinterpret_cast<const char*>(&vis), 2);
+    k += char(qb), k += char(qrel), k += char(pb), k += char(prel), k += char(end_next);
+    k.append(reinterpret_cast<const char*>(&pend), 4);
+    return k;
+  }
+};
+
+class StaticProgram {
+ public:
+  StaticProgram(const VuProgram& p, std::ostringstream& o) : p_(p), o_(o), mask_(p.micro_size - 1) {
+    at_.assign(p.micro_size / 8, -1);
+    for (size_t i = 0; i < p.pairs.size(); ++i) at_[(p.pairs[i].pc & mask_) >> 3] = int(i);
+    info_.reserve(p.pairs.size());
+    for (const VuPair& q : p.pairs) info_.push_back(vu::core::decode_pair_info(q.lo, q.up));
+    states_.resize(p.pairs.size());
+    join_.assign(p.pairs.size(), false);
+    for (const VuPair& q : p.pairs) {
+      if (!vu::core::lower_branches(q.lo, q.up)) continue;
+      const uint32_t op = q.lo >> 25;
+      if (op == 0x21 || op == 0x25) add_return(q.pc);
+      if (op == 0x24 || op == 0x25) continue;
+      if (const int t = index_of(q.pc + 8 + uint32_t(vu::core::imm11(q.lo) * 8)); t >= 0) join_[size_t(t)] = true;
     }
   }
-  for (uint32_t& x : f) x |= common;
-  return f;
-}
 
-// The body of one program: a dispatch on the pc, with each pair falling
-// through to the next one in memory when the run continues there.
-void emit_program(std::ostringstream& o, const VuProgram& p, const std::string& name) {
-  const uint32_t mask = p.micro_size - 1;
-  const std::vector<uint32_t> features = step_features(p);
-  // Validation data: runs of consecutive pairs.
+  // Writes the function body (after its opening brace).
+  void emit() {
+    const int first = node(index_of(p_.entry), Abs{});
+    todo_.push_back(first);
+    std::ostringstream body;
+    while (!todo_.empty()) {
+      int id = todo_.back();
+      todo_.pop_back();
+      while (id >= 0 && !emitted_[size_t(id)]) {
+        emitted_[size_t(id)] = true;
+        body << " L" << id << ":\n";
+        id = emit_node(body, id);
+      }
+    }
+    o_ << "  uint64_t np = s.pairs, cyc = 0;\n";
+    o_ << "  const uint64_t t0 = s.pipe.time();\n";
+    o_ << "  Flags v = s.pipe.visible(), fd;\n";
+    for (int i : snap_used_) o_ << "  Flags f" << i << ";\n";
+    for (int j = 0; j < xs_; ++j) o_ << "  Flags x" << j << ";\n";
+    o_ << "  float qn = 0, pn = 0;\n";
+    o_ << "  uint32_t jt = 0;\n";
+    o_ << "  Branch br;\n";
+    o_ << "  (void)fd, (void)qn, (void)pn, (void)jt, (void)br, (void)t0, (void)cyc;\n";
+    o_ << body.str();
+  }
+
+  size_t nodes() const { return nodes_.size(); }
+  size_t overflows() const { return overflows_; }
+
+ private:
+  struct Node {
+    int pair;
+    Abs s;
+  };
+
+  int index_of(uint32_t pc) const { return at_[(pc & mask_) >> 3]; }
+
+  void add_return(uint32_t pc) {
+    const int r = index_of(pc + 16);
+    if (r < 0) return;
+    join_[size_t(r)] = true;
+    if (std::find(returns_.begin(), returns_.end(), r) == returns_.end()) returns_.push_back(r);
+  }
+
+  // The node for a pair in a state; -1 when the pair has too many.
+  int node(int pair, const Abs& s) {
+    auto& m = states_[size_t(pair)];
+    const std::string k = s.key();
+    if (auto it = m.find(k); it != m.end()) return it->second;
+    if (m.size() >= kMaxStatesPerPair) {
+      ++overflows_;
+      return -1;
+    }
+    const int id = int(nodes_.size());
+    nodes_.push_back({pair, s});
+    emitted_.push_back(false);
+    m.emplace(k, id);
+    return id;
+  }
+
+  // Flag variables: v (the visible flags at entry, and wherever paths
+  // join), f<i> (the event of pair i), x<j> (events copied aside).
+  std::string var(int v) const {
+    if (v == 0) return "v";
+    if (v <= int(p_.pairs.size())) return "f" + std::to_string(v - 1);
+    return "x" + std::to_string(v - 1 - int(p_.pairs.size()));
+  }
+  int16_t xvar(int j) {
+    xs_ = std::max(xs_, j + 1);
+    return int16_t(1 + p_.pairs.size() + size_t(j));
+  }
+
+  // Moves the flag values into the canonical variables (v, then x0, x1...
+  // for the events in order), so that paths joining here agree.
+  void canonicalize(std::ostringstream& o, Abs& s) {
+    std::string load, store;
+    int n = 0;
+    if (s.vis != 0) {
+      load += "const Flags t" + std::to_string(n) + " = " + var(s.vis) + "; ";
+      store += "v = t" + std::to_string(n) + "; ";
+      ++n;
+      s.vis = 0;
+    }
+    for (int i = 0; i < s.nev; ++i) {
+      const int16_t want = xvar(i);
+      if (s.ev[i].var == want) continue;
+      load += "const Flags t" + std::to_string(n) + " = " + var(s.ev[i].var) + "; ";
+      store += var(want) + " = t" + std::to_string(n) + "; ";
+      ++n;
+      s.ev[i].var = want;
+    }
+    if (n) o << "  { " << load << store << "}\n";
+  }
+
+  // Leaves the program: the interpreter continues from this state.
+  void exit(std::ostringstream& o, const std::string& pc, const std::string& pend, const Abs& s) {
+    o << "  {\n";
+    o << "    s.pc = " << pc << ";\n";
+    o << "    s.pending.target = " << pend << ";\n";
+    o << "    s.end_next = " << (s.end_next ? "true" : "false") << ";\n";
+    o << "    s.pairs = np;\n";
+    o << "    const uint64_t t = t0 + cyc;\n";
+    o << "    s.pipe.handover(t, " << var(s.vis) << ");\n";
+    for (int r = 1; r < 32; ++r)
+      for (int rel = 1; rel <= 4; ++rel) {
+        uint32_t lanes = 0;
+        for (int l = 0; l < 4; ++l)
+          if (s.rdy[r][l] == rel) lanes |= 1u << l;
+        if (lanes) o << "    s.pipe.handover_ready(" << r << ", " << lanes << ", t + " << rel << ");\n";
+      }
+    for (int i = 0; i < s.nev; ++i)
+      o << "    s.pipe.handover_event(t + " << int(s.ev[i].rel) << ", " << var(s.ev[i].var) << ");\n";
+    if (s.qb) o << "    s.pipe.handover_q(qn, t + " << int(s.qrel) << ");\n";
+    if (s.pb) o << "    s.pipe.handover_p(pn, t + " << int(s.prel) << ");\n";
+    o << "    return false;\n";
+    o << "  }\n";
+  }
+
+  std::string pend_expr(uint32_t pend) const {
+    if (pend == vu::core::kNoBranch) return "kNoBranch";
+    if (pend == kDyn) return "jt";
+    return hex(pend);
+  }
+
+  // Goes to pair pc in state s. Returns the node to emit next in place of a
+  // goto, or -1.
+  int edge(std::ostringstream& o, uint32_t pc, Abs s, uint32_t from_pc, bool may_fall) {
+    pc &= mask_;
+    const int pair = index_of(pc);
+    if (pair < 0) {
+      exit(o, hex(pc), pend_expr(s.pend), s);
+      return -1;
+    }
+    if (join_[size_t(pair)]) canonicalize(o, s);
+    const int id = node(pair, s);
+    if (id < 0) {
+      exit(o, hex(pc), pend_expr(s.pend), s);
+      return -1;
+    }
+    if (pc <= from_pc) {
+      o << "  if (np >= kMaxPairs)\n";
+      exit(o, hex(pc), pend_expr(s.pend), s);
+    }
+    if (may_fall && !emitted_[size_t(id)]) return id;
+    o << "  goto L" << id << ";\n";
+    if (!emitted_[size_t(id)]) todo_.push_back(id);
+    return -1;
+  }
+
+  // Goes to the target of a JR/JALR (in jt): the return points of the
+  // program's BAL and JALR, or out.
+  void dyn_edge(std::ostringstream& o, const Abs& s, uint32_t from_pc) {
+    if (!returns_.empty()) {
+      o << "  switch (jt & " << hex(mask_) << ") {\n";
+      for (int r : returns_) {
+        o << "  case " << hex(p_.pairs[size_t(r)].pc) << ": {\n";
+        edge(o, p_.pairs[size_t(r)].pc, s, from_pc, false);
+        o << "  }\n";
+      }
+      o << "  default: break;\n";
+      o << "  }\n";
+    }
+    exit(o, "jt & " + hex(mask_), pend_expr(s.pend), s);
+  }
+
+  // Emits one node; returns the node that follows in place of a goto.
+  int emit_node(std::ostringstream& o, int id) {
+    namespace core = vu::core;
+    const Node n = nodes_[size_t(id)];
+    const VuPair& q = p_.pairs[size_t(n.pair)];
+    const core::PairInfo& k = info_[size_t(n.pair)];
+    const core::Hazards& h = k.hz;
+    Abs s = n.s;
+
+    // Issue: stall for the inputs, then retire what is done (Pipeline::issue).
+    unsigned need = 0;
+    for (int i = 0; i < h.nreads; ++i)
+      for (int l = 0; l < 4; ++l)
+        if ((h.reads[i].lanes >> l) & 1) need = std::max<unsigned>(need, s.rdy[h.reads[i].reg][l]);
+    if ((h.waitq || h.q_lat) && s.qb) need = std::max<unsigned>(need, s.qrel);
+    if ((h.waitp || h.p_lat) && s.pb) need = std::max<unsigned>(need, s.prel);
+    s.tick(need);
+    if (s.qb && s.qrel == 0) o << "  c.vq = qn;\n", s.qb = false;
+    if (s.pb && s.prel == 0) o << "  c.vp = pn;\n", s.pb = false;
+    while (s.nev && s.ev[0].rel == 0) s.pop_event();
+
+    // The upper instruction's flag event (Pipeline::upper_done), in the
+    // pair's own variable. An older event of the same pair still in use
+    // moves aside first.
+    std::string snap = "fd";
+    if (h.fmac) {
+      if (s.nev == 8) s.pop_event();
+      const int16_t mine = int16_t(1 + n.pair);
+      if (s.vis == mine) {
+        o << "  v = " << var(mine) << ";\n";
+        s.vis = 0;
+      }
+      for (int i = 0; i < s.nev; ++i)
+        if (s.ev[i].var == mine) {
+          int j = 0;
+          while (s.uses(xvar(j))) ++j;
+          o << "  " << var(xvar(j)) << " = " << var(mine) << ";\n";
+          s.ev[i].var = xvar(j);
+        }
+      snap = var(mine);
+      snap_used_.insert(n.pair);
+      s.ev[s.nev++] = {4, mine};
+      if (h.wreg)
+        for (int l = 0; l < 4; ++l)
+          if ((h.wlanes >> l) & 1) s.rdy[h.wreg][l] = 4;
+    }
+
+    const bool branches = core::lower_branches(q.lo, q.up);
+    if (branches) o << "  br = {};\n";
+    std::string overwrite = "NoOverwrite{}";
+    if (k.lower_flags && s.nev) {
+      overwrite = "[&](uint32_t st, uint32_t cl) {";
+      for (int i = 0; i < s.nev; ++i) {
+        const std::string e = var(s.ev[i].var);
+        overwrite += " " + e + ".status = st, " + e + ".clip = cl;";
+      }
+      overwrite += " }";
+    }
+    const std::string up_fn = k.upper_nop ? "nullptr" : op_ref(k.up_m);
+    const std::string lo_fn = (!k.lower_nop && k.lower_macro) ? op_ref(k.lo_m) : "nullptr";
+    o << "  pair<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", " << lo_fn
+      << ">(c, u, br, " << snap << ", " << var(s.vis) << ", qn, pn, " << overwrite << ");\n";
+    if (h.q_lat) s.qb = true, s.qrel = h.q_lat;
+    if (h.p_lat) s.pb = true, s.prel = h.p_lat;
+    if (h.lower_wreg && h.lower_wreg != h.wreg)
+      for (uint8_t& l : s.rdy[h.lower_wreg]) l = 0;
+    o << "  ++np, cyc += " << need + 1 << ";\n";
+    s.tick(1);
+
+    // Control flow, as advance() in vu_core.h.
+    if (n.s.end_next) {
+      if (s.qb) o << "  c.vq = qn;\n";
+      if (s.pb) o << "  c.vp = pn;\n";
+      o << "  s.pc = " << hex(q.pc) << ";\n";
+      o << "  s.pairs = np;\n";
+      o << "  return true;\n";
+      return -1;
+    }
+    if (k.ebit) s.end_next = true;
+    const uint32_t base = n.s.pend;
+    s.pend = core::kNoBranch;
+    const uint32_t op = q.lo >> 25;
+    const bool dyn = branches && (op == 0x24 || op == 0x25);
+    const uint32_t target = (q.pc + 8 + uint32_t(core::imm11(q.lo) * 8)) & mask_;
+    auto go = [&](const Abs& st, bool may_fall) -> int {
+      if (base == kDyn) {
+        dyn_edge(o, st, q.pc);
+        return -1;
+      }
+      return edge(o, base == core::kNoBranch ? q.pc + 8 : base, st, q.pc, may_fall);
+    };
+    if (!branches) return go(s, true);
+    if (dyn) {
+      if (base == kDyn) {  // a jump in the delay slot of a jump
+        exit(o, "jt & " + hex(mask_), "br.target", s);
+        return -1;
+      }
+      o << "  jt = br.target;\n";
+      s.pend = kDyn;
+      return go(s, true);
+    }
+    Abs taken = s;
+    taken.pend = target;
+    if (op == 0x20 || op == 0x21) return go(taken, true);
+    o << "  if (br.taken()) {\n";
+    go(taken, false);
+    o << "  }\n";
+    return go(s, true);
+  }
+
+  const VuProgram& p_;
+  std::ostringstream& o_;
+  const uint32_t mask_;
+  std::vector<int> at_;
+  std::vector<vu::core::PairInfo> info_;
+  std::vector<std::map<std::string, int>> states_;
+  std::vector<bool> join_;
+  std::vector<int> returns_;
+  std::vector<Node> nodes_;
+  std::vector<bool> emitted_;
+  std::vector<int> todo_;
+  std::set<int> snap_used_;
+  int xs_ = 0;
+  size_t overflows_ = 0;
+};
+
+struct ProgramStats {
+  size_t pairs = 0, nodes = 0, overflows = 0;
+};
+
+// One program: its words (to check that micro memory still holds them) and
+// a function that runs it from its entry point.
+void emit_program(std::ostringstream& o, const VuProgram& p, const std::string& name, ProgramStats& stats) {
   o << "const uint32_t " << name << "_words[] = {\n";
   for (const VuPair& q : p.pairs) o << "  " << hex(q.lo, 8) << ", " << hex(q.up, 8) << ",\n";
   o << "};\n";
   o << "const CompiledSpan " << name << "_spans[] = {\n";
-  size_t nspans = 0;
   for (size_t i = 0; i < p.pairs.size();) {
     size_t j = i + 1;
     while (j < p.pairs.size() && p.pairs[j].pc == p.pairs[j - 1].pc + 8) ++j;
     o << "  {" << hex(p.pairs[i].pc) << ", " << (j - i) * 2 << ", " << name << "_words + " << i * 2 << "},\n";
-    ++nspans;
     i = j;
   }
   o << "};\n";
 
   o << "bool " << name << "(Context& c, const VuUnit& u, RunState& s) {\n";
-  o << "  for (;;) {\n";
-  o << "    switch (s.pc) {\n";
-  for (size_t i = 0; i < p.pairs.size(); ++i) {
-    const VuPair& q = p.pairs[i];
-    const vu::core::PairInfo k = vu::core::decode_pair_info(q.lo, q.up);
-    const std::string up_fn = k.upper_nop ? "nullptr" : op_ref(k.up_m);
-    const std::string lo_fn = (!k.lower_nop && k.lower_macro) ? op_ref(k.lo_m) : "nullptr";
-    o << "      case " << hex(q.pc) << ":\n";
-    o << "        if (step<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", "
-      << lo_fn << ", " << hex(features[i]) << ">(c, u, s, " << hex(mask) << ")) return true;\n";
-    const uint32_t next = (q.pc + 8) & mask;
-    if (i + 1 < p.pairs.size() && p.pairs[i + 1].pc == next) {
-      o << "        if (s.pc != " << hex(next) << ") break;\n";
-      o << "        [[fallthrough]];\n";
-    } else {
-      o << "        break;\n";
-    }
-  }
-  o << "      default:\n";
-  o << "        return false;\n";
-  o << "    }\n";
-  o << "    if (s.pairs >= kMaxPairs) return false;\n";
-  o << "  }\n";
+  StaticProgram sp(p, o);
+  sp.emit();
   o << "}\n\n";
-  (void)nspans;
+  stats.pairs += p.pairs.size();
+  stats.nodes += sp.nodes();
+  stats.overflows += sp.overflows();
 }
 
 size_t span_count(const VuProgram& p) {
@@ -190,6 +506,7 @@ std::vector<OutputFile> emit_vu(std::vector<VuProgram> programs, const std::stri
 
   std::vector<OutputFile> files;
   std::vector<std::string> file_fns;
+  ProgramStats stats;
   for (size_t first = 0; first < programs.size(); first += per_file) {
     const size_t last = std::min(programs.size(), first + per_file);
     char fname[64];
@@ -201,7 +518,7 @@ std::vector<OutputFile> emit_vu(std::vector<VuProgram> programs, const std::stri
     o << "using namespace ballas;\n";
     o << "using namespace ballas::vu;\n";
     o << "using namespace ballas::vu::core;\n\n";
-    for (size_t i = first; i < last; ++i) emit_program(o, programs[i], program_name(programs[i], i));
+    for (size_t i = first; i < last; ++i) emit_program(o, programs[i], program_name(programs[i], i), stats);
     o << "const CompiledProgram kPrograms[] = {\n";
     for (size_t i = first; i < last; ++i) {
       const std::string n = program_name(programs[i], i);
@@ -220,6 +537,8 @@ std::vector<OutputFile> emit_vu(std::vector<VuProgram> programs, const std::stri
     file_fns.push_back(fname);
   }
 
+  std::fprintf(stderr, "vu: %zu pairs as %zu nodes, %zu states over the limit\n", stats.pairs, stats.nodes,
+               stats.overflows);
   std::ostringstream m;
   m << "// Generated by ballas-recomp --vu1. Do not commit.\n";
   m << "#include <cstddef>\n\n";

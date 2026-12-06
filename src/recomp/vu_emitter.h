@@ -2,9 +2,10 @@
 //
 // C++ generator for VU microprograms. Input: the regions the runtime captured
 // with --vu-capture (one entry point and the instruction pairs it reaches).
-// Output: one function per region that runs those pairs through the shared
-// step in vu/vu_core.h with constant instruction words, and a registration
-// function, void <prefix>_register(), that hands them to the runtime.
+// Output: one function per region that runs those pairs through vu::core::pair
+// with constant instruction words, with the pipeline timing worked out at
+// compile time, and a registration function, void <prefix>_register(), that
+// hands them to the runtime.
 //
 // The captured programs come from the game: the output must never be
 // committed or redistributed. ballas-recomp writes it under the build

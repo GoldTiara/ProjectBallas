@@ -376,15 +376,15 @@ uint64_t run(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_pc, bool
   for (;;) {
     if (entry) {
       entry = false;
-      // Compiled pairs leave out what cannot happen inside their program
-      // (core::kStep*): a branch pending or an E bit seen before it was
-      // entered, or Q or P still in flight.
-      const bool clean = !s.pending.taken() && !s.end_next && s.pipe.qp_idle();
+      // Compiled programs time the pipeline themselves from a known state:
+      // no branch pending, no E bit seen, and nothing in flight.
+      const bool clean = !s.pending.taken() && !s.end_next && s.pipe.quiet();
       const CompiledProgram* prog = use_compiled && clean ? find_compiled(u, s.pc) : nullptr;
       if (prog) {
         ++reg.entries;
         if (prog->run(c, u, s)) break;
-        // It left the pairs it covers, which only a computed jump does.
+        // It left the pairs and pipeline states it covers: the interpreter
+        // continues from the state it handed back.
         entry = true;
         pending_dyn = true;
         if (s.pairs >= kMaxPairs) break;

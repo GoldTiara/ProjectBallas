@@ -411,24 +411,11 @@ struct Flags {
   uint32_t mac, status, clip;
 };
 
-// What a compiled pair has to handle, known from its program (see the
-// emitter). The interpreter handles everything.
-inline constexpr uint32_t kStepPending = 1u << 0;  // the previous pair may have branched
-inline constexpr uint32_t kStepEnd = 1u << 1;      // the previous pair may have had the E bit
-inline constexpr uint32_t kStepQ = 1u << 2;        // the program computes Q (DIV, SQRT, RSQRT)
-inline constexpr uint32_t kStepP = 1u << 3;        // the program computes P (EFU)
-inline constexpr uint32_t kStepFlags = 1u << 4;    // the program reads or writes MAC, status or clip flags directly
-inline constexpr uint32_t kStepAll = 0x1Fu;
-
 class Pipeline {
  public:
   explicit Pipeline(const Context& c) : visible_{c.vmac, c.vstatus, c.vclip} {}
 
   // Issues a pair: stalls for its inputs, then retires what is done by then.
-  // F (kStep*) leaves out what the program cannot need: Q or P in flight
-  // (none, without the instructions that compute them), and retiring flag
-  // events, which nothing reads before the next pair that does retire them.
-  template <uint32_t F = kStepAll>
   BALLAS_VU_INLINE void issue(Context& c, const Hazards& h) {
     uint64_t need = t_;
     for (int i = 0; i < h.nreads; ++i) {
@@ -436,25 +423,43 @@ class Pipeline {
       for (int l = 0; l < 4; ++l)
         if ((h.reads[i].lanes >> l) & 1) need = std::max(need, r[l]);
     }
-    if constexpr ((F & kStepQ) != 0)
-      if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
-    if constexpr ((F & kStepP) != 0)
-      if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
+    if ((h.waitq || h.q_lat) && q_busy_) need = std::max(need, q_at_);
+    if ((h.waitp || h.p_lat) && p_busy_) need = std::max(need, p_at_);
     t_ = need;
-    if constexpr ((F & kStepQ) != 0)
-      if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
-    if constexpr ((F & kStepP) != 0)
-      if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
-    if constexpr ((F & kStepFlags) != 0)
-      while (n_ && events_[head_].at <= t_) {
-        visible_ = events_[head_].flags;
-        head_ = (head_ + 1) & 7;
-        --n_;
-      }
+    if (q_busy_ && t_ >= q_at_) c.vq = q_next_, q_busy_ = false;
+    if (p_busy_ && t_ >= p_at_) c.vp = p_next_, p_busy_ = false;
+    retire();
   }
 
   // No Q or P result in flight.
   bool qp_idle() const { return !q_busy_ && !p_busy_; }
+
+  // Nothing in flight: every VF result, flag update, Q and P is visible. A
+  // compiled program starts from this state and times itself from there.
+  bool quiet() {
+    retire();
+    return t_ >= quiet_at_ && n_ == 0 && qp_idle();
+  }
+  uint64_t time() const { return t_; }
+
+  // A compiled program hands its state back (see vu_emitter.cpp): the time,
+  // the visible flags, then what it still has in flight.
+  void handover(uint64_t t, const Flags& visible) {
+    t_ = t;
+    visible_ = visible;
+    head_ = n_ = 0;
+  }
+  void handover_ready(uint32_t reg, uint32_t lanes, uint64_t at) {
+    for (int l = 0; l < 4; ++l)
+      if ((lanes >> l) & 1) ready_[reg][l] = at;
+    quiet_at_ = std::max(quiet_at_, at);
+  }
+  void handover_event(uint64_t at, const Flags& flags) {
+    events_[n_++] = {at, flags};
+    quiet_at_ = std::max(quiet_at_, at);
+  }
+  void handover_q(float next, uint64_t at) { q_next_ = next, q_at_ = at, q_busy_ = true; }
+  void handover_p(float next, uint64_t at) { p_next_ = next, p_at_ = at, p_busy_ = true; }
 
   // After the upper instruction ran: its flags and result arrive later.
   void upper_done(const Context& c, const Hazards& h) {
@@ -466,6 +471,7 @@ class Pipeline {
     }
     events_[(head_ + n_) & 7] = {t_ + 4, {c.vmac, c.vstatus, c.vclip}};
     ++n_;
+    quiet_at_ = t_ + 4;
     if (h.wreg)
       for (int l = 0; l < 4; ++l)
         if ((h.wlanes >> l) & 1) ready_[h.wreg][l] = t_ + 4;
@@ -504,11 +510,20 @@ class Pipeline {
   }
 
  private:
+  void retire() {
+    while (n_ && events_[head_].at <= t_) {
+      visible_ = events_[head_].flags;
+      head_ = (head_ + 1) & 7;
+      --n_;
+    }
+  }
+
   struct Event {
     uint64_t at;
     Flags flags;
   };
   uint64_t t_ = 0;
+  uint64_t quiet_at_ = 0;  // no VF result or flag update in flight after this
   uint64_t ready_[32][4] = {};
   Flags visible_;
   Event events_[8] = {};
@@ -654,18 +669,12 @@ struct RunState {
 
 // Moves to the next pair. Returns true when the pair just run ended the
 // program (s.pc then still names it).
-template <uint32_t F = kStepAll>
 BALLAS_VU_INLINE bool advance(RunState& s, bool ebit, Branch br, uint32_t mask) {
-  if constexpr ((F & kStepEnd) != 0)
-    if (s.end_next) return true;
+  if (s.end_next) return true;
   if (ebit) s.end_next = true;
-  if constexpr ((F & kStepPending) != 0) {
-    if (s.pending.taken()) {
-      s.pc = s.pending.target & mask;
-      s.pending = {};
-    } else {
-      s.pc = (s.pc + 8) & mask;
-    }
+  if (s.pending.taken()) {
+    s.pc = s.pending.target & mask;
+    s.pending = {};
   } else {
     s.pc = (s.pc + 8) & mask;
   }
@@ -685,18 +694,27 @@ constexpr bool lower_branches(uint32_t lo_w, uint32_t up_w) {
   }
 }
 
-// One instruction pair with constant words, for compiled programs. UpFn and
-// LoFn are the COP2 semantics of the upper instruction and of a macro-group
-// lower instruction (nullptr where unused). Mirrors the interpreter's step in
-// vu_micro.cpp.
-// Flattened: everything it calls (the semantics, the pipeline model) is
-// inlined, so the constant words fold through all of it.
-template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, uint32_t F = kStepAll>
-[[gnu::flatten]] BALLAS_VU_INLINE bool step(Context& c, const VuUnit& u, RunState& s, uint32_t mask) {
-  static constexpr PairInfo k = decode_pair_info(LO, UP);
-  ++s.pairs;
-  s.pipe.template issue<F>(c, k.hz);
+// One instruction pair with constant words, for compiled programs, which
+// time the pipeline themselves (see vu_emitter.cpp): what the program knows
+// statically stays out of here. UpFn and LoFn are the COP2 semantics of the
+// upper instruction and of a macro-group lower instruction (nullptr where
+// unused). Mirrors the interpreter's step in vu_micro.cpp.
+//   snap: receives the flags of an FMAC upper instruction (its event)
+//   vis: the flags a flag-reading lower instruction sees
+//   qn, pn: receive Q or P computed by the lower instruction, which appear
+//     later; c.vq and c.vp keep their old values until then
+//   overwrite(status, clip): FSSET, FCSET or a divide changed the flags; vis
+//     is already updated, overwrite updates the flag events still in flight
+// Flattened: everything it calls is inlined, so the constant words fold
+// through all of it.
+struct NoOverwrite {
+  void operator()(uint32_t, uint32_t) const {}
+};
 
+template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, typename Overwrite>
+[[gnu::flatten]] BALLAS_VU_INLINE void pair(Context& c, const VuUnit& u, Branch& br, Flags& snap, Flags& vis,
+                                            float& qn, float& pn, Overwrite overwrite) {
+  static constexpr PairInfo k = decode_pair_info(LO, UP);
   Reg128 before{}, after{};
   if constexpr (k.keep_ud) before = c.vf[k.ud];
   if constexpr (k.scratch != 0) {
@@ -710,25 +728,42 @@ template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, uint32_t 
   }
   c.vf[0] = Reg128{};
   c.vf[0].f[3] = 1.0f;
+  if constexpr (k.hz.fmac) snap = {c.vmac, c.vstatus, c.vclip};
   if constexpr (k.keep_ud) after = c.vf[k.ud];
-  s.pipe.upper_done(c, k.hz);
 
-  Branch br;
   if constexpr (k.ibit) {
     const uint32_t imm = LO;
     std::memcpy(&c.vi_reg, &imm, 4);
   } else if constexpr (!k.lower_nop) {
     if constexpr (k.keep_ud) c.vf[k.ud] = before;
-    run_lower(c, s.pipe, k.hz, k.lower_flags, [&] {
+    const float q_before = c.vq, p_before = c.vp;
+    auto run_it = [&] {
       if constexpr (k.lower_macro)
         LoFn(c, k.lo_m, PC);
       else
         lower(c, u, LO, PC, br);
-    });
+    };
+    if constexpr (k.lower_flags) {
+      const Flags latest{c.vmac, c.vstatus, c.vclip};
+      c.vmac = vis.mac;
+      c.vstatus = vis.status;
+      c.vclip = vis.clip;
+      run_it();
+      const Flags written{c.vmac, c.vstatus, c.vclip};
+      c.vmac = latest.mac;
+      c.vstatus = written.status != vis.status ? written.status : latest.status;
+      c.vclip = written.clip != vis.clip ? written.clip : latest.clip;
+      if (c.vstatus != latest.status || c.vclip != latest.clip) {
+        vis.status = c.vstatus, vis.clip = c.vclip;
+        overwrite(c.vstatus, c.vclip);
+      }
+    } else {
+      run_it();
+    }
+    if constexpr (k.hz.q_lat != 0) qn = c.vq, c.vq = q_before;
+    if constexpr (k.hz.p_lat != 0) pn = c.vp, c.vp = p_before;
     if constexpr (k.keep_ud) c.vf[k.ud] = after;
     c.vi[0] = 0;
   }
-  s.pipe.next();
-  return advance<F>(s, k.ebit, br, mask);
 }
 }  // namespace ballas::vu::core
