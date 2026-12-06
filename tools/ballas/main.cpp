@@ -2,11 +2,15 @@
 //
 // ballas: runs the game from the user's own disc image.
 //
-//   ballas <game.iso> [--trace-syscalls] [--trace-sif]
+//   ballas [game.iso] [options]
+//
+// Settings (ISO location, video, audio, fixes, mods) come from the settings
+// file (see docs/MODS.md); command-line options override them for one run.
 //
 // Phase 2 (minimal runtime): the main executable is loaded into emulated
 // RDRAM and started under the HLE kernel. Code runs through the recompiled
 // functions when the build includes them, otherwise through the interpreter.
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -19,6 +23,8 @@
 
 #include "common/pad_script.h"
 #include "common/versions.h"
+#include "config/fixes.h"
+#include "config/settings.h"
 #include "ee/kernel.h"
 #include "gs/vulkan/gs_vulkan.h"
 #include "host/audio_out.h"
@@ -28,6 +34,7 @@
 #include "game/patches.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
+#include "mods/mods.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
 #include "vu/vu_micro.h"
@@ -69,12 +76,51 @@ void dump_state(int) {
 }  // namespace
 
 constexpr const char* kUsage =
-    "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
+    "usage: ballas [game.iso] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
+    "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
     "              [--gs vulkan|software] [--ps2-colour] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
 
+namespace {
+
+void list_fixes(const config::Settings& settings) {
+  for (const config::FixInfo& f : config::fixes())
+    std::printf("%-16s %-3s  %-11s  %s\n    %s\n", std::string(f.id).c_str(), settings.fix(f.id) ? "on" : "off",
+                std::string(config::fix_kind_name(f.kind)).c_str(), std::string(f.title).c_str(),
+                std::string(f.description).c_str());
+}
+
+void list_mods(const std::string& dir, const mods::Scan& scan, const config::Settings& settings) {
+  std::printf("mods folder: %s\n", dir.c_str());
+  for (const mods::Manifest& m : scan.mods) {
+    const bool on = std::find(settings.mods.begin(), settings.mods.end(), m.id) != settings.mods.end();
+    std::printf("  %-24s %-3s  %s %s%s%s\n", m.id.c_str(), on ? "on" : "off", m.name.c_str(), m.version.c_str(),
+                m.author.empty() ? "" : " by ", m.author.c_str());
+  }
+  for (const std::string& e : scan.errors) std::printf("  (skipped) %s\n", e.c_str());
+  if (scan.mods.empty() && scan.errors.empty()) std::printf("  no mods installed\n");
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+  // Settings file first: the command line overrides it.
+  std::string settings_path = config::default_settings_path();
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::strcmp(argv[i], "--config") == 0) settings_path = argv[i + 1];
+  config::Settings settings;
+  {
+    config::Ini ini;
+    std::string serr;
+    if (!config::load_settings(settings_path, settings, ini, &serr)) {
+      std::fprintf(stderr, "error: %s\n", serr.c_str());
+      return 2;
+    }
+  }
+  std::string mods_dir = config::default_mods_dir();
+  bool want_list_fixes = false, want_list_mods = false;
+
   std::string iso;
   bool trace = false, trace_sif = false;
   std::string frame_dir;
@@ -84,20 +130,31 @@ int main(int argc, char** argv) {
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
   bool no_audio = false;
-  bool ps2_colour = false;
   std::string audio_wav;
-  std::string gs_renderer = "vulkan";
-  game::PatchOptions patches;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace-syscalls") trace = true;
     else if (a == "--trace-sif") trace_sif = true;
-    else if (a == "--play-movies") patches.skip_movies = false;
+    else if (a == "--play-movies") settings.set_fix(config::fix_id::kSkipMovies, false);
     else if (a == "--headless") headless = true;
     else if (a == "--no-audio") no_audio = true;
-    else if (a == "--ps2-colour") ps2_colour = true;
+    else if (a == "--ps2-colour") settings.set_fix(config::fix_id::kFullColour, false);
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
-    else if (a == "--gs" && i + 1 < argc) gs_renderer = argv[++i];
+    else if (a == "--gs" && i + 1 < argc) settings.renderer = argv[++i];
+    else if (a == "--config" && i + 1 < argc) ++i;  // read above
+    else if (a == "--fix" && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      const size_t eq = spec.find('=');
+      const std::string id = spec.substr(0, eq), val = eq == std::string::npos ? "on" : spec.substr(eq + 1);
+      if (!config::find_fix(id) || (val != "on" && val != "off")) {
+        std::fprintf(stderr, "error: --fix %s: expected <id>=on|off with an id from --list-fixes\n", spec.c_str());
+        return 2;
+      }
+      settings.set_fix(id, val == "on");
+    }
+    else if (a == "--list-fixes") want_list_fixes = true;
+    else if (a == "--mods-dir" && i + 1 < argc) mods_dir = argv[++i];
+    else if (a == "--list-mods") want_list_mods = true;
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
     else if (a == "--pad-script" && i + 1 < argc) pad_script_text = argv[++i];
@@ -113,10 +170,20 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (want_list_fixes || want_list_mods) {
+    if (want_list_fixes) list_fixes(settings);
+    if (want_list_mods) list_mods(mods_dir, mods::scan(mods_dir), settings);
+    return 0;
+  }
+  if (iso.empty()) iso = settings.iso_path;
   if (iso.empty()) {
     std::fputs(kUsage, stderr);
+    std::fprintf(stderr, "No disc image given, and none set in %s ([game] iso).\n", settings_path.c_str());
     return 2;
   }
+  if (!settings.audio) no_audio = true;
+  game::PatchOptions patches;
+  patches.skip_movies = settings.fix(config::fix_id::kSkipMovies);
 
   PadScript pad_script;
   {
@@ -138,6 +205,15 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "warning: unknown executable version (sha1 %s): game patches disabled\n", disc.elf_sha1.c_str());
     patches = {};
     patches.skip_movies = false;
+  }
+  // Community mods: only checked and reported for now; nothing is loaded yet.
+  if (!settings.mods.empty()) {
+    const mods::Scan found = mods::scan(mods_dir);
+    const mods::Plan plan = mods::plan(found, settings.mods, ver ? ver->serial : std::string_view{});
+    for (const mods::Manifest* m : plan.load)
+      std::fprintf(stderr, "[mods] %s %s (not applied yet: there is no mod loader in this build)\n", m->id.c_str(),
+                   m->version.c_str());
+    for (const std::string& p : plan.problems) std::fprintf(stderr, "[mods] left out: %s\n", p.c_str());
   }
 
   // Emulated memory.
@@ -174,7 +250,7 @@ int main(int argc, char** argv) {
   bool display_open = false;
   if (!headless) {
     std::string derr;
-    display_open = display.open("ProjectBallas", 1280, 960, &derr);
+    display_open = display.open("ProjectBallas", settings.window_width, settings.window_height, &derr);
     if (display_open) {
       kernel.set_frame_sink([&display](const uint32_t* rgba, int w, int h) { return display.present(rgba, w, h); }, 2);
     } else {
@@ -255,13 +331,13 @@ int main(int argc, char** argv) {
   });
   // GS renderer: compute shaders on the GPU, or the software reference.
   std::unique_ptr<gs::VulkanBackend> gs_gpu;
-  if (gs_renderer == "vulkan") {
+  if (settings.renderer == "vulkan") {
     std::string gerr;
     gs_gpu = gs::VulkanBackend::create(&gerr);
     if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
   }
-  kernel.gs().set_full_colour(!ps2_colour);
+  kernel.gs().set_full_colour(settings.fix(config::fix_id::kFullColour));
 
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
                            audio_open || wav ? &mixer : nullptr);

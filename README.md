@@ -34,6 +34,8 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
+| Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
+| Launcher (pick the ISO, settings, fixes, mods) | | not started (toolkit being chosen) |
 | Video playback (IPU) | | not started (intro movies are skipped) |
 | Saves (memory cards) | | not started |
 
@@ -75,6 +77,12 @@ Other commands:
 ./build/ballas path/to/game.iso
 ```
 
+The ISO can also be set once in the settings file
+(`~/.config/projectballas/settings.ini`, `[game] iso = ...`), together with
+video, audio, the fixes and the enabled mods; then `./build/ballas` is
+enough. Command-line options override the file for one run. The layout of the
+file and of community mods is in [docs/MODS.md](docs/MODS.md).
+
 Without generated code the runner executes the game in the reference
 interpreter, which is slow. For full speed, generate the C++ and link it in
 (the output comes from the game: keep it under `build/`):
@@ -107,10 +115,13 @@ number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cr
 
 Other options:
 
+- `--config <file>`: read settings from another file.
+- `--list-fixes`: list the fixes and whether each is on; `--fix <id>=on|off` sets one for this run.
+- `--list-mods`, `--mods-dir <dir>`: list installed mods (by default in `~/.local/share/projectballas/mods`).
 - `--headless`: no window or sound output.
 - `--no-audio`: no sound output; `--audio-wav <file>` also writes the mixed sound to a WAV file (works headless).
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
-- `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it.
+- `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.
 - `--play-movies`: try to play the intro movies (skipped by default; there is no IPU yet).
 - `--deterministic`: fixed clock and guest time independent of the host, so runs repeat exactly (for debugging and benchmarks; with `--stats` it also prints a RAM hash).

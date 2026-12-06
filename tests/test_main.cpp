@@ -14,6 +14,10 @@
 
 #include "common/pad_script.h"
 #include "common/sha1.h"
+#include "config/fixes.h"
+#include "config/ini.h"
+#include "config/settings.h"
+#include "mods/mods.h"
 #include "iop/pad.h"
 #include "elf/mwo3.h"
 #include "iso/iso9660.h"
@@ -1033,6 +1037,80 @@ static void test_pad_input() {
   }
 }
 
+static void test_settings() {
+  using namespace ballas::config;
+  Ini ini;
+  std::string err;
+  CHECK(ini.parse("# top\nloose = 1\n[game]\n iso = \" /a b.iso \"\n[video]\nwidth=640\nmystery = keep\n", &err));
+  CHECK(ini.get_or("game", "iso", "") == " /a b.iso ");
+  CHECK(ini.get_int("video", "width", 0) == 640);
+  CHECK(!ini.parse("[broken\n", &err) && err.find("line 1") != std::string::npos);
+
+  Settings s;
+  CHECK(s.fix(fix_id::kFullColour));  // default
+  s.read(ini);
+  CHECK(s.iso_path == " /a b.iso " && s.window_width == 640 && s.window_height == 960);
+  s.set_fix(fix_id::kAlignRadiosity, false);
+  s.mods = {"one", "two"};
+  s.write(ini);
+  Ini back;
+  CHECK(back.parse(ini.str(), &err));
+  Settings t;
+  t.read(back);
+  CHECK(t.iso_path == s.iso_path && !t.fix(fix_id::kAlignRadiosity) && t.fix(fix_id::kSkipMovies));
+  CHECK(t.mods == s.mods);
+  CHECK(back.get_or("video", "mystery", "") == "keep");  // unknown keys survive
+  for (const FixInfo& f : fixes()) CHECK(find_fix(f.id) == &f);
+
+  // Round trip through a file, written atomically.
+  const auto dir = std::filesystem::temp_directory_path() / "ballas_test_settings";
+  std::filesystem::remove_all(dir);
+  const std::string path = (dir / "sub" / "settings.ini").string();
+  Ini fresh;
+  CHECK(save_settings(path, t, fresh, &err));
+  Settings u;
+  Ini loaded;
+  CHECK(load_settings(path, u, loaded, &err) && u.mods == t.mods && !u.fix(fix_id::kAlignRadiosity));
+  Settings missing;
+  CHECK(load_settings((dir / "none.ini").string(), missing, loaded, &err) && missing.iso_path.empty());
+  std::filesystem::remove_all(dir);
+}
+
+static void test_mods() {
+  using namespace ballas::mods;
+  CHECK(valid_mod_id("hd-radar_2.0") && !valid_mod_id("Bad") && !valid_mod_id("") && !valid_mod_id(".hidden"));
+  Manifest m;
+  std::string err;
+  CHECK(parse_manifest("[mod]\nid = base\nname = Base\napi = 1\ngames = SLUS-20946\n[content]\nfiles = files\n", "/m/base", m, &err));
+  CHECK(m.id == "base" && m.games.size() == 1 && m.files_dir == "files" && m.dir == "/m/base");
+  CHECK(!parse_manifest("[mod]\nid = x\napi = 1\n[content]\nnative = ../../evil.so\n", "/m/x", m, &err));
+  CHECK(!parse_manifest("[mod]\nid = x\n", "/m/x", m, &err));  // no api
+
+  const auto dir = std::filesystem::temp_directory_path() / "ballas_test_mods";
+  std::filesystem::remove_all(dir);
+  auto write = [&](const char* sub, const char* text) {
+    std::filesystem::create_directories(dir / sub);
+    if (text) std::ofstream(dir / sub / "mod.ini") << text;
+  };
+  write("base", "[mod]\nid = base\napi = 1\n");
+  write("addon", "[mod]\nid = addon\napi = 1\nrequires = base\n");
+  write("rival", "[mod]\nid = rival\napi = 1\nconflicts = base\n");
+  write("pal", "[mod]\nid = pal\napi = 1\ngames = SLES-52541\n");
+  write("future", "[mod]\nid = future\napi = 99\n");
+  write("empty", nullptr);
+  write("dup", "[mod]\nid = base\napi = 1\n");
+  const Scan sc = scan(dir.string());
+  CHECK(sc.mods.size() == 6 - 1 && sc.errors.size() == 2);  // empty has no mod.ini, dup repeats an id
+  const Plan p = plan(sc, {"addon", "base", "addon", "rival", "pal", "future", "ghost"}, "SLUS-20946");
+  // addon comes before base, so it cannot load; then base, and every other one is left out.
+  CHECK(p.load.size() == 1 && p.load[0]->id == "base");
+  CHECK(p.problems.size() == 5);
+  const Plan ok = plan(sc, {"base", "addon"}, "SLUS-20946");
+  CHECK(ok.load.size() == 2 && ok.problems.empty());
+  CHECK(scan((dir / "nowhere").string()).mods.empty());
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
   test_sha1();
   test_disasm();
@@ -1051,6 +1129,8 @@ int main() {
   test_vu0_micro();
   test_vif_unpack();
   test_pad_input();
+  test_settings();
+  test_mods();
   test_semantics_fpu();
   test_interpreter();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);

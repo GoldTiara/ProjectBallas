@@ -151,9 +151,11 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 
 ### 4.6 Mods and fixes
 
-- Function override by address, with names from the function map (helped by gta-reversed).
-- Bug fixes as options in a config file, off by default to keep original behavior.
-- Replaceable assets through an overrides directory next to the ISO.
+**As implemented:** settings live in an INI file (`src/config/settings.*`) that the runner reads and the launcher will write; command-line options override it for one run. Fixes are built in and listed in one table (`src/config/fixes.*`) with an id, description, kind (fix, enhancement, workaround), default, and whether it can be switched while the game runs; the launcher and `--list-fixes` read that table, so a new fix needs only an entry there and the code that applies it. Fixes that correct the PS2's output (24-bit colour, radiosity alignment) default to on; gameplay fixes will default to off so the original behaviour stays the baseline. Community mods are directories with a `mod.ini` manifest (`src/mods/`): id, version, the mod API version and disc serials they target, requirements and conflicts, and the content they carry. The runner scans them and builds a load plan, but applies nothing yet. Formats are in [MODS.md](MODS.md). The plan for content:
+
+- Replacement files: a mod's `files/` directory mirrors the disc, and the CD HLE serves the highest mod's copy before the ISO's (the ISO is never modified).
+- Native hooks: a shared library with a versioned C entry point that registers function overrides by address (the mechanism the game patches use), with names from the function map (helped by gta-reversed).
+- A launcher built on the same settings (toolkit being chosen), later also an in-game menu for the fixes that can change live.
 
 ## 5. Roadmap and current state
 
@@ -168,9 +170,9 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 | 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes | in progress: cutscenes and free roam work; no video playback or saves |
 | 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution | VU1 recompilation done and the game holds its 30 fps; higher resolution not started |
 | 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
-| 9. Mods and fixes | Hook API, optional fixes | First documented mods and fixes | function overrides exist (used by the game patches); no mod API yet |
+| 9. Mods and fixes | Hook API, optional fixes, launcher | First documented mods and fixes | in progress: settings file, fix registry and mod manifests with load order done; no launcher UI, file overrides or native mod API yet |
 
-Next steps: rendering quality (the cutscene halo, triangular shadows, higher resolution and anti-aliasing), then memory cards and video playback.
+Next steps: rendering quality (the cutscene halo, triangular shadows, higher resolution and anti-aliasing), then memory cards and video playback. In parallel: the launcher UI on top of the settings file, then file overrides for mods.
 
 ## 6. Decisions
 

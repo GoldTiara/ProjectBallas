@@ -47,6 +47,10 @@ add_library(ballas_core STATIC
   src/audio/mixer.cpp
   src/iop/pad.cpp
   src/host/fiber_posix.cpp
+  src/config/ini.cpp
+  src/config/settings.cpp
+  src/config/fixes.cpp
+  src/mods/mods.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
