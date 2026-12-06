@@ -693,16 +693,22 @@ inline float vin(const Reg128& r, int i) { return fin(r.uw[i]); }
 // (exponent 0 -> signed zero, exponent 255 -> signed FLT_MAX), so one clamp
 // serves both; results are bit-identical to the per-lane forms.
 namespace v4 {
+// Exponent 0 -> signed zero, exponent 255 -> signed FLT_MAX, as fin/fout.
+// minps returns its second operand when the first is NaN.
 [[gnu::always_inline]] inline __m128i clamp(__m128i u) {
-  const __m128i expm = _mm_set1_epi32(0x7F800000), signm = _mm_set1_epi32(int32_t(0x80000000u));
-  const __m128i e = _mm_and_si128(u, expm), s = _mm_and_si128(u, signm);
-  const __m128i zero = _mm_cmpeq_epi32(e, _mm_setzero_si128()), big = _mm_cmpeq_epi32(e, expm);
-  u = _mm_or_si128(_mm_andnot_si128(zero, u), _mm_and_si128(zero, s));
-  const __m128i maxv = _mm_or_si128(s, _mm_set1_epi32(int32_t(kFltMaxBits)));
-  return _mm_or_si128(_mm_andnot_si128(big, u), _mm_and_si128(big, maxv));
+  const __m128 f = _mm_castsi128_ps(u);
+  const __m128 absm = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+  const __m128 mag = _mm_and_ps(f, absm), sign = _mm_andnot_ps(absm, f);
+  const __m128 big = _mm_min_ps(mag, _mm_castsi128_ps(_mm_set1_epi32(int32_t(kFltMaxBits))));
+  const __m128 tiny = _mm_cmplt_ps(mag, _mm_castsi128_ps(_mm_set1_epi32(0x00800000)));
+  return _mm_castps_si128(_mm_or_ps(_mm_andnot_ps(tiny, big), sign));
 }
+// A register as floats. Clean: the lanes that matter hold values clamp()
+// leaves as they are (compiled code knows this of results it computed).
+template <bool Clean = false>
 [[gnu::always_inline]] inline __m128 in(const Reg128& r) {
-  return _mm_castsi128_ps(clamp(_mm_load_si128(reinterpret_cast<const __m128i*>(&r))));
+  const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(&r));
+  return _mm_castsi128_ps(Clean ? v : clamp(v));
 }
 [[gnu::always_inline]] inline __m128i out(__m128 f) { return clamp(_mm_castps_si128(f)); }
 // Lanes enabled by an instruction's dest field (bit 3 = x = uw[0]).
@@ -722,10 +728,18 @@ namespace v4 {
 }
 // The second operand: all of ft, one ft lane (bc), Q or I (taken as they are).
 enum class Src { Vec, Bc, Q, I };
-template <Src S>
+template <Src S, bool Clean = false>
 [[gnu::always_inline]] inline __m128 operand(const Context& c, uint32_t w) {
-  if constexpr (S == Src::Vec) return in(c.vf[FT(w)]);
-  if constexpr (S == Src::Bc) return _mm_set1_ps(vin(c.vf[FT(w)], int(BC(w))));
+  if constexpr (S == Src::Vec) return in<Clean>(c.vf[FT(w)]);
+  if constexpr (S == Src::Bc) {
+    const __m128 t = in<Clean>(c.vf[FT(w)]);
+    switch (BC(w)) {
+      case 0: return _mm_shuffle_ps(t, t, 0x00);
+      case 1: return _mm_shuffle_ps(t, t, 0x55);
+      case 2: return _mm_shuffle_ps(t, t, 0xAA);
+      default: return _mm_shuffle_ps(t, t, 0xFF);
+    }
+  }
   if constexpr (S == Src::Q) return _mm_set1_ps(c.vq);
   if constexpr (S == Src::I) return _mm_set1_ps(c.vi_reg);
 }
@@ -741,12 +755,20 @@ template <VuBin K>
   if constexpr (K == VuBin::Min) return _mm_min_ps(a, b);  // a < b ? a : b
 }
 
+// Which inputs compiled code knows to be clean (see v4::in).
+inline constexpr unsigned kCleanFs = 1, kCleanFt = 2, kCleanAcc = 4;
+
 // out = f(fs, operand) for enabled lanes, to vf[fd] or ACC.
-template <VuBin K, v4::Src S, bool ToAcc>
+template <VuBin K, v4::Src S, bool ToAcc, unsigned Clean = 0>
 [[gnu::always_inline]] inline void vu_bin(Context& c, uint32_t w) {
   if (!ToAcc && !FD(w)) return;
-  const __m128 r = vu_bin4<K>(v4::in(c.vf[FS(w)]), v4::operand<S>(c, w));
+  const __m128 r = vu_bin4<K>(v4::in<(Clean & kCleanFs) != 0>(c.vf[FS(w)]),
+                              v4::operand<S, (Clean & kCleanFt) != 0>(c, w));
   v4::store(ToAcc ? c.vacc : c.vf[FD(w)], v4::out(r), DEST(w));
+}
+template <VuBin K, v4::Src S, bool ToAcc, unsigned Clean>
+void vu_bin_op(Context& c, uint32_t w, uint32_t) {
+  vu_bin<K, S, ToAcc, Clean>(c, w);
 }
 
 #define BALLAS_VU_FAMILY(NAME, K, ACC)                                         \
@@ -765,13 +787,18 @@ BALLAS_VU_FAMILY(MULA, Mul, true)
 #undef BALLAS_VU_FAMILY
 
 // fd = ACC +/- fs * x, per lane (the product is clamped before the sum).
-template <bool Sub, v4::Src S, bool ToAcc>
+template <bool Sub, v4::Src S, bool ToAcc, unsigned Clean = 0>
 [[gnu::always_inline]] inline void vu_mac(Context& c, uint32_t w) {
   if (!ToAcc && !FD(w)) return;
-  const __m128 p = _mm_castsi128_ps(v4::out(_mm_mul_ps(v4::in(c.vf[FS(w)]), v4::operand<S>(c, w))));
-  const __m128 acc = v4::in(c.vacc);
+  const __m128 p = _mm_castsi128_ps(v4::out(
+      _mm_mul_ps(v4::in<(Clean & kCleanFs) != 0>(c.vf[FS(w)]), v4::operand<S, (Clean & kCleanFt) != 0>(c, w))));
+  const __m128 acc = v4::in<(Clean & kCleanAcc) != 0>(c.vacc);
   const __m128 r = Sub ? _mm_sub_ps(acc, p) : _mm_add_ps(acc, p);
   v4::store(ToAcc ? c.vacc : c.vf[FD(w)], v4::out(r), DEST(w));
+}
+template <bool Sub, v4::Src S, bool ToAcc, unsigned Clean>
+void vu_mac_op(Context& c, uint32_t w, uint32_t) {
+  vu_mac<Sub, S, ToAcc, Clean>(c, w);
 }
 #define BALLAS_VU_MAC(NAME, SUB, ACC)                                       \
   BALLAS_OP(V##NAME) { vu_mac<SUB, v4::Src::Vec, ACC>(c, w); }            \

@@ -2,6 +2,7 @@
 #include "recomp/vu_emitter.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <map>
@@ -61,6 +62,45 @@ std::string program_name(const VuProgram& p, size_t index) {
 // the pipeline state back into RunState and returns false: the interpreter
 // continues exactly from there.
 // ---------------------------------------------------------------------------
+
+// Upper instructions with a variant that skips clamping inputs known to be
+// clean (sem::vu_bin_op, sem::vu_mac_op), by their name in ops.inc.
+struct Family {
+  bool known = false, mac = false, to_acc = false, sub = false;
+  std::string kind;  // VuBin for vu_bin_op
+  std::string src;   // v4::Src
+};
+
+Family family_of(const std::string& name) {
+  Family f;
+  if (name.size() < 2 || name[0] != 'V') return f;
+  std::string base = name.substr(1);
+  f.src = "Vec";
+  if (base.size() > 2 && base.compare(base.size() - 2, 2, "bc") == 0) {
+    f.src = "Bc";
+    base.resize(base.size() - 2);
+  } else if (!base.empty() && (base.back() == 'q' || base.back() == 'i')) {
+    f.src = base.back() == 'q' ? "Q" : "I";
+    base.pop_back();
+  }
+  static const struct {
+    const char* base;
+    const char* kind;
+    bool mac, to_acc, sub;
+  } kFamilies[] = {
+      {"ADD", "Add", false, false, false},   {"SUB", "Sub", false, false, false},  {"MUL", "Mul", false, false, false},
+      {"MAX", "Max", false, false, false},   {"MINI", "Min", false, false, false}, {"ADDA", "Add", false, true, false},
+      {"SUBA", "Sub", false, true, false},   {"MULA", "Mul", false, true, false},  {"MADD", "", true, false, false},
+      {"MSUB", "", true, false, true},       {"MADDA", "", true, true, false},     {"MSUBA", "", true, true, true},
+  };
+  for (const auto& e : kFamilies)
+    if (base == e.base) {
+      f.known = true, f.kind = e.kind, f.mac = e.mac, f.to_acc = e.to_acc, f.sub = e.sub;
+    }
+  return f;
+}
+
+std::string op_name(uint32_t macro_word) { return kOpIds[size_t(r5900::decode(macro_word, 0).op)]; }
 
 constexpr uint32_t kDyn = 0xFFFFFFFEu;  // pending JR/JALR, target in jt
 constexpr size_t kMaxStatesPerPair = 16;
@@ -129,6 +169,7 @@ class StaticProgram {
       if (op == 0x24 || op == 0x25) continue;
       if (const int t = index_of(q.pc + 8 + uint32_t(vu::core::imm11(q.lo) * 8)); t >= 0) join_[size_t(t)] = true;
     }
+    find_clean();
   }
 
   // Writes the function body (after its opening brace).
@@ -173,6 +214,114 @@ class StaticProgram {
     if (r < 0) return;
     join_[size_t(r)] = true;
     if (std::find(returns_.begin(), returns_.end(), r) == returns_.end()) returns_.push_back(r);
+  }
+
+  // Clean VF lanes (clamp() would leave them as they are) at the start of
+  // each pair, on every path: results of the arithmetic upper instructions
+  // are clean, anything loaded or moved is not. Register 32 is ACC.
+  using Lanes = std::array<uint8_t, 33>;
+
+  std::vector<int> targets(size_t i) const {
+    const VuPair& q = p_.pairs[i];
+    std::vector<int> t;
+    if (!vu::core::lower_branches(q.lo, q.up)) return t;
+    const uint32_t op = q.lo >> 25;
+    if (op == 0x24 || op == 0x25) return returns_;
+    if (const int x = index_of(q.pc + 8 + uint32_t(vu::core::imm11(q.lo) * 8)); x >= 0) t.push_back(x);
+    return t;
+  }
+
+  void find_clean() {
+    namespace core = vu::core;
+    const size_t n = p_.pairs.size();
+    std::vector<std::vector<int>> succ(n);
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t pc = p_.pairs[i].pc;
+      if (const int x = index_of(pc + 8); x >= 0) succ[i].push_back(x);
+      const int prev = index_of(pc - 8);
+      if (prev < 0) continue;
+      const std::vector<int> prev_targets = targets(size_t(prev));
+      for (int t : prev_targets) succ[i].push_back(t);  // i is a delay slot
+      // A branch in a delay slot takes effect after the first target.
+      for (int t : prev_targets)
+        for (int u : targets(i)) succ[size_t(t)].push_back(u);
+    }
+    Lanes all;
+    all.fill(0xF);
+    clean_.assign(n, all);
+    std::vector<bool> reached(n, false);
+    const int entry = index_of(p_.entry);
+    Lanes start{};
+    start[0] = 0xF;
+    clean_[size_t(entry)] = start;
+    reached[size_t(entry)] = true;
+    std::vector<int> work{entry};
+    while (!work.empty()) {
+      const int i = work.back();
+      work.pop_back();
+      const Lanes out = transfer(size_t(i), clean_[size_t(i)]);
+      for (int x : succ[size_t(i)]) {
+        Lanes m = clean_[size_t(x)];
+        if (reached[size_t(x)])
+          for (size_t r = 0; r < m.size(); ++r) m[r] &= out[r];
+        else
+          m = out;
+        if (!reached[size_t(x)] || m != clean_[size_t(x)]) {
+          reached[size_t(x)] = true;
+          clean_[size_t(x)] = m;
+          work.push_back(x);
+        }
+      }
+    }
+  }
+
+  Lanes transfer(size_t i, Lanes c) const {
+    namespace core = vu::core;
+    const core::PairInfo& k = info_[i];
+    const uint32_t up = p_.pairs[i].up;
+    if (k.hz.lower_wreg) c[k.hz.lower_wreg] = 0;
+    if (!k.upper_nop) {
+      const std::string name = op_name(k.up_m);
+      const uint8_t d = core::lanes_of(core::dest_(up));
+      const Family f = family_of(name);
+      // Results through out()/fout(): the arithmetic families, OPMULA,
+      // OPMSUB, ITOF. FTOI and ABS store bit patterns.
+      const bool clean_result = f.known || name == "VOPMULA" || name == "VOPMSUB" || name.rfind("VITOF", 0) == 0;
+      if (f.known && f.to_acc) c[32] = uint8_t((c[32] & ~d) | d);
+      if (name == "VOPMULA") c[32] = uint8_t(c[32] | 7);
+      if (k.ud) {
+        const uint8_t lanes = name == "VOPMSUB" ? 7 : d;
+        c[k.ud] = clean_result ? uint8_t(c[k.ud] | lanes) : uint8_t(c[k.ud] & ~lanes);
+      }
+    }
+    c[0] = 0xF;
+    return c;
+  }
+
+  // The upper instruction's semantics: a variant that skips the clamps of
+  // clean inputs where there is one.
+  std::string upper_fn(size_t i) const {
+    namespace core = vu::core;
+    const core::PairInfo& k = info_[i];
+    if (k.upper_nop) return "nullptr";
+    const std::string name = op_name(k.up_m);
+    const Family f = family_of(name);
+    if (!f.known || k.scratch) return op_ref(k.up_m);
+    const uint32_t up = p_.pairs[i].up;
+    const Lanes& c = clean_[i];
+    const uint8_t d = core::lanes_of(core::dest_(up));
+    const uint32_t fs = core::fs_(up), ft = core::ft_(up);
+    unsigned mask = 0;
+    if ((c[fs] & d) == d) mask |= 1;
+    if (f.src == "Vec" && (c[ft] & d) == d) mask |= 2;
+    if (f.src == "Bc" && (c[ft] >> (up & 3)) & 1) mask |= 2;
+    if (f.mac && (c[32] & d) == d) mask |= 4;
+    if (!mask) return op_ref(k.up_m);
+    if (f.mac)
+      return std::string("&sem::vu_mac_op<") + (f.sub ? "true" : "false") + ", sem::v4::Src::" + f.src + ", " +
+             (f.to_acc ? "true" : "false") + ", " + std::to_string(mask) + "u>";
+    return "&sem::vu_bin_op<sem::VuBin::" + f.kind + ", sem::v4::Src::" + f.src + ", " +
+           (f.to_acc ? "true" : "false") + ", " + std::to_string(mask) + "u>";
   }
 
   // The node for a pair in a state; -1 when the pair has too many.
@@ -354,7 +503,7 @@ class StaticProgram {
       }
       overwrite += " }";
     }
-    const std::string up_fn = k.upper_nop ? "nullptr" : op_ref(k.up_m);
+    const std::string up_fn = upper_fn(size_t(n.pair));
     const std::string lo_fn = (!k.lower_nop && k.lower_macro) ? op_ref(k.lo_m) : "nullptr";
     o << "  pair<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", " << lo_fn
       << ">(c, u, br, " << snap << ", " << var(s.vis) << ", qn, pn, " << overwrite << ");\n";
@@ -418,6 +567,7 @@ class StaticProgram {
   std::vector<bool> emitted_;
   std::vector<int> todo_;
   std::set<int> snap_used_;
+  std::vector<Lanes> clean_;
   int xs_ = 0;
   size_t overflows_ = 0;
 };
