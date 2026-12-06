@@ -27,6 +27,8 @@ struct DrawState {
 
 enum DrawFlags : uint32_t {
   kFlagIip = 1, kFlagTme = 2, kFlagFge = 4, kFlagAbe = 8, kFlagFst = 16, kFlagDthe = 32,
+  // Set by a backend for its own use: textures come from a snapshot of memory.
+  kFlagSnapshot = 64,
 };
 
 // One vertex in GS window space.

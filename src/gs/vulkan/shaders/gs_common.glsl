@@ -81,28 +81,32 @@ void wmask(uint a, uint mask, uint v) {
   atomicOr(vram[i], v & mask);
 }
 
-uint mem_read(uint psm, uint bp, uint bw, uint x, uint y) {
-  switch (psm) {
-    case PSMCT32: case PSMZ32: return r32(addr32(bp, bw, x, y, psm));
-    case PSMCT24: case PSMZ24: return r32(addr32(bp, bw, x, y, psm)) & 0xFFFFFFu;
-    case PSMT8H: return r32(addr32(bp, bw, x, y, PSMCT32)) >> 24;
-    case PSMT4HL: return (r32(addr32(bp, bw, x, y, PSMCT32)) >> 24) & 15u;
-    case PSMT4HH: return r32(addr32(bp, bw, x, y, PSMCT32)) >> 28;
-    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: {
-      uint a = addr16(bp, bw, x, y, psm);
-      return (r32(a) >> ((a & 2u) * 8u)) & 0xFFFFu;
-    }
-    case PSMT8: {
-      uint a = addr8(bp, bw, x, y);
-      return (r32(a) >> ((a & 3u) * 8u)) & 0xFFu;
-    }
-    case PSMT4: {
-      uint n = nibble4(bp, bw, x, y);
-      return (r32(n >> 1) >> ((n & 7u) * 4u)) & 15u;
-    }
-    default: return 0u;
-  }
+// Reads a pixel of any format through READ(byte address), so a shader can
+// read textures from a copy of memory with the same code.
+#define DEFINE_MEM_READ(NAME, READ) \
+uint NAME(uint psm, uint bp, uint bw, uint x, uint y) { \
+  switch (psm) { \
+    case PSMCT32: case PSMZ32: return READ(addr32(bp, bw, x, y, psm)); \
+    case PSMCT24: case PSMZ24: return READ(addr32(bp, bw, x, y, psm)) & 0xFFFFFFu; \
+    case PSMT8H: return READ(addr32(bp, bw, x, y, PSMCT32)) >> 24; \
+    case PSMT4HL: return (READ(addr32(bp, bw, x, y, PSMCT32)) >> 24) & 15u; \
+    case PSMT4HH: return READ(addr32(bp, bw, x, y, PSMCT32)) >> 28; \
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: { \
+      uint a = addr16(bp, bw, x, y, psm); \
+      return (READ(a) >> ((a & 2u) * 8u)) & 0xFFFFu; \
+    } \
+    case PSMT8: { \
+      uint a = addr8(bp, bw, x, y); \
+      return (READ(a) >> ((a & 3u) * 8u)) & 0xFFu; \
+    } \
+    case PSMT4: { \
+      uint n = nibble4(bp, bw, x, y); \
+      return (READ(n >> 1) >> ((n & 7u) * 4u)) & 15u; \
+    } \
+    default: return 0u; \
+  } \
 }
+DEFINE_MEM_READ(mem_read, r32)
 
 void mem_write(uint psm, uint bp, uint bw, uint x, uint y, uint v) {
   switch (psm) {

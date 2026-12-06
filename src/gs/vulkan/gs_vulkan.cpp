@@ -43,7 +43,7 @@ struct CopyParams {
 struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut; };
 
 struct Cmd {
-  enum Kind { kDraw, kUpload, kCopy, kClut } kind;
+  enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot } kind;
   DrawParams draw{};
   uint32_t groups_x = 0, groups_y = 0;
   UploadParams upload{};
@@ -451,7 +451,8 @@ struct VulkanBackend::Impl {
     cmds.push_back(c);
   }
 
-  void draw(const DrawState& s, DrawPrim p) {
+  void draw(const DrawState& state, DrawPrim p) {
+    DrawState s = state;
     const uint32_t frame = uint32_t(s.frame), zbuf = uint32_t(s.zbuf);
     const uint32_t fbw = bits(s.frame, 16, 6);
     BlockRange target = buffer_blocks(bits(s.frame, 0, 9) * 32, fbw, bits(s.frame, 24, 6), 0, uint32_t(p.maxy) + 1);
@@ -463,6 +464,14 @@ struct VulkanBackend::Impl {
       const uint32_t psm = bits(s.tex0, 20, 6);
       tex = buffer_blocks(bits(s.tex0, 0, 14), bits(s.tex0, 14, 6), psm, 1u << std::min(bits(s.tex0, 26, 4), 10u),
                           1u << std::min(bits(s.tex0, 30, 4), 10u));
+    }
+
+    // A primitive that samples its own target reads a snapshot taken just
+    // before it. The run rule below gives it a run of its own.
+    if (target.overlaps(tex)) {
+      close_run();
+      cmds.push_back(Cmd{Cmd::kSnapshot});
+      s.flags |= kFlagSnapshot;
     }
 
     if (run_open) {
@@ -597,6 +606,15 @@ struct VulkanBackend::Impl {
           vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
           vkCmdDispatch(cmd, c.groups_x, c.groups_y, 1);
           break;
+        }
+        case Cmd::kSnapshot: {
+          barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+          VkBufferCopy region{0, 0, kVramSize};
+          vkCmdCopyBuffer(cmd, vram.buf, temp.buf, 1, &region);
+          barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          continue;
         }
         case Cmd::kClut:
           use(clut_pipe);

@@ -39,6 +39,8 @@ layout(std430, set = 0, binding = 4) readonly buffer Clut { uint clut[512]; };
 // Full-colour shadow of 16-bit frame buffers: a word per 16-bit pixel (byte
 // address / 2), the colour before it was cut to 5 bits, bit 31 when valid.
 layout(std430, set = 0, binding = 6) buffer Shadow { uint shadow16[]; };
+// A copy of memory taken before a draw that reads its own frame (FLAG_SNAPSHOT).
+layout(std430, set = 0, binding = 5) readonly buffer Snapshot { uint snapshot[]; };
 
 // Full-colour value of 16-bit pixel v from its shadow word sw, or v's own
 // colour when the shadow no longer matches. Keep in step with backend.h.
@@ -61,7 +63,7 @@ const uint kMaxPrims = 4096u;
 shared uint covered[kMaxPrims / 32u];
 
 const uint TYPE_POINT = 0u, TYPE_TRIANGLE = 1u, TYPE_SPRITE = 2u;
-const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u, FLAG_DTHE = 32u;
+const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u, FLAG_DTHE = 32u, FLAG_SNAPSHOT = 64u;
 
 struct Frag {
   int x, y;
@@ -77,6 +79,16 @@ bool is_indexed(uint psm) {
   return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH;
 }
 
+// The GS draws in raster order, so a primitive that samples its own frame
+// (such as an in-place downsample) reads pixels before it overwrites them.
+// Tiles here run in parallel, so such draws sample a snapshot instead.
+bool tex_snapshot = false;
+uint r32_tex(uint a) {
+  uint i = (a & kMask) >> 2;
+  return tex_snapshot ? snapshot[i] : vram[i];
+}
+DEFINE_MEM_READ(tex_read, r32_tex)
+
 // Texel as A8B8G8R8, alpha already expanded.
 uint texel(State st, uint tbp, uint tbw, int u, int v) {
   uint psm = bits(st.tex0, 20, 6);
@@ -84,7 +96,7 @@ uint texel(State st, uint tbp, uint tbw, int u, int v) {
   uint ta0 = bits(st.texa, 0, 8), ta1 = bits(st.texa, 32, 8);
   bool aem = bits(st.texa, 15, 1) != 0u;
 
-  uint raw = mem_read(psm, tbp, tbw, uint(u), uint(v));
+  uint raw = tex_read(psm, tbp, tbw, uint(u), uint(v));
   // Depth formats as textures hold colours like their CT counterparts.
   if (psm >= PSMZ32) psm &= ~0x30u;
   uint p16;
@@ -163,6 +175,7 @@ uint filtered(State st, int level, float uf, float vf, bool linear) {
 }
 
 void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, inout int a) {
+  tex_snapshot = (st.flags & FLAG_SNAPSHOT) != 0u;
   uint tw = min(bits(st.tex0, 26, 4), 10u), th = min(bits(st.tex0, 30, 4), 10u);
   int w = 1 << tw, h = 1 << th;
   bool fst = (st.flags & FLAG_FST) != 0u;
