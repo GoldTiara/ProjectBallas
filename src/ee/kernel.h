@@ -128,6 +128,9 @@ class Kernel : public Hooks {
   // included. The game then runs at its real speed and drops frames when
   // emulation cannot keep up, instead of slowing down.
   void set_realtime(bool on) { exclude_gs_time_ = !on; }
+  // Deterministic: the guest clock counts executed work instead of host
+  // time, so a run with the same input repeats exactly (for debugging).
+  void set_deterministic(bool on) { deterministic_ = on; }
 
   // Writes the displayed frame as a PPM image into `dir` every `every` vblanks.
   void set_frame_dump(std::string dir, int every) {
@@ -296,6 +299,8 @@ class Kernel : public Hooks {
   // guest clock; otherwise slow drawing would make vblanks outrun the game.
   std::chrono::steady_clock::duration gs_time_{};
   bool exclude_gs_time_ = true;  // false in real-time mode (set_realtime)
+  bool deterministic_ = false;
+  uint64_t virt_cycles_ = 0;     // deterministic clock
   // Nested scopes count once: only the outermost one adds its time.
   struct GsClock {
     explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) { ++k_.gs_clock_depth_; }

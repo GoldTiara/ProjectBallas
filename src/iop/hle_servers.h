@@ -14,6 +14,10 @@ namespace ballas::iop {
 
 // clock returns the guest time in milliseconds (used for audio stream
 // positions); it may be empty.
+// Fixes the date and time the CD clock reports (0: the host's), for
+// deterministic runs.
+void set_fixed_clock(long long unix_time);
+
 void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock = {});
 
 }  // namespace ballas::iop

@@ -4,6 +4,7 @@
 
 #include "r5900/disasm.h"
 #include "runtime/context.h"
+#include "runtime/dispatch.h"
 
 namespace ballas {
 
@@ -47,9 +48,15 @@ bool Hooks::cop0_condition(Context&) { return true; }
 
 uint32_t Hooks::cop0_count(Context& c) { return c.cop0[9] += 1000; }
 
-void Hooks::unimplemented(Context&, uint32_t pc, uint32_t word) {
+void Hooks::unimplemented(Context& c, uint32_t pc, uint32_t word) {
   auto in = r5900::decode(word, pc);
   std::fprintf(stderr, "[ee] unimplemented instruction %s (%08x) at 0x%08x\n", r5900::format(in).c_str(), word, pc);
+  for (int r = 0; r < 32; r += 8) {
+    std::fprintf(stderr, "[ee]");
+    for (int k = r; k < r + 8; ++k) std::fprintf(stderr, " r%d=%08x", k, c.gpr[k].uw[0]);
+    std::fprintf(stderr, "\n");
+  }
+  rt::dump_recent_calls();
   std::abort();
 }
 

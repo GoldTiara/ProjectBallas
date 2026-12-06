@@ -144,6 +144,12 @@ class AudioTrack {
 
 }  // namespace
 
+namespace {
+long long g_fixed_clock = 0;
+}  // namespace
+
+void set_fixed_clock(long long unix_time) { g_fixed_clock = unix_time; }
+
 void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock) {
   auto cd = std::make_shared<CdState>();
   cd->disc = &disc;
@@ -160,7 +166,7 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uin
   sif.add_server(0x80000593, "cdvdfsv scmd", [cd](Call& c) -> Bytes {
     switch (c.function) {
       case 0x01: {  // ReadClock: result, then sceCdCLOCK {stat, second, minute, hour, pad, day, month, year} in BCD
-        const std::time_t t = std::time(nullptr);
+        const std::time_t t = g_fixed_clock ? std::time_t(g_fixed_clock) : std::time(nullptr);
         std::tm tm{};
         localtime_r(&t, &tm);
         Bytes r = words({1, 0, 0});

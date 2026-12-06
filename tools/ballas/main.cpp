@@ -48,6 +48,11 @@ void dump_state(int) {
   const Context& c = *g_ctx;
   std::fprintf(stderr, "[ballas] pc=%08x ra=%08x sp=%08x v0=%08x a0=%08x a1=%08x\n", c.pc, c.gpr[31].uw[0],
                c.gpr[29].uw[0], c.gpr[2].uw[0], c.gpr[4].uw[0], c.gpr[5].uw[0]);
+  for (int r = 0; r < 32; r += 8) {
+    std::fprintf(stderr, "[ballas]");
+    for (int k = r; k < r + 8; ++k) std::fprintf(stderr, " r%d=%08x", k, c.gpr[k].uw[0]);
+    std::fprintf(stderr, "\n");
+  }
   std::fprintf(stderr, "[ballas] overlay %u loaded\n", rt::loaded_overlay(*g_ctx));
   if (g_kernel) {
     g_kernel->dump_threads();
@@ -65,7 +70,7 @@ constexpr const char* kUsage =
     "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless]\n"
     "              [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
-    "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime]\n";
+    "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
 
 int main(int argc, char** argv) {
   std::string iso;
@@ -74,7 +79,7 @@ int main(int argc, char** argv) {
   int frame_every = 30;
   std::string pad_script_text;
   std::string vu_capture;
-  bool vu_check = false, vu_interp = false, print_stats = false, realtime = true;
+  bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
   std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
@@ -93,6 +98,7 @@ int main(int argc, char** argv) {
     else if (a == "--vu-interp") vu_interp = true;
     else if (a == "--stats") print_stats = true;
     else if (a == "--no-realtime") realtime = false;
+    else if (a == "--deterministic") deterministic = true;
     else if (iso.empty() && a[0] != '-') iso = a;
     else {
       std::fputs(kUsage, stderr);
@@ -151,6 +157,8 @@ int main(int argc, char** argv) {
   kernel.trace_syscalls = trace;
   kernel.sif().trace = trace_sif;
   kernel.set_realtime(realtime);
+  kernel.set_deterministic(deterministic);
+  if (deterministic) iop::set_fixed_clock(1098792000);  // 2004-10-26 12:00 UTC
   if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
 
   // The window shows every second vblank (30 updates per second of game time).
@@ -178,10 +186,23 @@ int main(int argc, char** argv) {
       const auto now = std::chrono::steady_clock::now();
       uint64_t runs = 0, bad = 0;
       vu::compiled_check_stats(&runs, &bad);
-      std::fprintf(stderr, "[stats] vblank %llu: %.1f s wall, %llu compiled VU entries, %llu checked, %llu differ\n",
-                   (unsigned long long)kernel.stats().vblanks, std::chrono::duration<double>(now - last).count(),
+      static uint64_t last_flips = 0;
+      const uint64_t flips = kernel.gs().stats().flips;
+      const double secs = std::chrono::duration<double>(now - last).count();
+      std::fprintf(stderr, "[stats] vblank %llu: %.1f s wall, %.1f fps, %llu compiled VU entries, %llu checked, %llu differ\n",
+                   (unsigned long long)kernel.stats().vblanks, secs, secs > 0 ? double(flips - last_flips) / secs : 0.0,
                    (unsigned long long)vu::compiled_entries(), (unsigned long long)runs, (unsigned long long)bad);
+      if (deterministic) {  // to check that runs repeat
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < rdram.size(); i += 8) {
+          uint64_t v;
+          std::memcpy(&v, rdram.data() + i, 8);
+          h = (h ^ v) * 0x100000001b3ull;
+        }
+        std::fprintf(stderr, "[stats] ram hash %016llx\n", (unsigned long long)h);
+      }
       last = now;
+      last_flips = flips;
     }
   });
   // GS renderer: compute shaders on the GPU, or the software reference.

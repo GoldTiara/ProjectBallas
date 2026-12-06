@@ -44,6 +44,7 @@ struct Vertex {
 
 struct Stats {
   uint64_t prims = 0, pixels = 0, transfers = 0;
+  uint64_t flips = 0;  // DISPFB1 writes: the game sets up the display once per frame
 };
 
 class Gs {
@@ -65,7 +66,11 @@ class Gs {
   // IMAGE-mode GIF data (or HWREG writes): pixels of a host->local transfer.
   void transfer_data(const uint32_t* words, int n);
 
-  void write_priv(uint32_t index, uint64_t value) { priv_[index & 0x7F] = value; }
+  void write_priv(uint32_t index, uint64_t value) {
+    index &= 0x7F;
+    if (index == kDispfb1) ++stats_.flips;
+    priv_[index] = value;
+  }
   uint64_t priv(uint32_t index) const { return priv_[index & 0x7F]; }
 
   // FINISH / SIGNAL events raised since the last call.

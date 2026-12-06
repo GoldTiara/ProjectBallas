@@ -22,6 +22,10 @@ constexpr uint64_t kHsyncPerSecond = 15734;  // NTSC
 constexpr uint64_t kHsyncPerFrame = 262;     // one field
 constexpr uint64_t kBusClock = 147456000;    // EE bus clock, Hz
 constexpr uint64_t kCyclesPerHsync = kBusClock / kHsyncPerSecond;
+// Deterministic clock: guest time per poll (8192 backward branches, about
+// 80k EE instructions) and per system call.
+constexpr uint64_t kDeterministicPollCycles = 40000;
+constexpr uint64_t kDeterministicSyscallCycles = 200;
 constexpr uint32_t kMemSize = 32u << 20;
 constexpr uint32_t kInterruptStackTop = 0x000A0000;  // kernel area, unused by games
 // COP0 Status for user threads: CU0-2, EDI, EIE, IM2/IM3, user mode, IE.
@@ -288,6 +292,7 @@ void Kernel::dump_threads() const {
 }
 
 uint64_t Kernel::now_hsync() const {
+  if (deterministic_) return virt_cycles_ / kCyclesPerHsync + idle_hsync_;
   const auto dt = std::chrono::steady_clock::now() - start_time_ - gs_time_;
   const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
   return us * kHsyncPerSecond / 1000000 + idle_hsync_;
@@ -295,6 +300,7 @@ uint64_t Kernel::now_hsync() const {
 
 uint64_t Kernel::now_cycles() const {
   if (in_interrupt_) return handler_cycles_;
+  if (deterministic_) return virt_cycles_ + idle_hsync_ * kCyclesPerHsync;
   const auto dt = std::chrono::steady_clock::now() - start_time_ - gs_time_;
   const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
   return us * (kBusClock / 1000000) + idle_hsync_ * kCyclesPerHsync;
@@ -526,6 +532,7 @@ void Kernel::run_handler(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1, u
 
 void Kernel::syscall(Context& c, uint32_t pc) {
   ++stats_.syscalls;
+  if (deterministic_) virt_cycles_ += kDeterministicSyscallCycles;
   const int num = int(int16_t(c.gpr[V1].uw[0] & 0xFFFF));
   const uint32_t a0 = c.gpr[A0].uw[0], a1 = c.gpr[A1].uw[0], a2 = c.gpr[A2].uw[0], a3 = c.gpr[A3].uw[0],
                  t0 = c.gpr[T0].uw[0];
@@ -547,6 +554,9 @@ void Kernel::vu0_callms(Context&, uint32_t addr) {
 }
 
 void Kernel::poll(Context&) {
+  // Deterministic clock: every poll (a few thousand backward branches or
+  // interpreted instructions) stands for a fixed amount of guest time.
+  if (deterministic_) virt_cycles_ += kDeterministicPollCycles;
   if (in_interrupt_) return;
   poll_events(false);
   if (need_resched_) reschedule();

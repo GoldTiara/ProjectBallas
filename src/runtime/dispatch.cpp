@@ -66,7 +66,28 @@ const Override* find_override(Context& c, uint32_t addr) {
   return nullptr;
 }
 
+namespace {
+// The last dynamic calls and jumps (target, ra), for crash reports.
+struct Recent {
+  uint32_t addr, ra;
+  char kind;
+};
+Recent g_recent[64];
+unsigned g_recent_pos = 0;
+inline void note(char kind, uint32_t addr, uint32_t ra) { g_recent[g_recent_pos++ & 63] = {addr, ra, kind}; }
+}  // namespace
+
+void dump_recent_calls() {
+  std::fprintf(stderr, "[rt] recent calls (oldest first):");
+  for (unsigned i = 0; i < 64; ++i) {
+    const Recent& r = g_recent[(g_recent_pos + i) & 63];
+    if (r.kind) std::fprintf(stderr, " %c%08x(ra %08x)", r.kind, r.addr, r.ra);
+  }
+  std::fprintf(stderr, "\n");
+}
+
 void call(Context& c, uint32_t addr) {
+  note('c', addr, c.gpr[31].uw[0]);
   if (!g_overrides.empty()) {
     if (const Override* o = find_override(c, addr)) {
       (*o)(c);
@@ -90,6 +111,7 @@ void jump(Context& c, uint32_t addr, uint32_t return_to) {
   // (the jump lands right after a call; the native call chain unwinds).
   const uint32_t a = addr & 0x1FFFFFFFu;
   if (a == (return_to & 0x1FFFFFFFu) || a == kReturnSentinel) return;
+  note('j', addr, return_to);
   {
     const r5900::Insn before = r5900::decode(mem::read<uint32_t>(c, addr - 8), addr - 8);
     if (before.has_flag(r5900::F_LINK)) return;

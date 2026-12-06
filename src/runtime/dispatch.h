@@ -46,6 +46,8 @@ RecompFn lookup(Context& c, uint32_t addr);
 // address). Uses the recompiled function when there is one, the interpreter
 // otherwise.
 void call(Context& c, uint32_t addr);
+// Prints the last dynamic calls and jumps (for crash reports).
+void dump_recent_calls();
 
 // A computed jump (jr) from recompiled code to an address it has no label
 // for. A jump to return_to is a return; a function start is a tail call. Anywhere else, the rest of the

@@ -318,20 +318,32 @@ uint64_t run_checked(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_
   Registry& r = registry();
   const Snapshot s0(c);
   std::vector<uint8_t> d0(u.data, u.data + u.data_size);
+  // XGKICKs are compared too: where each one points and what is there.
+  std::vector<std::pair<uint32_t, uint64_t>> kicks_a, kicks_b;
+  auto kick_of = [](const uint8_t* data, uint32_t size, uint32_t addr) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < 512; ++i) h = (h ^ data[(addr + i) & (size - 1)]) * 0x100000001b3ull;
+    return std::pair<uint32_t, uint64_t>{addr, h};
+  };
+  VuUnit a = u;
+  a.xgkick = [&](uint32_t addr) {
+    kicks_a.push_back(kick_of(u.data, u.data_size, addr));
+    if (u.xgkick) u.xgkick(addr);
+  };
   uint32_t end_a = 0;
-  const uint64_t pairs_a = run(c, u, start, &end_a, true);
+  const uint64_t pairs_a = run(c, a, start, &end_a, true);
   const Snapshot s1(c);
   std::vector<uint8_t> d1(u.data, u.data + u.data_size);
 
   s0.restore(c);
   VuUnit v = u;
   v.data = d0.data();
-  v.xgkick = nullptr;
+  v.xgkick = [&](uint32_t addr) { kicks_b.push_back(kick_of(d0.data(), u.data_size, addr)); };
   uint32_t end_b = 0;
   const uint64_t pairs_b = run(c, v, start, &end_b, false);
   const Snapshot s2(c);
   ++r.check_runs;
-  if (!(s1 == s2) || d0 != d1 || pairs_a != pairs_b || end_a != end_b) {
+  if (!(s1 == s2) || d0 != d1 || pairs_a != pairs_b || end_a != end_b || kicks_a != kicks_b) {
     if (r.check_mismatches++ < 20) {
       std::fprintf(stderr, "[vu%d] compiled run at %04x differs: pairs %llu/%llu end %04x/%04x", u.index, start,
                    (unsigned long long)pairs_a, (unsigned long long)pairs_b, end_a, end_b);
@@ -342,6 +354,7 @@ uint64_t run_checked(Context& c, const VuUnit& u, uint32_t start, uint32_t* end_
       if (s1.mac != s2.mac || s1.status != s2.status || s1.clip != s2.clip) std::fprintf(stderr, " flags");
       if (std::memcmp(&s1.q, &s2.q, 4) || std::memcmp(&s1.p, &s2.p, 4)) std::fprintf(stderr, " q/p");
       if (d0 != d1) std::fprintf(stderr, " data");
+      if (kicks_a != kicks_b) std::fprintf(stderr, " xgkick(%zu/%zu)", kicks_a.size(), kicks_b.size());
       std::fprintf(stderr, "\n");
     }
   }
