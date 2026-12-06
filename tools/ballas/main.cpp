@@ -21,7 +21,9 @@
 #include "common/versions.h"
 #include "ee/kernel.h"
 #include "gs/vulkan/gs_vulkan.h"
+#include "host/audio_out.h"
 #include "host/display.h"
+#include "iop/audio_driver.h"
 #include "game/disc.h"
 #include "game/patches.h"
 #include "iop/hle_servers.h"
@@ -67,7 +69,7 @@ void dump_state(int) {
 }  // namespace
 
 constexpr const char* kUsage =
-    "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless]\n"
+    "usage: ballas <game.iso> [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
     "              [--gs vulkan|software] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
@@ -81,6 +83,8 @@ int main(int argc, char** argv) {
   std::string vu_capture;
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
+  bool no_audio = false;
+  std::string audio_wav;
   std::string gs_renderer = "vulkan";
   game::PatchOptions patches;
   for (int i = 1; i < argc; ++i) {
@@ -89,6 +93,8 @@ int main(int argc, char** argv) {
     else if (a == "--trace-sif") trace_sif = true;
     else if (a == "--play-movies") patches.skip_movies = false;
     else if (a == "--headless") headless = true;
+    else if (a == "--no-audio") no_audio = true;
+    else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
     else if (a == "--gs" && i + 1 < argc) gs_renderer = argv[++i];
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
@@ -176,10 +182,40 @@ int main(int argc, char** argv) {
   // Controller: the window's keyboard and gamepad, plus any scripted input,
   // copied into the game's pad buffers at every vblank.
   const bool have_window = !headless && display_open;
+  // Sound: the game's voices are mixed on the host and played through SDL
+  // when there is a window.
+  audio::Mixer mixer(iop::SfxDriver::kVoices);
+  host::AudioOut audio_out;
+  bool audio_open = false;
+  if (have_window && !no_audio) {
+    std::string aerr;
+    audio_open = audio_out.open(&mixer, &aerr);
+    if (!audio_open) std::fprintf(stderr, "[ballas] no audio output (%s)\n", aerr.c_str());
+  }
+  // --audio-wav: the mix, paced by guest time, into a WAV file.
+  std::unique_ptr<host::WavWriter> wav;
+  if (!audio_wav.empty()) {
+    wav = std::make_unique<host::WavWriter>();
+    if (!wav->open(audio_wav, audio::kOutputRate)) {
+      std::fprintf(stderr, "[ballas] cannot write %s\n", audio_wav.c_str());
+      wav.reset();
+    }
+  }
   kernel.set_vblank_hook([&] {
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());
     iop::pads().update(c, in);
+    if (wav) {
+      // NTSC: 48000 / 59.94 frames of sound per vblank.
+      static uint64_t written = 0;
+      const uint64_t due = kernel.stats().vblanks * uint64_t(audio::kOutputRate) * 1001 / 60000;
+      if (due > written) {
+        std::vector<float> buf(size_t(due - written) * 2, 0.0f);
+        mixer.mix(buf.data(), int(due - written));
+        wav->write(buf.data(), int(due - written));
+        written = due;
+      }
+    }
     // --stats: wall time per 600 vblanks (10 s of game time) and VU counters.
     if (print_stats && kernel.stats().vblanks % 600 == 0) {
       static auto last = std::chrono::steady_clock::now();
@@ -223,7 +259,8 @@ int main(int argc, char** argv) {
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
   }
 
-  iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); });
+  iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
+                           audio_open || wav ? &mixer : nullptr);
   game::install_patches(patches);
   c.hooks = &kernel;
 

@@ -10,6 +10,10 @@
 #include "ee/sif.h"
 #include "iso/iso9660.h"
 
+namespace ballas::audio {
+class Mixer;
+}
+
 namespace ballas::iop {
 
 // clock returns the guest time in milliseconds (used for audio stream
@@ -18,6 +22,8 @@ namespace ballas::iop {
 // deterministic runs.
 void set_fixed_clock(long long unix_time);
 
-void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock = {});
+// `mixer` receives the game's sound effects; it may be null (no output).
+void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock = {},
+                         audio::Mixer* mixer = nullptr);
 
 }  // namespace ballas::iop

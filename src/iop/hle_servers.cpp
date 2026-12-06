@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
@@ -11,6 +12,7 @@
 #include <set>
 #include <string>
 
+#include "iop/audio_driver.h"
 #include "iop/pad.h"
 #include "runtime/memory.h"
 
@@ -150,7 +152,7 @@ long long g_fixed_clock = 0;
 
 void set_fixed_clock(long long unix_time) { g_fixed_clock = unix_time; }
 
-void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock) {
+void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock, audio::Mixer* mixer) {
   auto cd = std::make_shared<CdState>();
   cd->disc = &disc;
   cd->sif = &sif;
@@ -417,15 +419,17 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uin
   // Second server of the game's audio driver (IOPAUDIO.IRX). fn 0 is its
   // init and must report success (nonzero). fn 1 is the per-frame exchange:
   // the EE sends its request table and gets the driver's state back in the
-  // same layout. Most of it is echoed, so every requested sound is
-  // "accepted"; the streamed track needs a model of the driver's state
-  // machine, because the game waits on it (see AudioTrack).
+  // same layout: sound banks and voices (SfxDriver) and the streamed track
+  // (AudioTrack). The rest is echoed.
   auto track = std::make_shared<AudioTrack>();
-  sif.add_server(0x65686580, "game audio 2", [track, clock, other = silent("game audio 2")](Call& c) -> Bytes {
+  auto sfx = std::make_shared<SfxDriver>(disc, mixer);
+  sif.add_server(0x65686580, "game audio 2", [track, sfx, clock, other = silent("game audio 2")](Call& c) -> Bytes {
     if (c.function == 0) return words({1, 0, 0, 0});
     if (c.function == 1) {
       Bytes r = c.data;
-      track->exchange(r, clock ? clock() : 0);
+      const uint64_t now = clock ? clock() : 0;
+      sfx->exchange(r, now);
+      track->exchange(r, now);
       return r;
     }
     return other(c);

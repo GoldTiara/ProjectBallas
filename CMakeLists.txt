@@ -43,6 +43,8 @@ add_library(ballas_core STATIC
   src/ee/kernel.cpp
   src/ee/sif.cpp
   src/iop/hle_servers.cpp
+  src/iop/audio_driver.cpp
+  src/audio/mixer.cpp
   src/iop/pad.cpp
   src/host/fiber_posix.cpp
 )
@@ -63,7 +65,7 @@ set(BALLAS_GENERATED_DIR "" CACHE PATH "Output directory of ballas-recomp to lin
 # Host window: SDL3 + Vulkan (system packages).
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Vulkan REQUIRED)
-add_library(ballas_display STATIC src/host/display_vulkan.cpp)
+add_library(ballas_display STATIC src/host/display_vulkan.cpp src/host/audio_out.cpp)
 target_include_directories(ballas_display PUBLIC src)
 target_link_libraries(ballas_display PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 target_compile_options(ballas_display PRIVATE -Wno-missing-field-initializers)
