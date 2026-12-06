@@ -165,14 +165,14 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 | 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter | done; the real game runs on generated code |
 | 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging | done |
 | 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work | streaming and input done through HLE (no R3000); memory cards missing |
-| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render | done, including bilinear/trilinear texture filtering, mipmaps, dithering and full-colour output; the radiosity glow (a blurred copy of the frame added back, which leaves a dark halo around characters against a bright sky) is dropped by default; known artifacts: triangular shadows; the software reference diverges from the Vulkan renderer in some cutscenes |
+| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render | done, including bilinear/trilinear texture filtering, mipmaps, dithering and full-colour output; the radiosity glow (a blurred copy of the frame added back, which leaves a dark halo around characters against a bright sky) is dropped by default; the VU's MAX/MINI compare raw bits (denormals included) because the game's microcode uses MAX to copy integer colours, which had left shadows as single triangles; known artifacts: the software reference diverges from the Vulkan renderer in some cutscenes |
 | 5. Audio | SPU2 + IOPAUDIO, radio streams | Menu sound and in-car radio | done through IOPAUDIO HLE; overall volume still to tune |
 | 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes | in progress: cutscenes and free roam work; no video playback or saves |
 | 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution | VU1 recompilation done and the game holds its 30 fps; higher resolution not started |
 | 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
 | 9. Mods and fixes | Hook API, optional fixes, launcher | First documented mods and fixes | in progress: settings file, fix registry, mod manifests with load order, and the launcher done; no file overrides or native mod API yet |
 
-Next steps: rendering quality (triangular shadows, the software reference diverging in cutscenes, higher resolution and anti-aliasing), then memory cards and video playback. In parallel: file overrides for mods, then the native mod API and an in-game menu.
+Next steps: rendering quality (the software reference diverging in cutscenes, higher resolution and anti-aliasing), then memory cards and video playback. In parallel: file overrides for mods, then the native mod API and an in-game menu.
 
 ## 6. Decisions
 

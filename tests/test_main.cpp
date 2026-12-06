@@ -448,8 +448,21 @@ static void test_vu_simd_matches_scalar() {
             case Add: r = fout(a + b); break;
             case Sub: r = fout(a - b); break;
             case Mul: r = fout(fin(fout(a * b))); break;
-            case Max: r = fout(a > b ? a : b); break;
-            case Min: r = fout(a < b ? a : b); break;
+            case Max: case Min: {
+              // Bit patterns compared as sign-magnitude integers, passed through.
+              uint32_t bb = 0;
+              switch (o.src) {
+                case Vec: bb = t.uw[i]; break;
+                case Bc: bb = t.uw[w & 3]; break;
+                case Q: bb = std::bit_cast<uint32_t>(c->vq); break;
+                case I: bb = std::bit_cast<uint32_t>(c->vi_reg); break;
+              }
+              const uint32_t aa = s.uw[i];
+              auto key = [](uint32_t u) { return int32_t(u & 0x80000000u ? u ^ 0x7FFFFFFFu : u); };
+              const bool a_wins = o.kind == Max ? key(aa) > key(bb) : key(aa) < key(bb);
+              r = a_wins ? aa : bb;
+              break;
+            }
           }
         }
         dst.uw[i] = r;

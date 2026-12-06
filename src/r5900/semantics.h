@@ -759,9 +759,29 @@ template <VuBin K>
 inline constexpr unsigned kCleanFs = 1, kCleanFt = 2, kCleanAcc = 4;
 
 // out = f(fs, operand) for enabled lanes, to vf[fd] or ACC.
+// MAX and MINI compare the registers' bits as sign-magnitude integers and
+// return one of them unchanged: denormals and other values the arithmetic
+// clamps pass through, so games use them to move integer data (colours, for
+// one) between registers.
+template <bool IsMax>
+[[gnu::always_inline]] inline __m128i vu_minmax4(__m128i a, __m128i b) {
+  // Sign-magnitude to an ordered signed integer: negatives flip their magnitude.
+  const __m128i mag = _mm_set1_epi32(0x7FFFFFFF);
+  const __m128i ka = _mm_xor_si128(a, _mm_and_si128(_mm_srai_epi32(a, 31), mag));
+  const __m128i kb = _mm_xor_si128(b, _mm_and_si128(_mm_srai_epi32(b, 31), mag));
+  const __m128i a_wins = IsMax ? _mm_cmpgt_epi32(ka, kb) : _mm_cmplt_epi32(ka, kb);
+  return _mm_or_si128(_mm_and_si128(a_wins, a), _mm_andnot_si128(a_wins, b));
+}
+
 template <VuBin K, v4::Src S, bool ToAcc, unsigned Clean = 0>
 [[gnu::always_inline]] inline void vu_bin(Context& c, uint32_t w) {
   if (!ToAcc && !FD(w)) return;
+  if constexpr (K == VuBin::Max || K == VuBin::Min) {
+    const __m128i a = _mm_load_si128(reinterpret_cast<const __m128i*>(&c.vf[FS(w)]));
+    const __m128i b = _mm_castps_si128(v4::operand<S, true>(c, w));
+    v4::store(ToAcc ? c.vacc : c.vf[FD(w)], vu_minmax4<K == VuBin::Max>(a, b), DEST(w));
+    return;
+  }
   const __m128 r = vu_bin4<K>(v4::in<(Clean & kCleanFs) != 0>(c.vf[FS(w)]),
                               v4::operand<S, (Clean & kCleanFt) != 0>(c, w));
   v4::store(ToAcc ? c.vacc : c.vf[FD(w)], v4::out(r), DEST(w));

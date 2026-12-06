@@ -405,7 +405,8 @@ class StaticProgram {
       const Family f = family_of(name);
       // Results through out()/fout(): the arithmetic families, OPMULA,
       // OPMSUB, ITOF. FTOI and ABS store bit patterns.
-      const bool clean_result = f.known || name == "VOPMULA" || name == "VOPMSUB" || name.rfind("VITOF", 0) == 0;
+      // MAX and MINI pass their inputs through unclamped (see sem::vu_minmax4).
+      const bool clean_result = (f.known && f.kind != "Max" && f.kind != "Min") || name == "VOPMULA" || name == "VOPMSUB" || name.rfind("VITOF", 0) == 0;
       if (f.known && f.to_acc) c[32] = uint8_t((c[32] & ~d) | d);
       if (name == "VOPMULA") c[32] = uint8_t(c[32] | 7);
       if (k.ud) {
