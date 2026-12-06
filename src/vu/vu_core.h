@@ -51,19 +51,24 @@ inline void run_macro(Context& c, uint32_t w, uint32_t pc) {
 
 // MAC flags (Z in bits 0-3, S in 4-7; x is the highest bit of each group)
 // and the matching status bits, from the lanes an instruction wrote.
+// Without Mac, only the status: compiled code leaves out MAC flags nothing
+// will read (see vu_emitter.cpp).
+template <bool Mac = true>
 BALLAS_VU_INLINE void update_flags(Context& c, const Reg128& r, uint32_t dest) {
-  // Lane i (x = 0) of a movemask is bit i; MAC flags have x in the highest
-  // bit of each group, the same order as dest.
-  constexpr uint8_t kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
   const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(&r));
   const __m128i mag = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
   const uint32_t zero = uint32_t(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(mag, _mm_setzero_si128()))));
   const uint32_t sign = uint32_t(_mm_movemask_ps(_mm_castsi128_ps(v)));
-  const uint32_t mac = (kReverse[zero] & dest) | ((kReverse[sign] & dest) << 4);
-  c.vmac = mac;
+  // Lane i (x = 0) of a movemask is bit i; dest has x in bit 3.
+  const uint32_t lanes = ((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8);
+  if constexpr (Mac) {
+    // MAC flags have x in the highest bit of each group, the order of dest.
+    constexpr uint8_t kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    c.vmac = (kReverse[zero] & dest) | ((kReverse[sign] & dest) << 4);
+  }
   uint32_t st = c.vstatus & 0xFF0;  // keep sticky and divide flags
-  if (mac & 0x0F) st |= 0x01 | 0x40;
-  if (mac & 0xF0) st |= 0x02 | 0x80;
+  if (zero & lanes) st |= 0x01 | 0x40;
+  if (sign & lanes) st |= 0x02 | 0x80;
   c.vstatus = st;
 }
 
@@ -703,6 +708,7 @@ constexpr bool lower_branches(uint32_t lo_w, uint32_t up_w) {
 //   vis: the flags a flag-reading lower instruction sees
 //   qn, pn: receive Q or P computed by the lower instruction, which appear
 //     later; c.vq and c.vp keep their old values until then
+//   Mac: whether anything can read the MAC flags this pair sets
 //   overwrite(status, clip): FSSET, FCSET or a divide changed the flags; vis
 //     is already updated, overwrite updates the flag events still in flight
 // Flattened: everything it calls is inlined, so the constant words fold
@@ -711,7 +717,7 @@ struct NoOverwrite {
   void operator()(uint32_t, uint32_t) const {}
 };
 
-template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, typename Overwrite>
+template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, bool Mac, typename Overwrite>
 [[gnu::flatten]] BALLAS_VU_INLINE void pair(Context& c, const VuUnit& u, Branch& br, Flags& snap, Flags& vis,
                                             float& qn, float& pn, Overwrite overwrite) {
   static constexpr PairInfo k = decode_pair_info(LO, UP);
@@ -720,11 +726,11 @@ template <uint32_t LO, uint32_t UP, uint32_t PC, auto UpFn, auto LoFn, typename 
   if constexpr (k.scratch != 0) {
     const Reg128 keep = c.vf[k.scratch];
     UpFn(c, k.up_m, PC + 4);
-    update_flags(c, c.vf[k.scratch], k.up_dest);
+    update_flags<Mac>(c, c.vf[k.scratch], k.up_dest);
     c.vf[k.scratch] = keep;
   } else if constexpr (!k.upper_nop) {
     UpFn(c, k.up_m, PC + 4);
-    if constexpr (k.sets_flags) update_flags(c, k.ud ? c.vf[k.ud] : c.vacc, k.up_dest);
+    if constexpr (k.sets_flags) update_flags<Mac>(c, k.ud ? c.vf[k.ud] : c.vacc, k.up_dest);
   }
   c.vf[0] = Reg128{};
   c.vf[0].f[3] = 1.0f;

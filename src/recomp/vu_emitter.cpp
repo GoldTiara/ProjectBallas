@@ -172,20 +172,25 @@ class StaticProgram {
     find_clean();
   }
 
-  // Writes the function body (after its opening brace).
+  // Writes the function body (after its opening brace). The nodes are
+  // emitted twice: the first time records what each one reads and writes
+  // of the flags, to find where the MAC flags are dead (see live_mac).
   void emit() {
-    const int first = node(index_of(p_.entry), Abs{});
-    todo_.push_back(first);
+    std::ostringstream scratch;
+    recording_ = true;
+    walk(scratch);
+    info_by_node_.resize(nodes_.size());
+    live_mac();
+    recording_ = false;
+    nodes_.clear();
+    emitted_.clear();
+    todo_.clear();
+    for (auto& m : states_) m.clear();
+    snap_used_.clear();
+    xs_ = 0;
+    overflows_ = 0;
     std::ostringstream body;
-    while (!todo_.empty()) {
-      int id = todo_.back();
-      todo_.pop_back();
-      while (id >= 0 && !emitted_[size_t(id)]) {
-        emitted_[size_t(id)] = true;
-        body << " L" << id << ":\n";
-        id = emit_node(body, id);
-      }
-    }
+    walk(body);
     o_ << "  uint64_t np = s.pairs, cyc = 0;\n";
     o_ << "  const uint64_t t0 = s.pipe.time();\n";
     o_ << "  Flags v = s.pipe.visible(), fd;\n";
@@ -198,7 +203,121 @@ class StaticProgram {
     o_ << body.str();
   }
 
+  void walk(std::ostringstream& body) {
+    const int first = node(index_of(p_.entry), Abs{});
+    todo_.push_back(first);
+    while (!todo_.empty()) {
+      int id = todo_.back();
+      todo_.pop_back();
+      while (id >= 0 && !emitted_[size_t(id)]) {
+        emitted_[size_t(id)] = true;
+        body << " L" << id << ":\n";
+        if (recording_) {
+          if (info_by_node_.size() <= size_t(id)) info_by_node_.resize(size_t(id) + 1);
+          cur_ = &info_by_node_[size_t(id)];
+          *cur_ = {};
+        }
+        id = emit_node(body, id);
+        cur_ = nullptr;
+      }
+    }
+  }
+
+  // What a node does with the flag variables, in order (recorded in the
+  // first pass): copies, the MAC flags its upper instruction sets (M), its
+  // event (f<i> = M), the variable its lower instruction reads, then each
+  // way out with the copies on it.
+  using Copies = std::vector<std::pair<int, int>>;  // dst, src
+  struct Out {
+    int target = -1;  // node, or -1: leaves the program (reads M and uses)
+    Copies copies;
+    std::vector<int> uses;
+  };
+  struct NodeFlags {
+    Copies pre;
+    bool def_m = false;
+    int snap = -1;
+    int reads = -1;
+    std::vector<Out> outs;
+  };
+
+  int m_var() const { return int(1 + p_.pairs.size() + 16); }
+
+  void record_out(int target, const Copies& copies, std::vector<int> uses) {
+    if (cur_) cur_->outs.push_back({target, copies, std::move(uses)});
+  }
+
+  // Backward liveness of the flag variables over the nodes; a node needs to
+  // compute MAC flags only where M is live after its upper instruction.
+  void live_mac() {
+    const size_t n = info_by_node_.size(), nv = size_t(m_var()) + 1, words = (nv + 63) / 64;
+    using Set = std::vector<uint64_t>;
+    auto has = [](const Set& x, int v) { return (x[size_t(v) >> 6] >> (v & 63)) & 1; };
+    auto add = [](Set& x, int v) { x[size_t(v) >> 6] |= 1ull << (v & 63); };
+    auto del = [](Set& x, int v) { x[size_t(v) >> 6] &= ~(1ull << (v & 63)); };
+    auto copy_back = [&](Set& live, const Copies& copies) {  // parallel copies, backwards
+      std::vector<int> srcs;
+      for (const auto& [dst, src] : copies)
+        if (has(live, dst)) srcs.push_back(src);
+      for (const auto& [dst, src] : copies) del(live, dst);
+      for (int v : srcs) add(live, v);
+    };
+    std::vector<Set> in(n, Set(words, 0));
+    need_mac_.assign(n, true);
+    std::vector<std::vector<int>> preds(n);
+    for (size_t i = 0; i < n; ++i)
+      for (const Out& o : info_by_node_[i].outs)
+        if (o.target >= 0) preds[size_t(o.target)].push_back(int(i));
+    std::vector<int> work;
+    for (size_t i = 0; i < n; ++i) work.push_back(int(i));
+    std::vector<bool> queued(n, true);
+    while (!work.empty()) {
+      const int i = work.back();
+      work.pop_back();
+      queued[size_t(i)] = false;
+      const NodeFlags& f = info_by_node_[size_t(i)];
+      Set live(words, 0);
+      for (const Out& o : f.outs) {
+        Set x(words, 0);
+        if (o.target >= 0) {
+          x = in[size_t(o.target)];
+        } else {
+          add(x, m_var());
+          for (int v : o.uses) add(x, v);
+        }
+        copy_back(x, o.copies);
+        for (size_t w = 0; w < words; ++w) live[w] |= x[w];
+      }
+      if (f.reads >= 0) add(live, f.reads);
+      if (f.snap >= 0) {
+        const bool used = has(live, f.snap);
+        del(live, f.snap);
+        if (used) add(live, m_var());
+      }
+      if (f.def_m) {
+        need_mac_[size_t(i)] = has(live, m_var());
+        del(live, m_var());
+      }
+      copy_back(live, f.pre);
+      if (live != in[size_t(i)]) {
+        in[size_t(i)] = std::move(live);
+        for (int p : preds[size_t(i)])
+          if (!queued[size_t(p)]) queued[size_t(p)] = true, work.push_back(p);
+      }
+    }
+  }
+
   size_t nodes() const { return nodes_.size(); }
+  size_t mac_skipped() const {
+    size_t n = 0;
+    for (size_t i = 0; i < info_by_node_.size(); ++i) n += info_by_node_[i].def_m && !need_mac_[i];
+    return n;
+  }
+  size_t mac_set() const {
+    size_t n = 0;
+    for (const NodeFlags& f : info_by_node_) n += f.def_m;
+    return n;
+  }
   size_t overflows() const { return overflows_; }
 
  private:
@@ -354,13 +473,15 @@ class StaticProgram {
 
   // Moves the flag values into the canonical variables (v, then x0, x1...
   // for the events in order), so that paths joining here agree.
-  void canonicalize(std::ostringstream& o, Abs& s) {
+  Copies canonicalize(std::ostringstream& o, Abs& s) {
+    Copies copies;
     std::string load, store;
     int n = 0;
     if (s.vis != 0) {
       load += "const Flags t" + std::to_string(n) + " = " + var(s.vis) + "; ";
       store += "v = t" + std::to_string(n) + "; ";
       ++n;
+      copies.push_back({0, s.vis});
       s.vis = 0;
     }
     for (int i = 0; i < s.nev; ++i) {
@@ -369,13 +490,19 @@ class StaticProgram {
       load += "const Flags t" + std::to_string(n) + " = " + var(s.ev[i].var) + "; ";
       store += var(want) + " = t" + std::to_string(n) + "; ";
       ++n;
+      copies.push_back({want, s.ev[i].var});
       s.ev[i].var = want;
     }
     if (n) o << "  { " << load << store << "}\n";
+    return copies;
   }
 
   // Leaves the program: the interpreter continues from this state.
-  void exit(std::ostringstream& o, const std::string& pc, const std::string& pend, const Abs& s) {
+  void exit(std::ostringstream& o, const std::string& pc, const std::string& pend, const Abs& s,
+            const Copies& copies = {}) {
+    std::vector<int> uses{s.vis};
+    for (int i = 0; i < s.nev; ++i) uses.push_back(s.ev[i].var);
+    record_out(-1, copies, uses);
     o << "  {\n";
     o << "    s.pc = " << pc << ";\n";
     o << "    s.pending.target = " << pend << ";\n";
@@ -413,16 +540,18 @@ class StaticProgram {
       exit(o, hex(pc), pend_expr(s.pend), s);
       return -1;
     }
-    if (join_[size_t(pair)]) canonicalize(o, s);
+    Copies copies;
+    if (join_[size_t(pair)]) copies = canonicalize(o, s);
     const int id = node(pair, s);
     if (id < 0) {
-      exit(o, hex(pc), pend_expr(s.pend), s);
+      exit(o, hex(pc), pend_expr(s.pend), s, copies);
       return -1;
     }
     if (pc <= from_pc) {
       o << "  if (np >= kMaxPairs)\n";
-      exit(o, hex(pc), pend_expr(s.pend), s);
+      exit(o, hex(pc), pend_expr(s.pend), s, copies);
     }
+    record_out(id, copies, {});
     if (may_fall && !emitted_[size_t(id)]) return id;
     o << "  goto L" << id << ";\n";
     if (!emitted_[size_t(id)]) todo_.push_back(id);
@@ -475,6 +604,7 @@ class StaticProgram {
       const int16_t mine = int16_t(1 + n.pair);
       if (s.vis == mine) {
         o << "  v = " << var(mine) << ";\n";
+        if (cur_) cur_->pre.push_back({0, mine});
         s.vis = 0;
       }
       for (int i = 0; i < s.nev; ++i)
@@ -482,9 +612,11 @@ class StaticProgram {
           int j = 0;
           while (s.uses(xvar(j))) ++j;
           o << "  " << var(xvar(j)) << " = " << var(mine) << ";\n";
+          if (cur_) cur_->pre.push_back({xvar(j), mine});
           s.ev[i].var = xvar(j);
         }
       snap = var(mine);
+      if (cur_) cur_->snap = mine;
       snap_used_.insert(n.pair);
       s.ev[s.nev++] = {4, mine};
       if (h.wreg)
@@ -503,10 +635,17 @@ class StaticProgram {
       }
       overwrite += " }";
     }
+    if (cur_) {
+      cur_->def_m = k.sets_flags || k.scratch;
+      // FMEQ, FMAND, FMOR: the lower instructions that read MAC flags.
+      const uint32_t lop = q.lo >> 25;
+      if (!k.lower_nop && (lop == 0x18 || lop == 0x1A || lop == 0x1B)) cur_->reads = s.vis;
+    }
+    const bool mac = recording_ || need_mac_[size_t(id)];
     const std::string up_fn = upper_fn(size_t(n.pair));
     const std::string lo_fn = (!k.lower_nop && k.lower_macro) ? op_ref(k.lo_m) : "nullptr";
-    o << "  pair<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", " << lo_fn
-      << ">(c, u, br, " << snap << ", " << var(s.vis) << ", qn, pn, " << overwrite << ");\n";
+    o << "  pair<" << hex(q.lo, 8) << ", " << hex(q.up, 8) << ", " << hex(q.pc) << ", " << up_fn << ", " << lo_fn << ", "
+      << (mac ? "true" : "false") << ">(c, u, br, " << snap << ", " << var(s.vis) << ", qn, pn, " << overwrite << ");\n";
     if (h.q_lat) s.qb = true, s.qrel = h.q_lat;
     if (h.p_lat) s.pb = true, s.prel = h.p_lat;
     if (h.lower_wreg && h.lower_wreg != h.wreg)
@@ -521,6 +660,7 @@ class StaticProgram {
       o << "  s.pc = " << hex(q.pc) << ";\n";
       o << "  s.pairs = np;\n";
       o << "  return true;\n";
+      record_out(-1, {}, {});
       return -1;
     }
     if (k.ebit) s.end_next = true;
@@ -568,12 +708,16 @@ class StaticProgram {
   std::vector<int> todo_;
   std::set<int> snap_used_;
   std::vector<Lanes> clean_;
+  bool recording_ = false;
+  std::vector<NodeFlags> info_by_node_;
+  NodeFlags* cur_ = nullptr;
+  std::vector<bool> need_mac_;
   int xs_ = 0;
   size_t overflows_ = 0;
 };
 
 struct ProgramStats {
-  size_t pairs = 0, nodes = 0, overflows = 0;
+  size_t pairs = 0, nodes = 0, overflows = 0, mac_set = 0, mac_skipped = 0;
 };
 
 // One program: its words (to check that micro memory still holds them) and
@@ -598,6 +742,8 @@ void emit_program(std::ostringstream& o, const VuProgram& p, const std::string& 
   stats.pairs += p.pairs.size();
   stats.nodes += sp.nodes();
   stats.overflows += sp.overflows();
+  stats.mac_set += sp.mac_set();
+  stats.mac_skipped += sp.mac_skipped();
 }
 
 size_t span_count(const VuProgram& p) {
@@ -687,8 +833,8 @@ std::vector<OutputFile> emit_vu(std::vector<VuProgram> programs, const std::stri
     file_fns.push_back(fname);
   }
 
-  std::fprintf(stderr, "vu: %zu pairs as %zu nodes, %zu states over the limit\n", stats.pairs, stats.nodes,
-               stats.overflows);
+  std::fprintf(stderr, "vu: %zu pairs as %zu nodes, %zu states over the limit, MAC flags needed by %zu of %zu\n",
+               stats.pairs, stats.nodes, stats.overflows, stats.mac_set - stats.mac_skipped, stats.mac_set);
   std::ostringstream m;
   m << "// Generated by ballas-recomp --vu1. Do not commit.\n";
   m << "#include <cstddef>\n\n";
