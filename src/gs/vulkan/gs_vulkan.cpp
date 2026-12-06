@@ -85,8 +85,6 @@ struct VulkanBackend::Impl {
   uint32_t queue_family = 0;
   VkQueue queue = VK_NULL_HANDLE;
   VkCommandPool pool = VK_NULL_HANDLE;
-  VkCommandBuffer cmd = VK_NULL_HANDLE;
-  VkFence fence = VK_NULL_HANDLE;
 
   struct Buffer {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -95,11 +93,24 @@ struct VulkanBackend::Impl {
     void* ptr = nullptr;
   };
   // Bindings: 0 vram, 1 prims, 2 states, 3 upload data, 4 clut, 5 temp.
-  Buffer vram, prims_buf, states_buf, data_buf, clut, temp, readback;
+  Buffer vram, clut, temp, readback;
+
+  // Submissions alternate between slots, so the CPU records the next batch
+  // while the GPU runs the last one. Each slot owns the inputs its batch reads.
+  struct Slot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    Buffer prims, states, data;
+    bool busy = false;
+  };
+  static constexpr int kSlots = 2;
+  Slot slots[kSlots];
+  int cur = 0;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;  // the one being recorded
 
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
-  VkDescriptorSet set = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline draw_pipe = VK_NULL_HANDLE, upload_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE,
              clut_pipe = VK_NULL_HANDLE;
@@ -153,18 +164,19 @@ struct VulkanBackend::Impl {
   }
 
   // Host-visible input buffer of at least `size` bytes.
-  bool ensure_input(Buffer& b, VkDeviceSize size, uint32_t binding) {
+  // The slot must be idle: its descriptor set is updated.
+  bool ensure_input(Slot& s, Buffer& b, VkDeviceSize size, uint32_t binding) {
     if (b.buf && b.size >= size) return true;
     free_buffer(b);
     size = std::max<VkDeviceSize>(size + size / 2, 64 * 1024);
     if (!make_buffer(b, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
       return false;
-    bind(binding, b);
+    bind(s.set, binding, b);
     return true;
   }
 
-  void bind(uint32_t binding, const Buffer& b) {
+  void bind(VkDescriptorSet set, uint32_t binding, const Buffer& b) {
     VkDescriptorBufferInfo info{b.buf, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = set;
@@ -260,13 +272,15 @@ struct VulkanBackend::Impl {
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = queue_family;
     if (vkCreateCommandPool(device, &cpci, nullptr, &pool) != VK_SUCCESS) return fail("vkCreateCommandPool failed");
-    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cbai.commandPool = pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    vkAllocateCommandBuffers(device, &cbai, &cmd);
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkCreateFence(device, &fci, nullptr, &fence);
+    for (Slot& s : slots) {
+      VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+      cbai.commandPool = pool;
+      cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cbai.commandBufferCount = 1;
+      vkAllocateCommandBuffers(device, &cbai, &s.cmd);
+      VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      vkCreateFence(device, &fci, nullptr, &s.fence);
+    }
 
     // Descriptors and pipelines.
     VkDescriptorSetLayoutBinding binds[6];
@@ -281,17 +295,19 @@ struct VulkanBackend::Impl {
     dslci.bindingCount = 6;
     dslci.pBindings = binds;
     vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout);
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * kSlots};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    dpci.maxSets = kSlots;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &ps;
     vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool);
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    dsai.descriptorPool = desc_pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &set_layout;
-    vkAllocateDescriptorSets(device, &dsai, &set);
+    for (Slot& s : slots) {
+      VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      dsai.descriptorPool = desc_pool;
+      dsai.descriptorSetCount = 1;
+      dsai.pSetLayouts = &set_layout;
+      vkAllocateDescriptorSets(device, &dsai, &s.set);
+    }
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -319,31 +335,37 @@ struct VulkanBackend::Impl {
         !make_buffer(readback, kVramSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
       return fail("out of host-visible memory");
-    bind(0, vram);
-    bind(4, clut);
-    bind(5, temp);
-    if (!ensure_input(prims_buf, sizeof(DrawPrim), 1) || !ensure_input(states_buf, sizeof(DrawState), 2) ||
-        !ensure_input(data_buf, 4, 3))
-      return fail("out of host-visible memory");
+    for (Slot& s : slots) {
+      bind(s.set, 0, vram);
+      bind(s.set, 4, clut);
+      bind(s.set, 5, temp);
+      if (!ensure_input(s, s.prims, sizeof(DrawPrim), 1) || !ensure_input(s, s.states, sizeof(DrawState), 2) ||
+          !ensure_input(s, s.data, 4, 3))
+        return fail("out of host-visible memory");
+    }
 
     // Local memory starts zeroed, like Memory.
+    acquire();
     begin();
     vkCmdFillBuffer(cmd, vram.buf, 0, VK_WHOLE_SIZE, 0);
     vkCmdFillBuffer(cmd, clut.buf, 0, VK_WHOLE_SIZE, 0);
-    submit_and_wait();
+    submit(true);
     return true;
   }
 
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
-      for (Buffer* b : {&vram, &prims_buf, &states_buf, &data_buf, &clut, &temp, &readback}) free_buffer(*b);
+      for (Buffer* b : {&vram, &clut, &temp, &readback}) free_buffer(*b);
+      for (Slot& s : slots) {
+        for (Buffer* b : {&s.prims, &s.states, &s.data}) free_buffer(*b);
+        if (s.fence) vkDestroyFence(device, s.fence, nullptr);
+      }
       for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe})
         if (p) vkDestroyPipeline(device, p, nullptr);
       if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
       if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
-      if (fence) vkDestroyFence(device, fence, nullptr);
       if (pool) vkDestroyCommandPool(device, pool, nullptr);
       vkDestroyDevice(device, nullptr);
       device = VK_NULL_HANDLE;
@@ -352,21 +374,48 @@ struct VulkanBackend::Impl {
     instance = VK_NULL_HANDLE;
   }
 
+  void wait(Slot& s) {
+    if (!s.busy) return;
+    vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(device, 1, &s.fence);
+    s.busy = false;
+  }
+
+  // Waits for the current slot's last batch, so its inputs can be rewritten.
+  Slot& acquire() {
+    Slot& s = slots[cur];
+    wait(s);
+    return s;
+  }
+
   void begin() {
+    cmd = slots[cur].cmd;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
   }
 
-  void submit_and_wait() {
+  // Submits the current slot and moves to the next. Batches run in submission
+  // order: each ends with a barrier that orders it before the next one.
+  void submit(bool wait_done) {
+    Slot& s = slots[cur];
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(queue, 1, &si, fence);
-    vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(device, 1, &fence);
+    vkQueueSubmit(queue, 1, &si, s.fence);
+    s.busy = true;
+    if (wait_done) wait(s);
+    cur = (cur + 1) % kSlots;
+  }
+
+  void end_barrier() {
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                VK_ACCESS_TRANSFER_WRITE_BIT);
   }
 
   void barrier(VkPipelineStageFlags src, VkAccessFlags src_access, VkPipelineStageFlags dst, VkAccessFlags dst_access) {
@@ -481,19 +530,20 @@ struct VulkanBackend::Impl {
   void flush(Memory* mem) {
     close_run();
     if (cmds.empty() && !mem) return;
-    if (!ensure_input(prims_buf, std::max<size_t>(1, prims.size()) * sizeof(DrawPrim), 1) ||
-        !ensure_input(states_buf, std::max<size_t>(1, states.size()) * sizeof(DrawState), 2) ||
-        !ensure_input(data_buf, std::max<size_t>(1, data.size()) * 4, 3)) {
+    Slot& s = acquire();
+    if (!ensure_input(s, s.prims, std::max<size_t>(1, prims.size()) * sizeof(DrawPrim), 1) ||
+        !ensure_input(s, s.states, std::max<size_t>(1, states.size()) * sizeof(DrawState), 2) ||
+        !ensure_input(s, s.data, std::max<size_t>(1, data.size()) * 4, 3)) {
       std::fprintf(stderr, "[gs] out of host-visible memory, dropping %zu commands\n", cmds.size());
       cmds.clear();
       return;
     }
-    if (!prims.empty()) std::memcpy(prims_buf.ptr, prims.data(), prims.size() * sizeof(DrawPrim));
-    if (!states.empty()) std::memcpy(states_buf.ptr, states.data(), states.size() * sizeof(DrawState));
-    if (!data.empty()) std::memcpy(data_buf.ptr, data.data(), data.size() * 4);
+    if (!prims.empty()) std::memcpy(s.prims.ptr, prims.data(), prims.size() * sizeof(DrawPrim));
+    if (!states.empty()) std::memcpy(s.states.ptr, states.data(), states.size() * sizeof(DrawState));
+    if (!data.empty()) std::memcpy(s.data.ptr, data.data(), data.size() * 4);
 
     begin();
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s.set, 0, nullptr);
     VkPipeline bound = VK_NULL_HANDLE;
     auto use = [&](VkPipeline p) {
       if (p != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bound = p);
@@ -538,7 +588,8 @@ struct VulkanBackend::Impl {
       barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               VK_ACCESS_HOST_READ_BIT);
     }
-    submit_and_wait();
+    end_barrier();
+    submit(mem != nullptr);
     if (mem) std::memcpy(mem->data(), readback.ptr, kVramSize);
     prims.clear();
     states.clear();
@@ -578,12 +629,14 @@ void VulkanBackend::sync(Memory& mem) { impl_->flush(&mem); }
 void VulkanBackend::load_memory(const Memory& mem) {
   Impl& m = *impl_;
   m.flush(nullptr);
-  if (!m.ensure_input(m.data_buf, Memory::kSize, 3)) return;
-  std::memcpy(m.data_buf.ptr, mem.data(), Memory::kSize);
+  Impl::Slot& s = m.acquire();
+  if (!m.ensure_input(s, s.data, Memory::kSize, 3)) return;
+  std::memcpy(s.data.ptr, mem.data(), Memory::kSize);
   m.begin();
   VkBufferCopy region{0, 0, Memory::kSize};
-  vkCmdCopyBuffer(m.cmd, m.data_buf.buf, m.vram.buf, 1, &region);
-  m.submit_and_wait();
+  vkCmdCopyBuffer(m.cmd, s.data.buf, m.vram.buf, 1, &region);
+  m.end_barrier();
+  m.submit(true);
 }
 
 }  // namespace ballas::gs
