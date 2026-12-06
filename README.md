@@ -10,7 +10,7 @@ Supported version: **SLUS-20946 (NTSC-U) v3.00**, executable SHA-1 `5a4edc609864
 
 ## Status
 
-Phase 1 in progress (EE recompiler). See the architecture and roadmap in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The game boots from the user's ISO, runs through recompiled EE code, and is playable with picture and sound: menus, cutscenes and free roam work. Rendering is at the PS2's native resolution and still has known artifacts. Architecture, current state and roadmap are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Component | Location | Status |
 |---|---|---|
@@ -19,18 +19,27 @@ Phase 1 in progress (EE recompiler). See the architecture and roadmap in [docs/A
 | `.NM` overlay parser (CodeWarrior MWo3 format) | `src/elf/mwo3.*` | done |
 | R5900 decoder/disassembler (MIPS III, MMI, COP0, COP1, COP2/VU0 macro) | `src/r5900/` | done |
 | `ballas-inspect` | `tools/ballas-inspect/` | done |
-| Disc/module loader (main ELF + overlays) | `src/game/` | done |
+| Disc/module loader (main ELF + overlays) and game patches | `src/game/` | done |
 | Function discovery (`ballas-analyze`) | `src/analysis/`, `tools/ballas-analyze/` | done |
 | Instruction semantics (shared by interpreter and generated code) | `src/r5900/semantics.h` | done (a few unused MMI ops pending) |
 | Reference interpreter and runtime dispatch | `src/runtime/` | done |
 | C++ generator (`ballas-recomp`) | `src/recomp/`, `tools/ballas-recomp/` | done |
 | Differential tests (interpreter vs generated code) | `tests/difftest/` | done |
+| HLE EE kernel (threads on host fibers, semaphores, alarms, INTC, DMAC, timers, VSYNC) and SIF RPC | `src/ee/`, `src/host/fiber*` | done |
+| VIF0/VIF1, VU0 micro mode, VU1 interpreter | `src/vu/` | done |
 | VU1 microprogram compiler (`ballas-recomp --vu1`) | `src/vu/vu_core.h`, `src/recomp/vu_emitter.*` | done |
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
+| GIF and GS (software reference rasterizer) | `src/gs/` | done |
+| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; native resolution only, no dithering yet |
+| Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
+| IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
+| Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
+| Video playback (IPU) | | not started (intro movies are skipped) |
+| Saves (memory cards) | | not started |
 
 ## Building
 
-Requires CMake 3.24+, a C++20 compiler (clang recommended) and optionally Ninja.
+Requires CMake 3.24+, a C++20 compiler (clang recommended), SDL3, the Vulkan headers and loader, `glslc` (shaderc) and optionally Ninja.
 
 ```bash
 CXX=clang++ cmake -S . -B build -G Ninja
@@ -66,6 +75,18 @@ Other commands:
 ./build/ballas path/to/game.iso
 ```
 
+Without generated code the runner executes the game in the reference
+interpreter, which is slow. For full speed, generate the C++ and link it in
+(the output comes from the game: keep it under `build/`):
+
+```bash
+./build/ballas-recomp path/to/game.iso -o build/generated
+```
+
+```bash
+cmake -S . -B build -DBALLAS_GENERATED_DIR=$PWD/build/generated && cmake --build build
+```
+
 Controls (a connected gamepad also works, with the usual PlayStation layout):
 
 | Keys | Pad |
@@ -83,6 +104,16 @@ Controls (a connected gamepad also works, with the usual PlayStation layout):
 
 `--pad-script "<first>-<last>:<inputs>,..."` plays scripted input by vblank
 number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cross"`.
+
+Other options:
+
+- `--headless`: no window or sound output.
+- `--no-audio`: no sound output; `--audio-wav <file>` also writes the mixed sound to a WAV file (works headless).
+- `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
+- `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.
+- `--play-movies`: try to play the intro movies (skipped by default; there is no IPU yet).
+- `--deterministic`: fixed clock and guest time independent of the host, so runs repeat exactly (for debugging and benchmarks; with `--stats` it also prints a RAM hash).
+- `--trace-syscalls`, `--trace-sif`: log EE syscalls and SIF RPC calls. `BALLAS_TRACE_AUDIO=1` logs the audio driver.
 
 The game runs on the host clock: when emulation falls behind it drops frames,
 as a PS2 game does under load, and keeps its real speed. `--no-realtime`

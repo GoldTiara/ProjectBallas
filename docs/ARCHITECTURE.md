@@ -1,6 +1,6 @@
 # ProjectBallas: disc analysis and recompilation architecture
 
-December 4, 2026
+Written December 4, 2026; last updated December 6, 2026. Sections 1 to 3 describe the disc and prior art, section 4 the architecture as planned, with notes where the implementation went another way, and section 5 where things stand.
 
 Goal: statically recompile GTA San Andreas for PS2 into a native Linux executable with a Vulkan renderer, then Windows, mods and optional bug fixes. Academic project. Hard rule: nothing from the game (executable, assets, code generated from it) goes into any repository; users supply their own ISO and everything derived from it is generated on their machine.
 
@@ -125,8 +125,9 @@ User ISO ──► ballas-iso (ISO9660 reader + hash check)
 
 - Memory: 32 MB RDRAM with mirrors (cached, uncached, uncached-accelerated), 16 KB scratchpad, mapped hardware registers.
 - HLE EE kernel: threads (host fibers, as in N64ModernRuntime), semaphores, alarms, INTC and DMAC handlers, syscalls.
-- DMAC, INTC, timers and VSYNC driven by a simple event scheduler paced by the host frame.
+- DMAC, INTC, timers and VSYNC driven by a simple event scheduler. The guest clock follows the host clock (the game idles in real time between frames); `--deterministic` makes guest time independent of the host so runs repeat exactly.
 - SIF: RPC between EE and IOP.
+- Game patches (`src/game/patches.*`) override a few functions of the known version, such as skipping the intro movies.
 
 ### 4.4 Graphics (Vulkan)
 
@@ -135,9 +136,13 @@ Two levels, in this order:
 1. **Accurate baseline (low level):** DMAC → VIF1 → VU1 → GIF → GS translated to Vulkan (primitives, 4 MB local VRAM, CLUTs, blending, alpha test, render-to-texture). This gets everything on screen, including HUD and effects, and serves as the correctness reference. PCSX2's hardware renderer is the main reference.
 2. **High level (later):** hook RenderWare and game render functions (atomics, Im2D/Im3D) and draw with our own Vulkan renderer, using librw-style geometry and texture loading. This enables real widescreen, high resolution without artifacts, longer draw distance and graphics mods.
 
-Stack: Vulkan 1.3 with volk + VMA, SDL3 for window, input and audio.
+Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were considered but are not used).
+
+**As implemented:** the baseline is a GS emulator rather than a PCSX2-style hardware renderer. `Gs` (`src/gs/gs.*`) decodes registers and assembles primitives; a backend does the pixel work. The software backend in `gs.cpp` is the correctness reference. The Vulkan backend (`src/gs/vulkan/`) rasterizes in compute shaders straight into an emulated 4 MB GS local memory, with the GS's own swizzled formats, so render-to-texture, CLUT loads and readbacks behave exactly as on hardware. The cost is that output is at the PS2's native resolution (640x448). Higher resolution, anti-aliasing and full-colour output need either upscaled shadow buffers alongside GS memory or the high-level renderer. The window shows the frame one step late, so the CPU records the next frame while the GPU draws the current one.
 
 ### 4.5 IOP
+
+**As implemented:** there is no IOP processor emulation. Every IOP service the game calls over SIF RPC is replaced in C++ on the host (`src/iop/`): disc access (CDVDFSV, which also serves the streaming reads), module loading, the heap, pads, and the audio driver. Rockstar's IOPAUDIO protocol turned out to be a per-frame table exchange, which was reverse engineered from the EE side (CAEAudioHardware). `AudioDriver` (`src/iop/audio_driver.*`) loads SFX banks and streamed tracks from the ISO, decodes SPU ADPCM and drives a software mixer (`src/audio/`) whose output goes to SDL3 (`src/host/audio_out.*`). The state the game sees does not depend on the mixer, so headless and deterministic runs are unaffected. Memory cards answer "no card" and there is no IPU yet. The original plan follows.
 
 - R3000A interpreter running the original IRX modules read from the ISO (the R3000 is simple and slow, so interpretation is fine) alongside HLE of the IOPRP300 system modules.
 - HLE at the host boundary: CDVDMAN and CDSTREAM read sectors from the ISO; PADMAN uses gamepads via SDL3; MCMAN/MCSERV store saves as files.
@@ -150,22 +155,22 @@ Stack: Vulkan 1.3 with volk + VMA, SDL3 for window, input and audio.
 - Bug fixes as options in a config file, off by default to keep original behavior.
 - Replaceable assets through an overrides directory next to the ISO.
 
-## 5. Roadmap
+## 5. Roadmap and current state
 
-| Phase | Deliverable | Done when |
-|---|---|---|
-| 0. Tooling | ISO reader, hash check, ELF/MWo3 parser, R5900 disassembler | Full ELF and overlay report generated from the ISO (**done**) |
-| 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter (**done** with synthetic programs; real game code next) |
-| 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging |
-| 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work |
-| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render |
-| 5. Audio | SPU2 + IOPAUDIO, radio streams | Menu sound and in-car radio |
-| 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes |
-| 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution |
-| 8. Windows | clang-cl/MSVC build | Parity with Linux |
-| 9. Mods and fixes | Hook API, optional fixes | First documented mods and fixes |
+| Phase | Deliverable | Done when | Status (2026-12-06) |
+|---|---|---|---|
+| 0. Tooling | ISO reader, hash check, ELF/MWo3 parser, R5900 disassembler | Full ELF and overlay report generated from the ISO | done |
+| 1. Recompiler | Full EE decoding, function discovery, C++ emitter, differential tests | Test homebrew runs identically to the interpreter | done; the real game runs on generated code |
+| 2. Minimal runtime | Memory, HLE kernel, threads, DMAC/INTC, SIF, CD HLE | Game boots, loads INIT.NM and reaches the main loop with logging | done |
+| 3. IOP | R3000 interpreter + CD, pad and memory card HLE | Streaming and input work | streaming and input done through HLE (no R3000); memory cards missing |
+| 4. Baseline graphics | Interpreted VIF1/VU1, GIF, GS → Vulkan | Logos, main menu and loading screen render | done; gameplay and cutscenes render, with known artifacts (16-bit output without dithering, ghosting around characters, broken minimap border) |
+| 5. Audio | SPU2 + IOPAUDIO, radio streams | Menu sound and in-car radio | done through IOPAUDIO HLE; overall volume still to tune |
+| 6. Playable | Overlays (video, cutscenes, saves), stability | First mission completes | in progress: cutscenes and free roam work; no video playback or saves |
+| 7. Performance | VU microprogram recompilation, high-level renderer, widescreen | Stable 60 fps at high resolution | VU1 recompilation done and the game holds its 30 fps; higher resolution not started |
+| 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
+| 9. Mods and fixes | Hook API, optional fixes | First documented mods and fixes | function overrides exist (used by the game patches); no mod API yet |
 
-Phases 0 and 1 carry most of the technical risk, and both can progress without any graphics.
+Next steps: rendering quality (dithering or full-colour output, the ghosting and minimap artifacts, higher resolution and anti-aliasing), then memory cards and video playback.
 
 ## 6. Decisions
 
