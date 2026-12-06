@@ -139,7 +139,9 @@ Other options:
 The game runs on the host clock: when emulation falls behind it drops frames,
 as a PS2 game does under load, and keeps its real speed. `--no-realtime`
 takes GS and VU1 emulation time out of the guest clock instead, so the game
-slows down rather than dropping frames. `--stats` prints the host time taken
+slows down rather than dropping frames. Loading screens (frames with almost
+no 3D work) skip their idle time, so the game loads faster than on a PS2.
+`--stats` prints the host time taken
 by every 600 vblanks (10 s of game time).
 
 ### Compiled VU1 microprograms

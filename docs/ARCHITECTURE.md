@@ -125,7 +125,7 @@ User ISO ──► ballas-iso (ISO9660 reader + hash check)
 
 - Memory: 32 MB RDRAM with mirrors (cached, uncached, uncached-accelerated), 16 KB scratchpad, mapped hardware registers.
 - HLE EE kernel: threads (host fibers, as in N64ModernRuntime), semaphores, alarms, INTC and DMAC handlers, syscalls.
-- DMAC, INTC, timers and VSYNC driven by a simple event scheduler. The guest clock follows the host clock (the game idles in real time between frames); `--deterministic` makes guest time independent of the host so runs repeat exactly.
+- DMAC, INTC, timers and VSYNC driven by a simple event scheduler. The guest clock follows the host clock (the game idles in real time between frames, except on loading screens, recognised by their near-zero VU1 work, where idle time is skipped); `--deterministic` makes guest time independent of the host so runs repeat exactly.
 - SIF: RPC between EE and IOP.
 - Game patches (`src/game/patches.*`) override a few functions of the known version, such as skipping the intro movies.
 

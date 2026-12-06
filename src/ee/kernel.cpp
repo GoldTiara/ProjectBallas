@@ -420,10 +420,14 @@ void Kernel::poll_events(bool idle) {
     const uint64_t timer = next_timer_event(now_cycles());
     if (timer != UINT64_MAX) next = std::min(next, (timer + kCyclesPerHsync - 1) / kCyclesPerHsync);
     if (next > now) {
-      if (realtime_ && !deterministic_) {
-        // Real-time runs wait for it, so the game keeps the pace of the
-        // host clock (and of the sound it plays). Short sleeps: an
-        // interrupt can come sooner than the next scheduled event.
+      // Real-time runs wait for it, so the game keeps the pace of the host
+      // clock (and of the sound it plays), but only while it draws in 3D:
+      // loading screens are 2D only, and there idle time is skipped, so
+      // loading is not held to the PS2's disc speed.
+      const bool drawing = stats_.vblanks <= last_drawn_vblank_ + 2;
+      if (realtime_ && !deterministic_ && drawing) {
+        // Short sleeps: an interrupt can come sooner than the next
+        // scheduled event.
         const uint64_t us = std::min<uint64_t>((next - now) * 1000000 / kHsyncPerSecond, 2000);
         std::this_thread::sleep_for(std::chrono::microseconds(us));
         now = now_hsync();
@@ -436,6 +440,11 @@ void Kernel::poll_events(bool idle) {
   while (now >= next_vblank_) {
     next_vblank_ += kHsyncPerFrame;
     ++stats_.vblanks;
+    // Loading screens run a few hundred VU1 pairs a frame; a 3D frame runs
+    // hundreds of thousands.
+    const uint64_t vu1 = vu::pairs_run(1);
+    if (vu1 - vu1_at_vblank_ > 20000) last_drawn_vblank_ = stats_.vblanks;
+    vu1_at_vblank_ = vu1;
     gs_csr_ = (gs_csr_ ^ 0x2000) | 0x8;  // FIELD toggles, VSINT is raised
     if (vsync_flag_ptr_) {
       mem::write<uint32_t>(c_, vsync_flag_ptr_, 1);

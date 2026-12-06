@@ -317,6 +317,9 @@ class Kernel : public Hooks {
   int gs_clock_depth_ = 0;
   uint64_t next_vblank_ = 0;  // in hsync units
   uint64_t idle_hsync_ = 0;   // time skipped while idle (fast-forward)
+  // VU1 work done by the last vblank, and the last vblank after which the
+  // game had drawn something in 3D: real-time runs only wait while it does.
+  uint64_t vu1_at_vblank_ = 0, last_drawn_vblank_ = 0;
 
   // Simple register file for hardware registers not modelled yet.
   std::map<uint32_t, uint64_t> hw_regs_;
