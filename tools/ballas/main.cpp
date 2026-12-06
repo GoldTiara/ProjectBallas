@@ -316,8 +316,26 @@ int main(int argc, char** argv) {
     iop::pads().update(c, in);
     if (wav || audio_open) {
       // Sound is mixed as guest time passes: 48000 / 59.94 frames per vblank.
-      static uint64_t written = 0;
-      const uint64_t due = kernel.stats().vblanks * uint64_t(audio::kOutputRate) * 1001 / 60000;
+      // When the game runs ahead of the host clock (loading screens skip
+      // their idle time), the device only gets what the host clock allows
+      // and the rest of the guest time is left out, so loading music keeps
+      // its pace instead of being sped up. A WAV file follows guest time.
+      static uint64_t written = 0, skipped = 0;
+      static auto last_mix = std::chrono::steady_clock::now();
+      static double budget = 0;  // frames the host clock allows, plus a little slack
+      uint64_t due = kernel.stats().vblanks * uint64_t(audio::kOutputRate) * 1001 / 60000 - skipped;
+      if (audio_open && !wav && realtime && !deterministic && due > written) {
+        const auto now = std::chrono::steady_clock::now();
+        budget = std::min(budget + std::chrono::duration<double>(now - last_mix).count() * audio::kOutputRate,
+                          audio::kOutputRate / 5.0);
+        last_mix = now;
+        const double allowed = std::max(0.0, budget + audio::kOutputRate / 50.0);
+        if (double(due - written) > allowed) {
+          skipped += due - written - uint64_t(allowed);
+          due = written + uint64_t(allowed);
+        }
+        budget -= double(due - written);
+      }
       if (due > written) {
         std::vector<float> buf(size_t(due - written) * 2, 0.0f);
         mixer.mix(buf.data(), int(due - written));
