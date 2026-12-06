@@ -12,14 +12,13 @@ AudioOut::~AudioOut() {
   if (stream_) SDL_DestroyAudioStream(stream_);
 }
 
-bool AudioOut::open(audio::Mixer* mixer, std::string* error) {
-  mixer_ = mixer;
+bool AudioOut::open(std::string* error) {
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     if (error) *error = std::string("SDL audio: ") + SDL_GetError();
     return false;
   }
   SDL_AudioSpec spec{SDL_AUDIO_F32, 2, audio::kOutputRate};
-  stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &AudioOut::callback, this);
+  stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
   if (!stream_) {
     if (error) *error = std::string("SDL audio device: ") + SDL_GetError();
     return false;
@@ -28,15 +27,18 @@ bool AudioOut::open(audio::Mixer* mixer, std::string* error) {
   return true;
 }
 
-void AudioOut::callback(void* user, SDL_AudioStream* stream, int additional, int) {
-  auto* self = static_cast<AudioOut*>(user);
-  thread_local std::vector<float> buf;
-  const int frames = additional / int(2 * sizeof(float));
-  if (frames <= 0) return;
-  buf.assign(size_t(frames) * 2, 0.0f);
-  self->mixer_->mix(buf.data(), frames);
-  for (float& x : buf) x = std::clamp(x, -1.0f, 1.0f);
-  SDL_PutAudioStreamData(stream, buf.data(), int(buf.size() * sizeof(float)));
+void AudioOut::push(const float* frames, int count) {
+  if (!stream_ || count <= 0) return;
+  constexpr int kBytesPerFrame = 2 * int(sizeof(float));
+  // Keep at most ~150 ms queued: beyond that, drop the oldest down to 50 ms.
+  const int queued = SDL_GetAudioStreamQueued(stream_) / kBytesPerFrame;
+  if (queued > audio::kOutputRate * 15 / 100) {
+    std::vector<float> junk(size_t(queued - audio::kOutputRate / 20) * 2);
+    SDL_GetAudioStreamData(stream_, junk.data(), int(junk.size() * sizeof(float)));
+  }
+  std::vector<float> clamped(frames, frames + size_t(count) * 2);
+  for (float& x : clamped) x = std::clamp(x, -1.0f, 1.0f);
+  SDL_PutAudioStreamData(stream_, clamped.data(), int(clamped.size() * sizeof(float)));
 }
 
 }  // namespace ballas::host

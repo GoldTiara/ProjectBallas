@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Host audio output: an SDL3 playback stream that pulls 48 kHz stereo from
-// an audio::Mixer on SDL's audio thread.
+// Host audio output: an SDL3 playback stream fed with 48 kHz stereo that the
+// emulation thread mixes as guest time passes, so sound keeps in step with
+// the game rather than with the host clock.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -19,13 +20,15 @@ class AudioOut {
   AudioOut(const AudioOut&) = delete;
   AudioOut& operator=(const AudioOut&) = delete;
 
-  // Starts playback of `mixer` (which must outlive this). On failure returns
-  // false and fills *error.
-  bool open(audio::Mixer* mixer, std::string* error);
+  // Opens the default playback device. On failure returns false and fills
+  // *error.
+  bool open(std::string* error);
+
+  // Queues interleaved stereo frames. Sound queued too far ahead of the
+  // device (the guest ran ahead of the host clock) is trimmed.
+  void push(const float* frames, int count);
 
  private:
-  static void callback(void* user, SDL_AudioStream* stream, int additional, int total);
-  audio::Mixer* mixer_ = nullptr;
   SDL_AudioStream* stream_ = nullptr;
 };
 

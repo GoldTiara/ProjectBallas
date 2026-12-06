@@ -265,13 +265,16 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
       if (v.pos >= double(v.s->pcm.size()) && !v.p.loop) v.active = false;
     }
     if (slot < 0 || sound < 0) {
+      // Stopped by the EE. (A sound that ran out is left to the mixer, which
+      // plays it to its end.)
+      if (v.active && mixer_) mixer_->stop(i);
       v.active = false;
     } else if (request >= 0 && (v.request < 0 || slot != v.slot || sound != v.sound)) {
       v.s = sound_of(slot, sound);
       v.active = v.s != nullptr;
       v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
       v.pos = v.active ? double(request) / 1000.0 * double(v.s->rate) : 0;
-      if (trace_) std::fprintf(stderr, "[audio] voice %d plays slot %d sound %d%s\n", i, slot, sound, v.active ? "" : " (missing)");
+      if (trace_) std::fprintf(stderr, "[audio] voice %d plays slot %d sound %d vol %d %d speed %.2f%s\n", i, slot, sound, v.p.left, v.p.right, v.p.speed, v.active ? "" : " (missing)");
       if (v.active && mixer_) mixer_->start(i, v.s, v.p, v.pos);
     }
     v.request = request;
@@ -279,7 +282,6 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     v.sound = sound;
     if (!v.active) {
       v.s.reset();
-      if (mixer_) mixer_->stop(i);
     } else if (mixer_) {
       mixer_->update(i, v.p);
     }

@@ -420,8 +420,17 @@ void Kernel::poll_events(bool idle) {
     const uint64_t timer = next_timer_event(now_cycles());
     if (timer != UINT64_MAX) next = std::min(next, (timer + kCyclesPerHsync - 1) / kCyclesPerHsync);
     if (next > now) {
-      idle_hsync_ += next - now;
-      now = next;
+      if (realtime_ && !deterministic_) {
+        // Real-time runs wait for it, so the game keeps the pace of the
+        // host clock (and of the sound it plays). Short sleeps: an
+        // interrupt can come sooner than the next scheduled event.
+        const uint64_t us = std::min<uint64_t>((next - now) * 1000000 / kHsyncPerSecond, 2000);
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+        now = now_hsync();
+      } else {
+        idle_hsync_ += next - now;
+        now = next;
+      }
     }
   }
   while (now >= next_vblank_) {

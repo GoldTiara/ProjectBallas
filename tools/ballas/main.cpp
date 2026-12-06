@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
   bool audio_open = false;
   if (have_window && !no_audio) {
     std::string aerr;
-    audio_open = audio_out.open(&mixer, &aerr);
+    audio_open = audio_out.open(&aerr);
     if (!audio_open) std::fprintf(stderr, "[ballas] no audio output (%s)\n", aerr.c_str());
   }
   // --audio-wav: the mix, paced by guest time, into a WAV file.
@@ -205,14 +205,15 @@ int main(int argc, char** argv) {
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());
     iop::pads().update(c, in);
-    if (wav) {
-      // NTSC: 48000 / 59.94 frames of sound per vblank.
+    if (wav || audio_open) {
+      // Sound is mixed as guest time passes: 48000 / 59.94 frames per vblank.
       static uint64_t written = 0;
       const uint64_t due = kernel.stats().vblanks * uint64_t(audio::kOutputRate) * 1001 / 60000;
       if (due > written) {
         std::vector<float> buf(size_t(due - written) * 2, 0.0f);
         mixer.mix(buf.data(), int(due - written));
-        wav->write(buf.data(), int(due - written));
+        if (wav) wav->write(buf.data(), int(due - written));
+        if (audio_open) audio_out.push(buf.data(), int(due - written));
         written = due;
       }
     }
