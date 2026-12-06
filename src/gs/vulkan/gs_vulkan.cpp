@@ -93,7 +93,7 @@ struct VulkanBackend::Impl {
     void* ptr = nullptr;
   };
   // Bindings: 0 vram, 1 prims, 2 states, 3 upload data, 4 clut, 5 temp.
-  Buffer vram, clut, temp, readback;
+  Buffer vram, clut, temp;
 
   // Submissions alternate between slots, so the CPU records the next batch
   // while the GPU runs the last one. Each slot owns the inputs its batch reads.
@@ -101,8 +101,9 @@ struct VulkanBackend::Impl {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    Buffer prims, states, data;
+    Buffer prims, states, data, readback;
     bool busy = false;
+    bool readback_pending = false;  // holds a copy sync_late has yet to return
   };
   static constexpr int kSlots = 2;
   Slot slots[kSlots];
@@ -329,12 +330,14 @@ struct VulkanBackend::Impl {
         !make_buffer(temp, kVramSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
         !make_buffer(clut, 512 * 4, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
       return fail("out of GPU memory");
-    if (!make_buffer(readback, kVramSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
-        !make_buffer(readback, kVramSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-      return fail("out of host-visible memory");
+    for (Slot& s : slots) {
+      if (!make_buffer(s.readback, kVramSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+          !make_buffer(s.readback, kVramSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        return fail("out of host-visible memory");
+    }
     for (Slot& s : slots) {
       bind(s.set, 0, vram);
       bind(s.set, 4, clut);
@@ -356,9 +359,9 @@ struct VulkanBackend::Impl {
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
-      for (Buffer* b : {&vram, &clut, &temp, &readback}) free_buffer(*b);
+      for (Buffer* b : {&vram, &clut, &temp}) free_buffer(*b);
       for (Slot& s : slots) {
-        for (Buffer* b : {&s.prims, &s.states, &s.data}) free_buffer(*b);
+        for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback}) free_buffer(*b);
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
       for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe})
@@ -527,16 +530,28 @@ struct VulkanBackend::Impl {
   // ---- execution -----------------------------------------------------------
 
   // Runs everything recorded; with `mem`, also copies local memory into it.
-  void flush(Memory* mem) {
+  // With `late`, the copy is only started, and `mem` gets the one the last
+  // late flush started instead. Returns whether `mem` was filled.
+  bool flush(Memory* mem, bool late = false) {
     close_run();
-    if (cmds.empty() && !mem) return;
+    bool filled = false;
+    if (late) {
+      for (Slot& s : slots) {
+        if (!s.readback_pending) continue;
+        wait(s);
+        std::memcpy(mem->data(), s.readback.ptr, kVramSize);
+        s.readback_pending = false;
+        filled = true;
+      }
+    }
+    if (cmds.empty() && !mem) return filled;
     Slot& s = acquire();
     if (!ensure_input(s, s.prims, std::max<size_t>(1, prims.size()) * sizeof(DrawPrim), 1) ||
         !ensure_input(s, s.states, std::max<size_t>(1, states.size()) * sizeof(DrawState), 2) ||
         !ensure_input(s, s.data, std::max<size_t>(1, data.size()) * 4, 3)) {
       std::fprintf(stderr, "[gs] out of host-visible memory, dropping %zu commands\n", cmds.size());
       cmds.clear();
-      return;
+      return filled;
     }
     if (!prims.empty()) std::memcpy(s.prims.ptr, prims.data(), prims.size() * sizeof(DrawPrim));
     if (!states.empty()) std::memcpy(s.states.ptr, states.data(), states.size() * sizeof(DrawState));
@@ -584,17 +599,22 @@ struct VulkanBackend::Impl {
               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_ACCESS_TRANSFER_READ_BIT);
       VkBufferCopy region{0, 0, kVramSize};
-      vkCmdCopyBuffer(cmd, vram.buf, readback.buf, 1, &region);
+      vkCmdCopyBuffer(cmd, vram.buf, s.readback.buf, 1, &region);
       barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               VK_ACCESS_HOST_READ_BIT);
     }
     end_barrier();
-    submit(mem != nullptr);
-    if (mem) std::memcpy(mem->data(), readback.ptr, kVramSize);
+    submit(mem && !late);
+    s.readback_pending = mem && late;
+    if (mem && !late) {
+      std::memcpy(mem->data(), s.readback.ptr, kVramSize);
+      filled = true;
+    }
     prims.clear();
     states.clear();
     data.clear();
     cmds.clear();
+    return filled;
   }
 };
 
@@ -625,6 +645,7 @@ void VulkanBackend::copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trx
 void VulkanBackend::load_clut(uint64_t tex0, uint64_t texclut) { impl_->load_clut(tex0, texclut); }
 
 void VulkanBackend::sync(Memory& mem) { impl_->flush(&mem); }
+bool VulkanBackend::sync_late(Memory& mem) { return impl_->flush(&mem, true); }
 
 void VulkanBackend::load_memory(const Memory& mem) {
   Impl& m = *impl_;

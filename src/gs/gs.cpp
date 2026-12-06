@@ -811,15 +811,35 @@ void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
 // Display
 // ---------------------------------------------------------------------------
 
-bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height) {
-  sync();
-  const uint64_t pmode = priv_[kPmode];
+Gs::DisplayRegs Gs::display_regs() const {
+  DisplayRegs r;
+  r.pmode = priv_[kPmode];
+  r.dispfb[0] = priv_[kDispfb1];
+  r.dispfb[1] = priv_[kDispfb2];
+  r.display[0] = priv_[kDisplay1];
+  r.display[1] = priv_[kDisplay2];
+  return r;
+}
+
+bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool late) {
+  if (!late || !backend_) {
+    sync();
+    return decode_display(display_regs(), rgba, width, height);
+  }
+  flush_upload();
+  const DisplayRegs then = late_regs_;
+  late_regs_ = display_regs();
+  if (!backend_->sync_late(mem_)) return false;
+  return decode_display(then, rgba, width, height);
+}
+
+bool Gs::decode_display(const DisplayRegs& r, std::vector<uint32_t>& rgba, int& width, int& height) {
   int circuit;
-  if (pmode & 1) circuit = 0;
-  else if (pmode & 2) circuit = 1;
+  if (r.pmode & 1) circuit = 0;
+  else if (r.pmode & 2) circuit = 1;
   else return false;
-  const uint64_t dispfb = priv_[circuit ? kDispfb2 : kDispfb1];
-  const uint64_t display = priv_[circuit ? kDisplay2 : kDisplay1];
+  const uint64_t dispfb = r.dispfb[circuit];
+  const uint64_t display = r.display[circuit];
   const uint32_t fbp = bits(dispfb, 0, 9) * 32, fbw = bits(dispfb, 9, 6), psm = bits(dispfb, 15, 5);
   const uint32_t dbx = bits(dispfb, 32, 11), dby = bits(dispfb, 43, 11);
   const uint32_t magh = bits(display, 23, 4) + 1, magv = bits(display, 27, 2) + 1;

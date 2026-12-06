@@ -74,6 +74,12 @@ class Backend {
   virtual void load_clut(uint64_t tex0, uint64_t texclut) = 0;
   // Finishes all work and copies local memory into `mem`.
   virtual void sync(Memory& mem) = 0;
+  // Like sync, but without waiting for the GPU: fills `mem` with local memory
+  // as it was at the previous call and returns false when there was none.
+  virtual bool sync_late(Memory& mem) {
+    sync(mem);
+    return true;
+  }
 };
 
 }  // namespace ballas::gs

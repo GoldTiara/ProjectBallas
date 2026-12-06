@@ -25,6 +25,7 @@ class VulkanBackend final : public Backend {
   void copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) override;
   void load_clut(uint64_t tex0, uint64_t texclut) override;
   void sync(Memory& mem) override;
+  bool sync_late(Memory& mem) override;
 
   // Replaces local memory with `mem` (for tests and state loads).
   void load_memory(const Memory& mem);
