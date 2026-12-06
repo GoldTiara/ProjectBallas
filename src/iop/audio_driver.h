@@ -13,7 +13,7 @@
 //                    reply: play position (ms), -1 once stopped
 //   0x5F4 int16[48]  bank slot of the voice's sound (-1 with 0x654: stop)
 //   0x654 int16[48]  sound within the slot
-//   0x6B4 uint8[48]  loop flag
+//   0x6B4 uint8[48]  per-voice flag (set for one-shot sounds too; not used)
 //   0xA04 stream section (0xC4 bytes), see exchange_stream()
 // Bank slot 0 holds the streamed track: sound 0 is its left channel, sound 1
 // its right one, played by voices the EE starts like any other.

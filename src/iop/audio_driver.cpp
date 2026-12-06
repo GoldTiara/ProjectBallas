@@ -275,9 +275,12 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     v.p.speed = float(get<int32_t>(t, 0x414 + size_t(i) * 4)) / 4096.0f;
     v.p.left = get<int16_t>(t, 0x4D4 + size_t(i) * 4);
     v.p.right = get<int16_t>(t, 0x4D6 + size_t(i) * 4);
-    // Only sounds with a loop point loop, and only when the EE asks for it.
+    // As on the SPU, the sound's own data decides: sounds whose last ADPCM
+    // frame says "repeat" (the ones with a loop offset in the bank header)
+    // loop until stopped, the others play once. The EE's per-voice byte at
+    // 0x6B4 is set for one-shot sounds too, so it is not a loop switch.
 
-    v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
+    v.p.loop = slot != 0 && v.s && v.s->loop_start >= 0;
     if (v.active) {
       v.pos += dt * double(v.p.speed) * double(v.s->rate);
       const double n = double(v.s->pcm.size());
@@ -296,7 +299,7 @@ void AudioDriver::exchange(std::vector<uint8_t>& t, uint64_t now_ms) {
     } else if (request >= 0 && (v.request < 0 || slot != v.slot || sound != v.sound)) {
       v.s = sound_of(slot, sound);
       v.active = v.s != nullptr;
-      v.p.loop = t[0x6B4 + size_t(i)] != 0 && slot != 0 && v.s && v.s->loop_start >= 0;
+      v.p.loop = slot != 0 && v.s && v.s->loop_start >= 0;
       // Stream voices start at the track's load offset.
       // The offset can be past the end (radio and ambience tracks are
       // offset by the game clock): it wraps.
