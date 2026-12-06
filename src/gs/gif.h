@@ -4,6 +4,7 @@
 // data) into GS register writes. Each path (1: VU1 XGKICK, 2: VIF1 DIRECT,
 // 3: GIF DMA) keeps its own packet state.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 #include "gs/gs.h"
@@ -15,8 +16,11 @@ class Gif {
   explicit Gif(Gs& gs) : gs_(gs) {}
 
   void write_qword(int path, const uint32_t q[4]);
-  // 32-bit stream (VIF1 DIRECT); words are grouped into quadwords.
-  void write_word(int path, uint32_t w);
+  // 32-bit stream (VIF1 DIRECT, GIF DMA); words are grouped into quadwords.
+  // With to_eop, stops after a quadword that completes a packet whose tag
+  // had EOP. Returns the words taken.
+  void write_word(int path, uint32_t w) { write(path, &w, 1); }
+  size_t write(int path, const uint32_t* w, size_t n, bool to_eop = false);
 
   // XGKICK: sends the GIF packet(s) at byte address addr of VU memory to the
   // path until a tag with EOP has completed.

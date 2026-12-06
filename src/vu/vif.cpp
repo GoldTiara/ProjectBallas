@@ -29,18 +29,29 @@ uint32_t unpack_bits(uint32_t code) {
 
 }  // namespace
 
-void Vif::write_word(uint32_t w) {
-  if (direct_) {
-    --direct_;
-    if (cfg_.direct) cfg_.direct(w);
-    return;
+void Vif::write(const uint32_t* w, size_t n) {
+  while (n) {
+    if (direct_) {
+      const size_t k = std::min<size_t>(n, direct_);
+      if (cfg_.direct) cfg_.direct(w, k);
+      direct_ -= uint32_t(k), w += k, n -= k;
+      continue;
+    }
+    if (remaining_) {
+      const size_t k = std::min<size_t>(n, remaining_);
+      remaining_ -= uint32_t(k);
+      if (remaining_ == 0 && payload_.empty() && (code_ >> 24 & 0x7F) >= 0x60) {
+        unpack(code_, w, k);  // the whole payload is here: no copy
+      } else {
+        payload_.insert(payload_.end(), w, w + k);
+        if (remaining_ == 0) finish();
+      }
+      w += k, n -= k;
+      continue;
+    }
+    start(*w++);
+    --n;
   }
-  if (remaining_) {
-    payload_.push_back(w);
-    if (--remaining_ == 0) finish();
-    return;
-  }
-  start(w);
 }
 
 void Vif::run(uint32_t start) {
@@ -88,7 +99,7 @@ void Vif::start(uint32_t code) {
       if (cmd >= 0x60) {
         const uint64_t bits = uint64_t(unpack_elements(code, cl_, wl_)) * unpack_bits(code);
         remaining_ = uint32_t((bits + 31) / 32);
-        if (!remaining_) unpack(code, payload_);
+        if (!remaining_) unpack(code, nullptr, 0);
         return;
       }
       std::fprintf(stderr, "[vif%d] unknown VIFcode %08x\n", cfg_.unit, code);
@@ -115,40 +126,100 @@ void Vif::finish() {
       break;
     }
     default:
-      if (cmd >= 0x60) unpack(code_, payload_);
+      if (cmd >= 0x60) unpack(code_, payload_.data(), payload_.size());
       break;
   }
   payload_.clear();
 }
 
-void Vif::unpack(uint32_t code, const std::vector<uint32_t>& data) {
+void Vif::unpack(uint32_t code, const uint32_t* data, size_t words) {
   const uint32_t vl = (code >> 24) & 3, vn = (code >> 26) & 3;
+  // A short payload reads as zeros past its end.
+  const size_t need = (size_t(unpack_elements(code, cl_, wl_)) * unpack_bits(code) + 31) / 32;
+  std::vector<uint32_t> padded;
+  if (words < need) {
+    padded.assign(need, 0);
+    if (words) std::copy_n(data, words, padded.begin());
+    data = padded.data();
+  }
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+  switch (vl * 4 + vn) {
+    case 0: unpack_as<0, 0>(code, bytes); return;
+    case 1: unpack_as<0, 1>(code, bytes); return;
+    case 2: unpack_as<0, 2>(code, bytes); return;
+    case 3: unpack_as<0, 3>(code, bytes); return;
+    case 4: unpack_as<1, 0>(code, bytes); return;
+    case 5: unpack_as<1, 1>(code, bytes); return;
+    case 6: unpack_as<1, 2>(code, bytes); return;
+    case 7: unpack_as<1, 3>(code, bytes); return;
+    case 8: unpack_as<2, 0>(code, bytes); return;
+    case 9: unpack_as<2, 1>(code, bytes); return;
+    case 10: unpack_as<2, 2>(code, bytes); return;
+    case 11: unpack_as<2, 3>(code, bytes); return;
+    default: unpack_as<3, 3>(code, bytes); return;  // V4-5
+  }
+}
+
+// One UNPACK format. Elements are 8, 16 or 32 bits wide (V4-5: 16), so they
+// start on bytes.
+template <uint32_t VL, uint32_t VN>
+void Vif::unpack_as(uint32_t code, const uint8_t* data) {
+  constexpr uint32_t kWidth = VL == 3 ? 16 : 32u >> VL;
+  constexpr uint32_t kComps = VL == 3 ? 1 : VN + 1;  // values read per element
   const bool masked = (code >> 28) & 1;
   const bool usn = (code >> 14) & 1;
   uint32_t addr = code & 0x3FF;
   if (((code >> 15) & 1) && cfg_.unit == 1) addr += tops_;  // FLG: relative to TOPS
   const uint32_t num = unpack_num(code);
+  const uint32_t data_mask = cfg_.data_size - 1;
 
-  size_t bitpos = 0;
-  auto take = [&](uint32_t n) -> uint32_t {
-    uint32_t v = 0;
-    for (uint32_t i = 0; i < n;) {
-      const size_t word = bitpos / 32, off = bitpos % 32;
-      const uint32_t chunk = std::min<uint32_t>(n - i, 32 - uint32_t(off));
-      const uint32_t src = word < data.size() ? data[word] : 0;
-      const uint32_t part = chunk == 32 ? src : (src >> off) & ((1u << chunk) - 1);
-      v |= part << i;
-      i += chunk;
-      bitpos += chunk;
+  auto read = [&](const uint8_t* p) -> uint32_t {
+    if constexpr (kWidth == 32) {
+      uint32_t v;
+      std::memcpy(&v, p, 4);
+      return v;
+    } else if constexpr (kWidth == 16) {
+      uint16_t v;
+      std::memcpy(&v, p, 2);
+      return usn || VL == 3 ? uint32_t(v) : uint32_t(int32_t(int16_t(v)));
+    } else {
+      return usn ? uint32_t(*p) : uint32_t(int32_t(int8_t(*p)));
     }
-    return v;
   };
-  auto extend = [&](uint32_t v, uint32_t width) -> uint32_t {
-    if (usn || width == 32) return v;
-    const uint32_t sign = 1u << (width - 1);
-    return (v ^ sign) - sign;
+  auto element = [&](const uint8_t* p, uint32_t in[4]) {
+    if constexpr (VL == 3) {  // V4-5
+      const uint32_t v = read(p);
+      in[0] = (v & 0x1F) << 3;
+      in[1] = ((v >> 5) & 0x1F) << 3;
+      in[2] = ((v >> 10) & 0x1F) << 3;
+      in[3] = ((v >> 15) & 1) << 7;
+    } else {
+      for (uint32_t i = 0; i < kComps; ++i) in[i] = read(p + i * (kWidth / 8));
+      if constexpr (VN == 0) in[1] = in[2] = in[3] = in[0];  // S: broadcast
+    }
   };
+  constexpr size_t kStride = kComps * kWidth / 8;  // bytes per element
 
+  // The common case: every element written as it is.
+  if (!masked && mode_ == 0 && wl_ == cl_ && wl_) {
+    for (uint32_t n = 0; n < num; ++n) {
+      uint8_t* p = cfg_.data + (((addr + n) * 16) & data_mask);
+      if constexpr (VL == 0 && VN == 3) {
+        std::memcpy(p, data + size_t(n) * 16, 16);
+      } else {
+        uint32_t in[4];
+        element(data + size_t(n) * kStride, in);
+        // Components not produced by the format keep memory (V2/V3 on
+        // hardware leave unspecified values; keeping memory is the common
+        // emulation).
+        constexpr uint32_t kWrite = VL == 3 || VN == 0 ? 4 : VN + 1;
+        std::memcpy(p, in, kWrite * 4);
+      }
+    }
+    return;
+  }
+
+  size_t pos = 0;
   for (uint32_t n = 0; n < num; ++n) {
     const uint32_t cycle = wl_ ? n % wl_ : 0;
     uint32_t qaddr;
@@ -162,27 +233,16 @@ void Vif::unpack(uint32_t code, const std::vector<uint32_t>& data) {
 
     uint32_t in[4] = {};
     if (has_data) {
-      if (vl == 3) {  // V4-5
-        const uint32_t v = take(16);
-        in[0] = (v & 0x1F) << 3;
-        in[1] = ((v >> 5) & 0x1F) << 3;
-        in[2] = ((v >> 10) & 0x1F) << 3;
-        in[3] = ((v >> 15) & 1) << 7;
-      } else {
-        const uint32_t width = 32u >> vl;
-        for (uint32_t i = 0; i <= vn; ++i) in[i] = extend(take(width), width);
-        if (vn == 0) in[1] = in[2] = in[3] = in[0];  // S: broadcast
-      }
+      element(data + pos, in);
+      pos += kStride;
     }
 
-    uint8_t* p = cfg_.data + ((qaddr * 16) & (cfg_.data_size - 1));
+    uint8_t* p = cfg_.data + ((qaddr * 16) & data_mask);
     uint32_t out[4];
     std::memcpy(out, p, 16);
     const uint32_t mask_row = std::min(cycle, 3u);
-    for (int i = 0; i < 4; ++i) {
-      // Components not produced by the format keep memory (V2/V3 on hardware
-      // leave unspecified values; keeping memory is the common emulation).
-      if (has_data && vl != 3 && vn > 0 && uint32_t(i) > vn) continue;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (has_data && VL != 3 && VN > 0 && i > VN) continue;  // keeps memory, as above
       uint32_t m = masked ? (mask_ >> (mask_row * 8 + i * 2)) & 3 : 0;
       if (!has_data && m == 0) m = 1;  // fill cycles write the row
       switch (m) {

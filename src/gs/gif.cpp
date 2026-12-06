@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gs/gif.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace ballas::gs {
@@ -12,14 +13,34 @@ uint64_t hi64(const uint32_t q[4]) { return uint64_t(q[2]) | (uint64_t(q[3]) << 
 
 }  // namespace
 
-void Gif::write_word(int path, uint32_t w) {
+size_t Gif::write(int path, const uint32_t* w, size_t n, bool to_eop) {
   Path& p = paths_[path & 3];
-  p.word_buf[p.words++] = w;
-  if (p.words == 4) {
-    p.words = 0;
-    const uint32_t q[4] = {p.word_buf[0], p.word_buf[1], p.word_buf[2], p.word_buf[3]};
-    write_qword(path, q);
+  const size_t total = n;
+  auto done = [&] { return to_eop && p.nloop == 0 && p.eop; };
+  while (n && p.words) {  // complete a partial quadword first
+    p.word_buf[p.words++] = *w++;
+    --n;
+    if (p.words == 4) {
+      p.words = 0;
+      const uint32_t q[4] = {p.word_buf[0], p.word_buf[1], p.word_buf[2], p.word_buf[3]};
+      write_qword(path, q);
+      if (done()) return total - n;
+    }
   }
+  while (n >= 4) {
+    if (p.nloop && p.flg == 2) {  // IMAGE: hand the GS every whole quadword at once
+      const size_t k = std::min<size_t>(p.nloop, n / 4);
+      gs_.transfer_data(w, int(k * 4));
+      p.nloop -= uint32_t(k);
+      w += k * 4, n -= k * 4;
+    } else {
+      write_qword(path, w);
+      w += 4, n -= 4;
+    }
+    if (done()) return total - n;
+  }
+  for (; n; --n) p.word_buf[p.words++] = *w++;
+  return total;
 }
 
 void Gif::tag(Path& p, const uint32_t q[4]) {

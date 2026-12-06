@@ -515,6 +515,150 @@ static void test_vu0_micro() {
   CHECK(c.vf[2].f[0] == 10);  // the scratch register is put back
 }
 
+// Random VIF streams (STCYCL, STMOD, STMASK, STROW, STCOL, UNPACK of every
+// format) against a plain model of UNPACK, fed one word at a time and in
+// random chunks.
+namespace vif_ref {
+struct State {
+  uint32_t cl = 1, wl = 1, mode = 0, mask = 0, row[4] = {}, col[4] = {};
+  uint8_t mem[4096] = {};
+};
+void unpack(State& st, uint32_t code, const std::vector<uint32_t>& data) {
+  const uint32_t vl = (code >> 24) & 3, vn = (code >> 26) & 3;
+  const bool masked = (code >> 28) & 1, usn = (code >> 14) & 1;
+  const uint32_t addr = code & 0x3FF, num = ((code >> 16) & 0xFF) ? (code >> 16) & 0xFF : 256;
+  size_t bitpos = 0;
+  auto take = [&](uint32_t n) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n; ++i, ++bitpos) {
+      const uint32_t word = bitpos / 32 < data.size() ? data[bitpos / 32] : 0;
+      v |= ((word >> (bitpos % 32)) & 1u) << i;
+    }
+    return v;
+  };
+  for (uint32_t n = 0; n < num; ++n) {
+    const uint32_t cycle = st.wl ? n % st.wl : 0;
+    uint32_t qaddr = addr + n;
+    bool has_data = true;
+    if (st.wl <= st.cl)
+      qaddr = addr + (st.wl ? (n / st.wl) * st.cl : 0) + cycle;
+    else
+      has_data = cycle < st.cl;
+    uint32_t in[4] = {};
+    if (has_data) {
+      if (vl == 3) {
+        const uint32_t v = take(16);
+        in[0] = (v & 0x1F) << 3, in[1] = ((v >> 5) & 0x1F) << 3, in[2] = ((v >> 10) & 0x1F) << 3;
+        in[3] = ((v >> 15) & 1) << 7;
+      } else {
+        const uint32_t width = 32u >> vl;
+        for (uint32_t i = 0; i <= vn; ++i) {
+          uint32_t v = take(width);
+          if (!usn && width < 32) v = (v ^ (1u << (width - 1))) - (1u << (width - 1));
+          in[i] = v;
+        }
+        if (vn == 0) in[1] = in[2] = in[3] = in[0];
+      }
+    }
+    uint8_t* p = st.mem + ((qaddr * 16) & 4095);
+    uint32_t out[4];
+    std::memcpy(out, p, 16);
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (has_data && vl != 3 && vn > 0 && i > vn) continue;
+      uint32_t m = masked ? (st.mask >> (std::min(cycle, 3u) * 8 + i * 2)) & 3 : 0;
+      if (!has_data && m == 0) m = 1;
+      if (m == 0) {
+        uint32_t v = in[i];
+        if (st.mode == 1) {
+          v += st.row[i];
+        } else if (st.mode == 2) {
+          v += st.row[i];
+          st.row[i] = v;
+        }
+        out[i] = v;
+      } else if (m == 1) {
+        out[i] = st.row[i];
+      } else if (m == 2) {
+        out[i] = st.col[std::min(cycle, 3u)];
+      }
+    }
+    std::memcpy(p, out, 16);
+  }
+}
+}  // namespace vif_ref
+
+static void test_vif_unpack() {
+  std::mt19937 rng(5);
+  auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
+  int bad = 0;
+  for (int round = 0; round < 400; ++round) {
+    std::vector<uint8_t> init(4096);
+    for (auto& b : init) b = uint8_t(rng());
+    vif_ref::State ref;
+    std::memcpy(ref.mem, init.data(), 4096);
+    std::vector<uint32_t> stream;
+    for (int cmd = 0; cmd < 20; ++cmd) {
+      switch (rnd(6)) {
+        case 0:
+          ref.cl = 1 + rnd(4), ref.wl = 1 + rnd(4);
+          stream.push_back(0x01000000 | (ref.wl << 8) | ref.cl);
+          break;
+        case 1:
+          ref.mode = rnd(3);
+          stream.push_back(0x05000000 | ref.mode);
+          break;
+        case 2:
+          ref.mask = uint32_t(rng());
+          stream.push_back(0x20000000);
+          stream.push_back(ref.mask);
+          break;
+        case 3: {
+          const bool row = rnd(2);
+          stream.push_back(row ? 0x30000000 : 0x31000000);
+          for (uint32_t& v : row ? ref.row : ref.col) {
+            v = uint32_t(rng());
+            stream.push_back(v);
+          }
+          break;
+        }
+        default: {
+          const uint32_t vl = rnd(4), vn = vl == 3 ? 3 : rnd(4), num = 1 + rnd(40);
+          uint32_t code = 0x60000000 | (vn << 26) | (vl << 24) | (num << 16) | rnd(256);
+          if (rnd(2)) code |= 1u << 28;  // masked
+          if (rnd(2)) code |= 1u << 14;  // unsigned
+          const uint32_t elements = ref.wl > ref.cl ? ref.cl * (num / ref.wl) + std::min(num % ref.wl, ref.cl) : num;
+          const uint32_t bits = elements * (vl == 3 ? 16 : (32u >> vl) * (vn + 1));
+          std::vector<uint32_t> data((bits + 31) / 32);
+          for (uint32_t& v : data) v = uint32_t(rng());
+          stream.push_back(code);
+          stream.insert(stream.end(), data.begin(), data.end());
+          vif_ref::unpack(ref, code, data);
+          break;
+        }
+      }
+    }
+    for (int way = 0; way < 2; ++way) {
+      std::vector<uint8_t> mem = init;
+      ballas::vu::Vif::Config cfg;
+      cfg.unit = 0;
+      cfg.data = mem.data();
+      cfg.data_size = 4096;
+      ballas::vu::Vif vif(cfg);
+      if (way == 0) {
+        for (uint32_t w : stream) vif.write_word(w);
+      } else {
+        for (size_t i = 0; i < stream.size();) {
+          const size_t k = std::min<size_t>(stream.size() - i, 1 + rnd(64));
+          vif.write(stream.data() + i, k);
+          i += k;
+        }
+      }
+      if (std::memcmp(mem.data(), ref.mem, 4096) != 0) ++bad;
+    }
+  }
+  CHECK(bad == 0);
+}
+
 static void test_sha1() {
   const char* abc = "abc";
   CHECK_EQ(Sha1::of({reinterpret_cast<const uint8_t*>(abc), 3}), "a9993e364706816aba3e25717850c26c9cd0d89d");
@@ -905,6 +1049,7 @@ int main() {
   test_vu_simd_matches_scalar();
   test_memory_mirrors();
   test_vu0_micro();
+  test_vif_unpack();
   test_pad_input();
   test_semantics_fpu();
   test_interpreter();

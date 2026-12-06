@@ -1198,7 +1198,7 @@ vu::Vif::Config Kernel::vif_config(int unit) {
     cfg.micro_gen = &vu1_micro_gen_;
     cfg.run = [this](uint32_t start) { vu1_run(start); };
     cfg.resume_pc = [this] { return vu1_tpc_; };
-    cfg.direct = [this](uint32_t w) { gif_.write_word(2, w); };
+    cfg.direct = [this](const uint32_t* w, size_t n) { gif_.write(2, w, n); };
     cfg.mskpath3 = [this](bool masked) { path3_mask(masked); };
     cfg.flusha = [this] {
       if (!path3_vif_mask_) path3_pump(false);
@@ -1342,13 +1342,13 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     if (ch == 0) {
       // VIF0 is modelled: feed it the transfer.
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
-        for (int i = 0; i < n; ++i) vif0_.write_word(words[i]);
+        vif0_.write(words, size_t(n));
       });
     }
     if (ch == 1 && (value & 1)) {  // to VIF1
       GsClock gs_clock(*this);
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {
-        for (int i = 0; i < n; ++i) vif1_fifo_word(words[i]);
+        vif1_.write(words, size_t(n));
       });
       if (!path3_vif_mask_) path3_pump(false);
       gs_events();
@@ -1397,10 +1397,7 @@ void Kernel::path3_pump(bool to_eop) {
   path3_window_ = false;
   if (path3_pos_ >= path3_queue_.size()) return;
   GsClock gs_clock(*this);
-  while (path3_pos_ < path3_queue_.size()) {
-    gif_.write_word(3, path3_queue_[path3_pos_++]);
-    if (to_eop && (path3_pos_ & 3) == 0 && gif_.at_eop(3)) break;
-  }
+  path3_pos_ += gif_.write(3, path3_queue_.data() + path3_pos_, path3_queue_.size() - path3_pos_, to_eop);
   if (path3_pos_ >= path3_queue_.size()) {
     path3_queue_.clear();
     path3_pos_ = 0;

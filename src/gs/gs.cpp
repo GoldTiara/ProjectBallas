@@ -177,6 +177,32 @@ void Gs::transfer_data(const uint32_t* words, int n) {
   const uint64_t mask = bpp == 32 ? 0xFFFFFFFFull : (1ull << bpp) - 1;
 
   if (backend_) xfer_pixels_.reserve(xfer_pixels_.size() + size_t(n) * 32 / size_t(bpp));
+  if (backend_ && xfer_nbits_ == 0 && 32 % bpp == 0) {
+    // The backend takes the pixels in order: only the end of the rectangle
+    // matters, and whole words split into whole pixels.
+    const uint64_t total = uint64_t(rrw) * rrh;
+    uint64_t done = uint64_t(xfer_y_) * rrw + xfer_x_;
+    const int per = 32 / bpp;
+    for (int i = 0; i < n && done < total; ++i) {
+      uint32_t v = words[i];
+      if (bpp == 32) {
+        xfer_pixels_.push_back(v);
+        ++done;
+        continue;
+      }
+      for (int k = 0; k < per && done < total; ++k, ++done) {
+        xfer_pixels_.push_back(v & uint32_t(mask));
+        v >>= bpp;
+      }
+    }
+    xfer_x_ = uint32_t(done % rrw);
+    xfer_y_ = uint32_t(done / rrw);
+    if (done == total) {
+      xfer_active_ = false;
+      flush_upload();
+    }
+    return;
+  }
   for (int i = 0; i < n && xfer_active_; ++i) {
     xfer_bits_ |= uint64_t(words[i]) << xfer_nbits_;
     xfer_nbits_ += 32;
