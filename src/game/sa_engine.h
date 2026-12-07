@@ -138,6 +138,12 @@ constexpr uint32_t kResEntryTemplate = 0x20;       // the mesh's DMA template
 constexpr uint32_t kMaterialTexture = 0x00;
 constexpr uint32_t kMaterialColour = 0x04;         // RGBA8
 constexpr uint32_t kMaterialPipeline = 0x08;
+constexpr uint32_t kMaterialMatFX = 0x20;          // the MatFX plugin's data, or 0
+// MatFX data: the first effect's data, then its kind at +0x20 (2: an
+// environment map: frame, texture, coefficient).
+constexpr uint32_t kMatFXEnvTexture = 0x04;        // RwTexture*
+constexpr uint32_t kMatFXEnvCoefficient = 0x08;    // float: how much of the map is added
+constexpr uint32_t kMatFXType = 0x20;
 // RwTexture.
 constexpr uint32_t kTextureRaster = 0x00;
 constexpr uint32_t kTextureName = 0x10;            // char[32]

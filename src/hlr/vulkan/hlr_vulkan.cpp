@@ -55,7 +55,7 @@ struct PushConstants {
   float mvp[16];  // column-major
   float material[4];
   float flags[4];
-  float depth[4];  // GS depth = depth[0] / view distance + depth[1]
+  float depth[4];  // GS depth = depth[0] / view distance + depth[1]; [2]: environment map coefficient
 };
 static_assert(sizeof(PushConstants) == 112);
 
@@ -612,10 +612,10 @@ struct VulkanRenderer::Impl {
     VkDescriptorSetLayoutBinding item_bind{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     dslci.pBindings = &item_bind;
     vkCreateDescriptorSetLayout(device, &dslci, nullptr, &item_layout);
-    const VkDescriptorSetLayout set_layouts[2] = {set_layout, item_layout};
+    const VkDescriptorSetLayout set_layouts[3] = {set_layout, item_layout, set_layout};  // texture, items, environment map
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 2;
+    plci.setLayoutCount = 3;
     plci.pSetLayouts = set_layouts;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
@@ -860,12 +860,23 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     uint32_t colour;
     Mat4 world;
     uint32_t block;  // the item's data in the per-draw buffer (vec4 index)
+    VkDescriptorSet env;  // the environment map, if env_coefficient > 0
+    float env_coefficient;
   };
   std::vector<Draw> draws;
   // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
-  // each directional light's colour and direction in the normals' space,
-  // then a skinned item's bones (three columns each).
+  // the rows of the matrix that turns its normals into camera space, each
+  // directional light's colour and direction in the normals' space, then a
+  // skinned item's bones (three columns each).
   std::vector<float> item_data;
+  // The camera's rows (right, up, at), for normals in camera space.
+  float cam_rows[3][3] = {};
+  {
+    const float* up = frame.camera.up;
+    const float* at = frame.camera.at;
+    const float right[3] = {at[1] * up[2] - at[2] * up[1], at[2] * up[0] - at[0] * up[2], at[0] * up[1] - at[1] * up[0]};
+    for (int k = 0; k < 3; ++k) cam_rows[0][k] = right[k], cam_rows[1][k] = up[k], cam_rows[2][k] = at[k];
+  }
   for (const DrawItem& item : frame.items) {
     const AtomicInfo& a = item.atomic;
     if (!item.drawn) {  // left to the game
@@ -898,6 +909,14 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const Lighting& l = item.lighting;
     const float head[4] = {l.ambient[0], l.ambient[1], l.ambient[2], l.lit ? float(1 + l.count) : 0.0f};
     item_data.insert(item_data.end(), head, head + 4);
+    for (int r = 0; r < 3; ++r) {
+      // Normals are in world space when skinned, else in the object's.
+      float row[4] = {};
+      for (int c = 0; c < 3; ++c)
+        row[c] = skinned ? cam_rows[r][c]
+                         : cam_rows[r][0] * a.world[c][0] + cam_rows[r][1] * a.world[c][1] + cam_rows[r][2] * a.world[c][2];
+      item_data.insert(item_data.end(), row, row + 4);
+    }
     for (int i = 0; l.lit && i < l.count; ++i) {
       // Skinned normals end up in world space; others stay in the object's,
       // so the light goes there (rows right, up, at: their dot products).
@@ -933,28 +952,36 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       const bool live = k < item.materials.size();
       const uint32_t raster = live ? item.materials[k].raster : m.raster;
       const uint32_t colour = live ? item.materials[k].colour : m.colour;
+      // The GPU copy of a raster's texture, uploading it on first use.
+      auto texture = [&](uint32_t r) -> const GpuTexture* {
+        const TextureEntry& te = cache.texture(g, r, d.frame);
+        if (!te.ok) return nullptr;
+        auto ti = d.textures.find(te.id);
+        if (ti == d.textures.end()) {
+          GpuTexture gt;
+          if (!d.upload_texture(te.image, gt)) {
+            d.free_texture(gt);
+            return nullptr;
+          }
+          ti = d.textures.emplace(te.id, gt).first;
+        }
+        ti->second.last_used = d.frame;
+        return &ti->second;
+      };
       VkDescriptorSet set = d.white.set;
       bool alpha = false;
-      if (raster) {
-        const TextureEntry& te = cache.texture(g, raster, d.frame);
-        if (te.ok) {
-          auto ti = d.textures.find(te.id);
-          if (ti == d.textures.end()) {
-            GpuTexture gt;
-            if (!d.upload_texture(te.image, gt)) {
-              d.free_texture(gt);
-            } else {
-              ti = d.textures.emplace(te.id, gt).first;
-            }
-          }
-          if (ti != d.textures.end()) {
-            ti->second.last_used = d.frame;
-            set = ti->second.set;
-            alpha = ti->second.alpha;
-          }
-        }
+      if (const GpuTexture* t = raster ? texture(raster) : nullptr) {
+        set = t->set;
+        alpha = t->alpha;
       }
-      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block});
+      VkDescriptorSet env = d.white.set;
+      float env_coefficient = 0;
+      if (live && item.materials[k].env_raster && item.materials[k].env_coefficient > 0)
+        if (const GpuTexture* t = texture(item.materials[k].env_raster)) {
+          env = t->set;
+          env_coefficient = item.materials[k].env_coefficient;
+        }
+      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).
@@ -996,6 +1023,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const Mat4 vp_m = view_projection(frame.camera);
     const GpuGeometry* bound = nullptr;
     VkDescriptorSet bound_set = VK_NULL_HANDLE;
+    VkDescriptorSet bound_env = d.white.set;
+    vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 2, 1, &bound_env, 0, nullptr);
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     for (const Draw& dr : draws) {
       const VkPipeline want = dr.geo->skinned ? d.skin_pipeline : d.pipeline;
@@ -1009,6 +1038,10 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         vkCmdBindVertexBuffers(d.cmd, 0, dr.geo->skinned ? 2 : 1, bufs, offs);
         vkCmdBindIndexBuffer(d.cmd, dr.geo->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         bound = dr.geo;
+      }
+      if (dr.env_coefficient > 0 && dr.env != bound_env) {
+        vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 2, 1, &dr.env, 0, nullptr);
+        bound_env = dr.env;
       }
       if (dr.set != bound_set) {
         vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, 1, &dr.set, 0, nullptr);
@@ -1024,7 +1057,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.flags[3] = float(dr.block);
       pc.depth[0] = frame.camera.z_scale;
       pc.depth[1] = frame.camera.z_shift;
-      pc.depth[2] = pc.depth[3] = 0;
+      pc.depth[2] = dr.env_coefficient;
+      pc.depth[3] = 0;
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;

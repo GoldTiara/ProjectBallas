@@ -224,6 +224,16 @@ the capture) that the game switches on for some entities and off again, so
 the list is read when the atomic is drawn. Their materials' surface
 properties (`RpMaterial` + 0x0C: ambient, specular, diffuse) are all 1.
 
+## Environment maps
+
+A material's MatFX data is at `RpMaterial` + 0x20 (0 without effects; +0x14
+is 1 then, and its pipeline is `0xC7A0F4` instead of `0xC7A190`). The first
+effect's kind is at +0x20 of that data (2: environment map), with the map's
+frame at +0x00 (0: the camera's), its `RwTexture` at +0x04
+(`vehicleenvmap128` on the bike's frame) and the coefficient at +0x08
+(1.0). How the vehicle microprogram computes the map's coordinates is not
+mapped; the high-level renderer uses a camera-space sphere map.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`

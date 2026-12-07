@@ -219,6 +219,12 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
     out[k].colour = g.u32(mat + off::kMaterialColour);
     const uint32_t tex = g.u32(mat + off::kMaterialTexture);
     out[k].raster = tex && g.valid(tex, 4) ? g.u32(tex + off::kTextureRaster) : 0;
+    const uint32_t fx = g.valid(mat, off::kMaterialMatFX + 4) ? g.u32(mat + off::kMaterialMatFX) : 0;
+    if (g.valid(fx, off::kMatFXType + 4) && g.u32(fx + off::kMatFXType) == 2) {
+      const uint32_t env = g.u32(fx + off::kMatFXEnvTexture);
+      out[k].env_raster = env && g.valid(env, 4) ? g.u32(env + off::kTextureRaster) : 0;
+      out[k].env_coefficient = g.f32(fx + off::kMatFXEnvCoefficient);
+    }
   }
 }
 

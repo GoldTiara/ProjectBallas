@@ -2,6 +2,7 @@
 #version 450
 
 layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(set = 2, binding = 0) uniform sampler2D env;  // a MatFX environment map
 
 layout(push_constant) uniform Params {
   mat4 mvp;
@@ -16,6 +17,7 @@ layout(constant_id = 0) const bool kGsDepth = false;
 
 layout(location = 0) in vec2 in_uv;
 layout(location = 1) in vec4 in_colour;
+layout(location = 2) in vec3 in_view_normal;
 layout(location = 0) out vec4 out_colour;
 layout(location = 1) out uint out_gs_depth;
 
@@ -23,6 +25,13 @@ void main() {
   vec4 c = in_colour;
   if (p.flags.y > 0.5) c *= texture(tex, in_uv);
   if (c.a < p.flags.z) discard;
+  if (p.depth.z > 0.0) {
+    // RenderWare's environment map: a sphere map looked up with the
+    // normal in camera space, added in proportion to the coefficient.
+    const float n = length(in_view_normal);
+    const vec2 uv = n > 0.0 ? in_view_normal.xy / n * vec2(0.5, -0.5) + 0.5 : vec2(0.5);
+    c.rgb = min(c.rgb + texture(env, uv).rgb * p.depth.z, vec3(1.0));
+  }
   out_colour = vec4(c.rgb, 1.0);
   // gl_FragCoord.w is 1 / the view distance.
   if (kGsDepth) out_gs_depth = uint(clamp(p.depth.x * gl_FragCoord.w + p.depth.y, 1.0, 4294967040.0));

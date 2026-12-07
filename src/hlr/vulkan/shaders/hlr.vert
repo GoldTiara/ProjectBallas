@@ -14,11 +14,12 @@ layout(push_constant) uniform Params {
   mat4 mvp;
   vec4 material;  // material colour
   vec4 flags;     // x: vertex colours present, y: texture present, z: alpha reference, w: the item's data
-  vec4 depth;     // x, y: the GS depth of view distance w is x / w + y
+  vec4 depth;     // x, y: the GS depth of view distance w is x / w + y; z: environment map coefficient
 } p;
 
 // Every item's data for the frame, from index flags.w: the ambient light
-// (w: 0 if the item is unlit, else 1 + its directional light count), each
+// (w: 0 if the item is unlit, else 1 + its directional light count), the
+// rows of the matrix that turns its normals into camera space, each
 // directional light's colour and the direction it shines in, in the
 // normals' space; then a skinned item's bones, three
 // columns each: out.c = dot(vec4(pos, 1), column c), as RenderWare's row
@@ -35,13 +36,14 @@ layout(location = 5) in uvec4 in_bones;
 vec3 bone_point(uint b, vec4 v) {
   const uint first = uint(p.flags.w);
   const uint lights = uint(items.data[first].w);
-  const uint i = first + (lights == 0u ? 1u : 2u * lights - 1u) + b * 3u;
+  const uint i = first + 4u + 2u * max(lights, 1u) - 2u + b * 3u;
   return vec3(dot(v, items.data[i]), dot(v, items.data[i + 1u]), dot(v, items.data[i + 2u]));
 }
 #endif
 
 layout(location = 0) out vec2 out_uv;
 layout(location = 1) out vec4 out_colour;
+layout(location = 2) out vec3 out_view_normal;  // for environment maps
 
 void main() {
 #ifdef SKINNED
@@ -63,6 +65,8 @@ void main() {
   vec4 c = p.flags.x > 0.5 ? min(in_colour * 2.0, vec4(1.0)) : vec4(1.0);
   const uint item = uint(p.flags.w);
   const vec4 ambient = items.data[item];
+  out_view_normal = vec3(dot(normal, items.data[item + 1u].xyz), dot(normal, items.data[item + 2u].xyz),
+                         dot(normal, items.data[item + 3u].xyz));
   if (ambient.w > 0.5) {
     // RenderWare's lighting: ambient plus each directional light on the
     // normal, clamped, in place of the prelight.
@@ -71,7 +75,7 @@ void main() {
     vec3 light = ambient.rgb;
     const uint count = uint(ambient.w) - 1u;
     for (uint i = 0u; i < count; ++i)
-      light += items.data[item + 1u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 2u + 2u * i].xyz));
+      light += items.data[item + 4u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 5u + 2u * i].xyz));
     c.rgb = min(light, vec3(1.0));
   }
   out_colour = c * p.material;

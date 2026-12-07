@@ -39,6 +39,8 @@ namespace ballas::hlr {
 struct MaterialState {
   uint32_t colour = 0xFFFFFFFFu;  // RGBA8
   uint32_t raster = 0;            // the texture's raster, or 0
+  uint32_t env_raster = 0;        // a MatFX environment map's raster, or 0
+  float env_coefficient = 0;      // how much of the environment map is added
 };
 
 // The lights an atomic is drawn with, as the game set them for it.
