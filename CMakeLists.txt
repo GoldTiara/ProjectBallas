@@ -32,6 +32,7 @@ add_library(ballas_core STATIC
   src/game/patches.cpp
   src/hlr/atomic.cpp
   src/hlr/camera.cpp
+  src/hlr/frame.cpp
   src/hlr/ps2_geometry.cpp
   src/hlr/ps2_texture.cpp
   src/vu/vif.cpp
@@ -68,7 +69,7 @@ target_link_libraries(ballas-analyze PRIVATE ballas_core)
 add_executable(ballas-recomp tools/ballas-recomp/main.cpp)
 target_link_libraries(ballas-recomp PRIVATE ballas_core)
 add_executable(ballas-hlr-export tools/ballas-hlr-export/main.cpp)
-target_link_libraries(ballas-hlr-export PRIVATE ballas_core)
+
 
 # The game runner. Set BALLAS_GENERATED_DIR to a directory produced by
 # `ballas-recomp <iso> -o <dir>` (under build/, never committed) to link the
@@ -104,6 +105,26 @@ target_include_directories(ballas_gs_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DI
 target_link_libraries(ballas_gs_vulkan PUBLIC ballas_core Vulkan::Vulkan)
 target_compile_options(ballas_gs_vulkan PRIVATE -Wno-missing-field-initializers)
 
+# High-level renderer on the GPU: graphics shaders compiled the same way.
+set(BALLAS_HLR_SPV "")
+foreach(shader hlr.vert hlr.frag)
+  set(src ${CMAKE_SOURCE_DIR}/src/hlr/vulkan/shaders/${shader})
+  set(out ${CMAKE_BINARY_DIR}/shaders/${shader}.spv.inc)
+  add_custom_command(
+    OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/shaders
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c -MD -MF ${out}.d -o ${out} ${src}
+    DEPENDS ${src}
+    DEPFILE ${out}.d
+    COMMENT "Compiling ${shader}"
+    VERBATIM)
+  list(APPEND BALLAS_HLR_SPV ${out})
+endforeach()
+add_library(ballas_hlr_vulkan STATIC src/hlr/vulkan/hlr_vulkan.cpp ${BALLAS_HLR_SPV})
+target_include_directories(ballas_hlr_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/shaders)
+target_link_libraries(ballas_hlr_vulkan PUBLIC ballas_core Vulkan::Vulkan)
+target_compile_options(ballas_hlr_vulkan PRIVATE -Wno-missing-field-initializers)
+
 # Launcher UI: Dear ImGui (third_party/imgui, MIT) on SDL3 + Vulkan.
 add_library(imgui STATIC
   third_party/imgui/imgui.cpp
@@ -121,7 +142,8 @@ target_link_libraries(ballas_launcher PUBLIC ballas_core imgui)
 target_compile_options(ballas_launcher PRIVATE -Wno-missing-field-initializers)
 
 add_executable(ballas tools/ballas/main.cpp)
-target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan ballas_launcher)
+target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan ballas_hlr_vulkan ballas_launcher)
+target_link_libraries(ballas-hlr-export PRIVATE ballas_core ballas_hlr_vulkan)
 if(BALLAS_GENERATED_DIR)
   file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
   add_library(ballas_generated STATIC ${BALLAS_GENERATED_SOURCES})

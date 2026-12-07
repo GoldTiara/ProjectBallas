@@ -34,6 +34,8 @@
 #include "iop/audio_driver.h"
 #include "game/disc.h"
 #include "game/frame_trace.h"
+#include "hlr/frame.h"
+#include "hlr/vulkan/hlr_vulkan.h"
 #include "game/patches.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
@@ -86,7 +88,7 @@ constexpr const char* kUsage =
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
-    "              [--trace-frame <vblank>[+<count>] <dir>]\n";
+    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view]\n";
 
 namespace {
 
@@ -143,6 +145,7 @@ int main(int argc, char** argv) {
   std::string vu_capture;
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
+  bool hlr_on = false, hlr_view = false;  // high-level renderer (experimental), and whether the window shows it
   bool no_audio = false;
   std::string audio_wav;
   for (int i = 1; i < argc; ++i) {
@@ -151,6 +154,8 @@ int main(int argc, char** argv) {
     else if (a == "--trace-sif") trace_sif = true;
     else if (a == "--play-movies") fix_overrides.emplace_back(config::fix_id::kSkipMovies, false);
     else if (a == "--headless") headless = true;
+    else if (a == "--hlr") hlr_on = true;
+    else if (a == "--hlr-view") hlr_on = hlr_view = true;
     else if (a == "--no-audio") no_audio = true;
     else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
     else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
@@ -294,6 +299,29 @@ int main(int argc, char** argv) {
   if (deterministic) iop::set_fixed_clock(1098792000);  // 2004-10-26 12:00 UTC
   if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
 
+  // --hlr: the high-level renderer (experimental) watches what the game
+  // draws and renders it natively; F2 switches the window between its image
+  // and the PS2 renderer's.
+  const hlr::Guest guest(c.rdram, kRdramSize);
+  std::unique_ptr<hlr::FrameCollector> hlr_frames;
+  std::unique_ptr<hlr::VulkanRenderer> hlr_renderer;
+  hlr::SceneCache hlr_cache;
+  std::vector<uint32_t> hlr_image;
+  if (hlr_on) {
+    std::string herr;
+    hlr_renderer = hlr::VulkanRenderer::create({}, &herr);
+    if (hlr_renderer) {
+      hlr_frames = std::make_unique<hlr::FrameCollector>(guest);
+    } else {
+      std::fprintf(stderr, "[ballas] no high-level renderer (%s)\n", herr.c_str());
+    }
+  }
+  // Draws the last frame the game finished with the high-level renderer.
+  auto hlr_render = [&](int& w, int& h) {
+    const hlr::Frame* f = hlr_frames ? hlr_frames->latest() : nullptr;
+    return f && hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h);
+  };
+
   // The window shows every second vblank (30 updates per second of game time).
   host::Display display;
   bool display_open = false;
@@ -301,14 +329,50 @@ int main(int argc, char** argv) {
     std::string derr;
     display_open = display.open("ProjectBallas", settings.window_width, settings.window_height, &derr);
     if (display_open) {
-      kernel.set_frame_sink([&display](const uint32_t* rgba, int w, int h) { return display.present(rgba, w, h); }, 2);
+      kernel.set_frame_sink(
+          [&](const uint32_t* rgba, int w, int h) {
+            if (hlr_frames && display.take_function_key(2)) {
+              hlr_view = !hlr_view;
+              std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
+            }
+            int hw = 0, hh = 0;
+            if (hlr_view && hlr_render(hw, hh)) return display.present(hlr_image.data(), hw, hh);
+            return display.present(rgba, w, h);
+          },
+          2);
     } else {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
   // A headless run still builds every frame the window would show (the GPU
   // renderer's cost depends on it), and drops it.
-  if (headless) kernel.set_frame_sink([](const uint32_t*, int, int) { return true; }, 2);
+  if (headless)
+    kernel.set_frame_sink(
+        [&](const uint32_t*, int, int) {
+          int hw = 0, hh = 0;
+          if (hlr_frames && hlr_render(hw, hh) && hlr_view && !frame_dir.empty()) {
+            // --hlr-view with --dump-frames: the high-level renderer's frames too.
+            const uint64_t vb = kernel.stats().vblanks;
+            if (vb / 2 % std::max(1, frame_every / 2) == 0) {
+              char name[64];
+              std::snprintf(name, sizeof name, "/hlr_%06llu.ppm", (unsigned long long)(vb / frame_every));
+              if (FILE* f = std::fopen((frame_dir + name).c_str(), "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", hw, hh);
+                std::vector<uint8_t> row(size_t(hw) * 3);
+                for (int y = 0; y < hh; ++y) {
+                  for (int x = 0; x < hw; ++x) {
+                    const uint32_t px = hlr_image[size_t(y) * hw + x];
+                    row[3 * x] = uint8_t(px), row[3 * x + 1] = uint8_t(px >> 8), row[3 * x + 2] = uint8_t(px >> 16);
+                  }
+                  std::fwrite(row.data(), 1, row.size(), f);
+                }
+                std::fclose(f);
+              }
+            }
+          }
+          return true;
+        },
+        2);
   // Controller: the window's keyboard and gamepad, plus any scripted input,
   // copied into the game's pad buffers at every vblank.
   const bool have_window = !headless && display_open;
@@ -339,7 +403,10 @@ int main(int argc, char** argv) {
       frame_trace->dma_start(c, ch, chcr, madr, qwc, tadr);
     });
   }
+  bool hlr_hooked = false;
   kernel.set_vblank_hook([&] {
+    // The recompiled code registers its functions at boot: hook them after.
+    if (hlr_frames && !hlr_hooked) hlr_hooked = hlr_frames->install();
     if (frame_trace) frame_trace->vblank(c, kernel.stats().vblanks);
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());
@@ -395,6 +462,13 @@ int main(int argc, char** argv) {
                    (unsigned long long)runs, (unsigned long long)bad);
       last_pairs = pairs;
       last_ns = ns;
+      if (hlr_renderer) {
+        const auto& hs = hlr_renderer->stats();
+        std::fprintf(stderr,
+                     "[stats] hlr: %u draws, %u triangles, %u skipped; %u geometries and %u textures on the GPU; "
+                     "last frame %.1f ms CPU + %.1f ms GPU\n",
+                     hs.draws, hs.triangles, hs.skipped, hs.geometries, hs.textures, hs.cpu_ms, hs.gpu_wait_ms);
+      }
       if (deterministic) {  // to check that runs repeat
         uint64_t h = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < rdram.size(); i += 8) {

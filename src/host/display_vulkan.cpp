@@ -57,6 +57,7 @@ uint8_t key_axis(const bool* keys, SDL_Scancode neg, SDL_Scancode pos) {
 }
 
 struct Display::Impl {
+  uint32_t function_keys = 0;  // bit n: Fn pressed since it was last taken
   SDL_Window* window = nullptr;
   SDL_Gamepad* gamepad = nullptr;
   PadInput input;
@@ -441,6 +442,9 @@ struct Display::Impl {
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closed = true;
       if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swap_dirty = true;
+      if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
+          e.key.scancode <= SDL_SCANCODE_F12)
+        function_keys |= 1u << (e.key.scancode - SDL_SCANCODE_F1 + 1);
       if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gamepad) {
         gamepad = SDL_OpenGamepad(e.gdevice.which);
         if (gamepad) std::fprintf(stderr, "[input] gamepad: %s\n", SDL_GetGamepadName(gamepad));
@@ -527,6 +531,13 @@ bool Display::open(const std::string& title, int width, int height, std::string*
 bool Display::present(const uint32_t* rgba, int width, int height) { return impl_->present(rgba, width, height); }
 
 bool Display::pump_events() { return impl_->pump(); }
+
+bool Display::take_function_key(int n) {
+  const uint32_t bit = 1u << n;
+  const bool down = impl_->function_keys & bit;
+  impl_->function_keys &= ~bit;
+  return down;
+}
 
 PadInput Display::pad() const { return impl_->input; }
 

@@ -34,6 +34,9 @@ class Display {
   // present() or pump_events(). Neutral when the window is not focused.
   PadInput pad() const;
 
+  // True once per press of function key Fn (1-12) since the last call.
+  bool take_function_key(int n);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -20,6 +20,8 @@
 #include "game/sa_engine.h"
 #include "hlr/atomic.h"
 #include "hlr/camera.h"
+#include "hlr/frame.h"
+#include "hlr/vulkan/hlr_vulkan.h"
 #include "hlr/guest.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
@@ -31,7 +33,9 @@ namespace {
 
 constexpr const char* kUsage =
     "usage: ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]\n"
-    "  Without --atomic, exports every atomic the capture drew.\n";
+    "                         [--render <width>x<height>]\n"
+    "  Without --atomic, exports every atomic the capture drew. --render also draws them\n"
+    "  through the game's camera with the Vulkan renderer into <out-dir>/render.ppm.\n";
 
 bool write_text(const std::string& path, const std::string& text) {
   FILE* f = std::fopen(path.c_str(), "wb");
@@ -75,10 +79,14 @@ int main(int argc, char** argv) {
   const std::string cap = argv[1], out = argv[2];
   std::vector<uint32_t> atomics;
   size_t limit = ~size_t(0);
+  unsigned render_w = 0, render_h = 0;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--atomic" && i + 1 < argc) atomics.push_back(uint32_t(std::strtoul(argv[++i], nullptr, 0)));
     else if (a == "--limit" && i + 1 < argc) limit = std::strtoul(argv[++i], nullptr, 0);
+    else if (a == "--render" && i + 1 < argc) {
+      if (std::sscanf(argv[++i], "%ux%u", &render_w, &render_h) != 2) { std::fputs(kUsage, stderr); return 2; }
+    }
     else { std::fputs(kUsage, stderr); return 2; }
   }
 
@@ -192,6 +200,43 @@ int main(int argc, char** argv) {
   if (!write_text(out + "/scene.obj", obj) || !write_text(out + "/scene.mtl", mtl)) {
     std::fprintf(stderr, "cannot write into %s\n", out.c_str());
     return 1;
+  }
+  if (render_w && render_h) {
+    // The same atomics in the order the game drew them, through its camera.
+    hlr::Frame frame;
+    frame.number = 1;
+    std::string err;
+    frame.has_camera = hlr::read_camera(g, 0, frame.camera, err);
+    for (uint32_t a : atomics) {
+      hlr::DrawItem item;
+      if (hlr::read_atomic(g, a, item.atomic, err)) frame.items.push_back(item);
+    }
+    hlr::VulkanRenderer::Options opts;
+    opts.width = render_w;
+    opts.height = render_h;
+    auto renderer = hlr::VulkanRenderer::create(opts, &err);
+    if (!renderer) {
+      std::fprintf(stderr, "no renderer: %s\n", err.c_str());
+      return 1;
+    }
+    hlr::SceneCache cache;
+    std::vector<uint32_t> rgba;
+    int w = 0, h = 0;
+    if (!renderer->render(g, frame, cache, rgba, w, h)) {
+      std::fprintf(stderr, "render failed\n");
+      return 1;
+    }
+    const auto& st = renderer->stats();
+    std::printf("rendered %u draws, %u triangles (%u skipped) in %.1f ms CPU + %.1f ms GPU\n", st.draws,
+                st.triangles, st.skipped, st.cpu_ms, st.gpu_wait_ms);
+    if (FILE* f = std::fopen((out + "/render.ppm").c_str(), "wb")) {
+      std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+      for (uint32_t c : rgba) {
+        const uint8_t px[3] = {uint8_t(c), uint8_t(c >> 8), uint8_t(c >> 16)};
+        std::fwrite(px, 1, 3, f);
+      }
+      std::fclose(f);
+    }
   }
   std::printf("%zu atomics exported (%zu triangles), %zu failed; %zu textures, %zu failed\n", ok, tris, failed,
               textures.size(), tex_failed);

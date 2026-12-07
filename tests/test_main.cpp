@@ -29,6 +29,8 @@
 #include "gs/gif.h"
 #include "gs/vulkan/gs_vulkan.h"
 #include "gs/gs.h"
+#include "game/sa_engine.h"
+#include "hlr/frame.h"
 #include "hlr/guest.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
@@ -778,11 +780,60 @@ void test_texture() {
   }
 }
 
+
+void test_collector() {
+  // A frame with one atomic and the game's camera, in a synthetic RDRAM.
+  Ram r;
+  r.bytes.resize(8u << 20);
+  namespace sa = game::sa;
+  const uint32_t atomic = 0x1000, frame = 0x1100, camera = 0x1200, cam_frame = 0x1300;
+  r.w32(atomic, 1);
+  r.w32(atomic + sa::off::kAtomicFrame, frame);
+  r.w32(atomic + sa::off::kAtomicSync, sa::fn::kAtomicSyncFrame);
+  r.w32(atomic + sa::off::kAtomicGeometry, 0x4000);
+  r.w32(atomic + sa::off::kAtomicPipeline, sa::pipe::kBuilding);
+  const float pos[3] = {10, 20, 30};
+  for (int k = 0; k < 3; ++k) std::memcpy(&r.bytes[frame + sa::off::kFrameLTM + 48 + 4 * k], &pos[k], 4);
+  r.w32(sa::var::kSceneCamera, camera);
+  r.w32(camera, 4);
+  r.w32(camera + sa::off::kCameraFrame, cam_frame);
+  const float vw = 0.7f, far = 450.0f;
+  std::memcpy(&r.bytes[camera + sa::off::kCameraViewWindow], &vw, 4);
+  std::memcpy(&r.bytes[camera + sa::off::kCameraFar], &far, 4);
+
+  hlr::FrameCollector fc(r.guest());
+  fc.atomic(atomic);  // before the first frame: ignored
+  CHECK(fc.latest() == nullptr);
+  fc.begin_frame();
+  fc.atomic(atomic);
+  fc.atomic(0x1004);  // not an atomic
+  CHECK(fc.latest() == nullptr);
+  fc.begin_frame();
+  const hlr::Frame* f = fc.latest();
+  CHECK(f && f->items.size() == 1 && f->has_camera);
+  CHECK(f && f->items.size() == 1 && f->items[0].atomic.world[3][1] == 20.0f &&
+        f->items[0].atomic.pipeline == sa::pipe::kBuilding);
+  CHECK(f && f->camera.view_window[0] == 0.7f && f->camera.far_plane == 450.0f);
+
+  // The geometry fingerprint follows the instance data's DMA tags.
+  r.w32(0x4000 + sa::off::kGeometryNativeData, 0x5000);
+  r.w32(0x5000, 1);
+  r.w32(0x5004, 0x5100);
+  r.w32(0x5100 + sa::off::kResEntryTemplate, 0x6000);
+  tag(r, 0x6000, 3, 2, 0x7000, 0, 0);
+  tag(r, 0x6010, 6, 0, 0, 0, 0);
+  const uint64_t a = hlr::geometry_fingerprint(r.guest(), 0x4000);
+  CHECK(a == hlr::geometry_fingerprint(r.guest(), 0x4000));
+  tag(r, 0x6000, 3, 2, 0x7100, 0, 0);
+  CHECK(a != hlr::geometry_fingerprint(r.guest(), 0x4000));
+}
+
 }  // namespace hlr_test
 
 static void test_hlr() {
   hlr_test::test_geometry();
   hlr_test::test_texture();
+  hlr_test::test_collector();
 }
 
 static void test_vif_unpack() {

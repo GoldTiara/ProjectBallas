@@ -31,7 +31,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
 | GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
-| High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-2 of 7 done, no drawing yet |
+| High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-3 of 7 done; `--hlr` shows the world drawn natively (no peds, lighting or effects yet) |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
@@ -133,6 +133,7 @@ Other options:
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
 - `--scale 1-4`: experimental: resolution as a multiple of the PS2's (default 1). Vulkan only; also in the launcher and `[video] scale` in the settings. Costs about 3-4x the GPU time at 2x and 6x at 3x, and the game's own effects (distant blur, colour filter) stay at PS2 resolution.
 - `--aa`, `--no-aa`: experimental anti-aliasing (twice the samples along each axis, averaged; `[video] anti_aliasing`); about 10x the GPU time at 2x.
+- `--hlr`: experimental: also draw the game's world with the high-level renderer (Vulkan, 1440x1080, 4x MSAA, anisotropic filtering); F2 switches the window between its image and the PS2 renderer's. `--hlr-view` starts on its image (with `--headless --dump-frames` it saves its frames as `hlr_*.ppm`). For now it draws the world's buildings, props and vehicles with their textures and prelight only: no player or peds, sky, lighting, colour filter, effects or HUD.
 - `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
 - `--ps2-radiosity`: keep the game's radiosity glow, which leaves a dark halo around characters against a bright sky (dropped by default; the same as `--fix remove_radiosity_halo=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.

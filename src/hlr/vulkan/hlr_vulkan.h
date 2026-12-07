@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The high-level renderer's GPU side: draws a collected Frame with a Vulkan
+// raster pipeline at any resolution, with multisampling, mipmaps and
+// anisotropic filtering, and reads the image back.
+//
+// Stage 3 of the plan (docs/ARCHITECTURE.md): a debug view that shows the
+// game's world drawn natively next to the PS2 renderer's frame. Geometry is
+// shaded with its texture, prelight and material colour only; lighting, the
+// day/night blend, transparency order and effects come in later stages.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "hlr/frame.h"
+
+namespace ballas::hlr {
+
+class VulkanRenderer {
+ public:
+  struct Options {
+    uint32_t width = 1440, height = 1080;
+    uint32_t msaa = 4;         // samples per pixel (rounded down to what the GPU has)
+    float anisotropy = 16.0f;  // 1 = off
+  };
+  // Returns nullptr (and fills *error) when no suitable Vulkan device exists.
+  static std::unique_ptr<VulkanRenderer> create(const Options& options, std::string* error);
+  ~VulkanRenderer();
+
+  // Draws `frame`, decoding through `cache` what the GPU does not hold yet,
+  // and returns the image as RGBA8 (R in the low byte).
+  bool render(const Guest& g, const Frame& frame, SceneCache& cache, std::vector<uint32_t>& rgba, int& width,
+              int& height);
+
+  struct Stats {
+    uint32_t draws = 0, triangles = 0, skipped = 0;
+    uint32_t geometries = 0, textures = 0;  // held on the GPU
+    double cpu_ms = 0, gpu_wait_ms = 0;
+  };
+  const Stats& stats() const { return stats_; }
+
+ private:
+  struct Impl;
+  explicit VulkanRenderer(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+  Stats stats_;
+};
+
+}  // namespace ballas::hlr
