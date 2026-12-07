@@ -32,6 +32,7 @@ class VulkanDevice {
   const VkPhysicalDeviceProperties& properties() const { return props_; }
   const VkPhysicalDeviceMemoryProperties& memory_properties() const { return mem_props_; }
   bool anisotropy() const { return anisotropy_; }  // samplerAnisotropy is enabled
+  bool independent_blend() const { return independent_blend_; }  // independentBlend is enabled
 
   // A memory type with all of `want` among `bits`, or UINT32_MAX.
   uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
@@ -46,6 +47,7 @@ class VulkanDevice {
   VkPhysicalDeviceProperties props_{};
   VkPhysicalDeviceMemoryProperties mem_props_{};
   bool anisotropy_ = false;
+  bool independent_blend_ = false;
 };
 
 }  // namespace ballas::gpu

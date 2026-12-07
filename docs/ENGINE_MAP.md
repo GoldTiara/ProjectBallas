@@ -232,7 +232,14 @@ effect's kind is at +0x20 of that data (2: environment map), with the map's
 frame at +0x00 (0: the camera's), its `RwTexture` at +0x04
 (`vehicleenvmap128` on the bike's frame) and the coefficient at +0x08
 (1.0). How the vehicle microprogram computes the map's coordinates is not
-mapped; the high-level renderer uses a camera-space sphere map.
+mapped; the high-level renderer uses a camera-space sphere map. Cars'
+body materials have no MatFX data: their reflections are the vehicle
+pipeline's own (mesh callback `0x507340`), not mapped yet.
+
+Translucent atomics (vehicle bodies with windows among them) are drawn from
+an alpha-sorted list (`0x292340` from `0x2701D8`, walking the list at
+`0x7B81B0` with `0x292740`), whose per-atomic callback is the stub
+`0x292350`, a `j` to `AtomicDefaultRenderCallBack`.
 
 ## Camera
 

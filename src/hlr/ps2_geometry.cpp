@@ -92,6 +92,13 @@ bool flush_batch(const Batch& b, float scale, Mesh& out, std::string& error) {
           v.uv2[1] = float(s16(p + 6)) / 4096.0f;
         }
       }
+    } else if (s == 1 && u.fmt == kV2_32) {  // texture coordinates as floats (RenderWare's generic pipeline)
+      out.attrs |= kAttrUv;
+      for (uint32_t i = 0; i < m; ++i) {
+        const uint8_t* p = u.data + i * eb;
+        out.vertices[base + i].uv[0] = f32(p);
+        out.vertices[base + i].uv[1] = f32(p + 4);
+      }
     } else if (u.fmt == kV4_16 && u.usn) {  // day and night colours, byte-interleaved
       out.attrs |= kAttrColour | kAttrNightColour;
       for (uint32_t i = 0; i < m; ++i) {

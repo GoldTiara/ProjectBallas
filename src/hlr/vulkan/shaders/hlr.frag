@@ -32,7 +32,7 @@ void main() {
     const vec2 uv = n > 0.0 ? in_view_normal.xy / n * vec2(0.5, -0.5) + 0.5 : vec2(0.5);
     c.rgb = min(c.rgb + texture(env, uv).rgb * p.depth.z, vec3(1.0));
   }
-  out_colour = vec4(c.rgb, 1.0);
+  out_colour = c;  // alpha matters to the translucent pipelines only
   // gl_FragCoord.w is 1 / the view distance.
   if (kGsDepth) out_gs_depth = uint(clamp(p.depth.x * gl_FragCoord.w + p.depth.y, 1.0, 4294967040.0));
 }

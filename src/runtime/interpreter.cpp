@@ -72,10 +72,13 @@ int interpret_step(Context& c) {
       return 2;
     }
   }
-  // Calls (and tail jumps) into functions that have recompiled code leave the
-  // interpreter, so one interpreted caller does not drag its whole call tree
-  // with it.
-  if (taken && g_native_calls && in.has_flag(r5900::F_LINK)) {
+  // Calls, and tail jumps with j, into functions that have recompiled code
+  // leave the interpreter, so one interpreted caller does not drag its whole
+  // call tree with it, and entry hooks see the callee (a stub like
+  // "j AtomicDefaultRenderCallBack" that the analysis merged into the
+  // function before it is only ever interpreted). jr is left alone: its
+  // target can be a return address that happens to start a function.
+  if (taken && g_native_calls && (in.has_flag(r5900::F_LINK) || in.op == Op::J)) {
     if (const rt::RecompFn fn = rt::lookup(c, target)) {
       fn(c);
       // A call returns behind its delay slot; a tail jump returns to our caller.

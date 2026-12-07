@@ -208,6 +208,10 @@ struct VulkanRenderer::Impl {
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkPipeline skin_pipeline = VK_NULL_HANDLE;
+  // Translucent materials (material alpha below 255): blended, no depth
+  // writes. They need independentBlend when the GS depth target is on, since
+  // an integer target cannot blend; without it they are drawn opaque.
+  VkPipeline blend_pipeline = VK_NULL_HANDLE, blend_skin_pipeline = VK_NULL_HANDLE;
   // The frame's per-draw data (vec4s): each item's lights, then a skinned
   // item's bone matrices (three columns each).
   VkDescriptorSetLayout item_layout = VK_NULL_HANDLE;
@@ -238,6 +242,8 @@ struct VulkanRenderer::Impl {
       vkDestroyDescriptorPool(device, desc_pool, nullptr);
       vkDestroyPipeline(device, pipeline, nullptr);
       vkDestroyPipeline(device, skin_pipeline, nullptr);
+      vkDestroyPipeline(device, blend_pipeline, nullptr);
+      vkDestroyPipeline(device, blend_skin_pipeline, nullptr);
       vkDestroyPipelineLayout(device, layout, nullptr);
       vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       vkDestroyDescriptorSetLayout(device, item_layout, nullptr);
@@ -677,7 +683,9 @@ struct VulkanRenderer::Impl {
     dss.depthWriteEnable = VK_TRUE;
     dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     VkPipelineColorBlendAttachmentState cba[2] = {};
-    cba[0].colorWriteMask = 0xF;
+    // RGB only: alpha stays at the clear value (opaque), whatever the
+    // texture's alpha was.
+    cba[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
     cba[1] = cba[0];  // identical without independentBlend (the GS depth target has R only)
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbs.attachmentCount = o.gs_depth ? 2 : 1;
@@ -705,6 +713,24 @@ struct VulkanRenderer::Impl {
       vis.vertexBindingDescriptionCount = 2;
       vis.vertexAttributeDescriptionCount = 7;
       pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &skin_pipeline);
+    }
+    if (pr == VK_SUCCESS && (!o.gs_depth || dev->independent_blend())) {
+      cba[0].blendEnable = VK_TRUE;
+      cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+      cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      cba[0].colorBlendOp = VK_BLEND_OP_ADD;
+      cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
+      cba[1] = VkPipelineColorBlendAttachmentState{};  // the GS depth keeps what is behind
+      dss.depthWriteEnable = VK_FALSE;
+      pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_skin_pipeline);
+      if (pr == VK_SUCCESS) {
+        stages[0].module = vs;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.vertexAttributeDescriptionCount = 5;
+        pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_pipeline);
+      }
     }
     vkDestroyShaderModule(device, vs, nullptr);
     vkDestroyShaderModule(device, skin_vs, nullptr);
@@ -862,6 +888,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     uint32_t block;  // the item's data in the per-draw buffer (vec4 index)
     VkDescriptorSet env;  // the environment map, if env_coefficient > 0
     float env_coefficient;
+    bool translucent;  // blended (material alpha below 255)
   };
   std::vector<Draw> draws;
   // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
@@ -981,7 +1008,9 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
           env = t->set;
           env_coefficient = item.materials[k].env_coefficient;
         }
-      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient});
+      const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
+      draws.push_back(
+          {&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient, translucent});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).
@@ -1000,7 +1029,10 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
   vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0,
                        nullptr, 0, nullptr);
   // Opaque meshes first, then those whose texture has transparent texels.
-  std::stable_sort(draws.begin(), draws.end(), [](const Draw& x, const Draw& y) { return x.alpha < y.alpha; });
+  // Translucent ones last, in the game's order.
+  std::stable_sort(draws.begin(), draws.end(), [](const Draw& x, const Draw& y) {
+    return std::pair(x.translucent, x.alpha) < std::pair(y.translucent, y.alpha);
+  });
 
   VkClearValue clears[4] = {};
   clears[0].color = {{0.55f, 0.65f, 0.80f, 1.0f}};
@@ -1027,7 +1059,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 2, 1, &bound_env, 0, nullptr);
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     for (const Draw& dr : draws) {
-      const VkPipeline want = dr.geo->skinned ? d.skin_pipeline : d.pipeline;
+      const VkPipeline want = dr.translucent ? (dr.geo->skinned ? d.blend_skin_pipeline : d.blend_pipeline)
+                                             : (dr.geo->skinned ? d.skin_pipeline : d.pipeline);
       if (want != bound_pipeline) {
         vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
         bound_pipeline = want;
