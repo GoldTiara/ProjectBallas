@@ -10,7 +10,7 @@ Supported version: **SLUS-20946 (NTSC-U) v3.00**, executable SHA-1 `5a4edc609864
 
 ## Status
 
-The game boots from the user's ISO, runs through recompiled EE code, and is playable with picture and sound: menus, cutscenes and free roam work. The Vulkan renderer draws at up to 4x the PS2's resolution (1920x1344 at 3x) with optional anti-aliasing; rendering still has known artifacts. Architecture, current state and roadmap are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The game boots from the user's ISO, runs through recompiled EE code, and is playable with picture and sound: menus, cutscenes and free roam work. Rendering is at the PS2's native resolution by default and still has known artifacts; an experimental high-resolution mode exists but is slow and leaves the game's effects at PS2 resolution. Architecture, current state and roadmap are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Component | Location | Status |
 |---|---|---|
@@ -30,7 +30,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU1 microprogram compiler (`ballas-recomp --vu1`) | `src/vu/vu_core.h`, `src/recomp/vu_emitter.*` | done |
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
-| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; 1x to 4x resolution and 2x2 anti-aliasing |
+| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
@@ -129,8 +129,8 @@ Other options:
 - `--headless`: no window or sound output.
 - `--no-audio`: no sound output; `--audio-wav <file>` also writes the mixed sound to a WAV file (works headless).
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
-- `--scale 1-4`: resolution as a multiple of the PS2's (default 1; 3 is about FullHD). Vulkan only; also in the launcher and `[video] scale` in the settings.
-- `--aa`, `--no-aa`: anti-aliasing on or off (draws twice the samples along each axis and averages them; `[video] anti_aliasing`).
+- `--scale 1-4`: experimental: resolution as a multiple of the PS2's (default 1). Vulkan only; also in the launcher and `[video] scale` in the settings. Costs about 3-4x the GPU time at 2x and 6x at 3x, and the game's own effects (distant blur, colour filter) stay at PS2 resolution.
+- `--aa`, `--no-aa`: experimental anti-aliasing (twice the samples along each axis, averaged; `[video] anti_aliasing`); about 10x the GPU time at 2x.
 - `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
 - `--ps2-radiosity`: keep the game's radiosity glow, which leaves a dark halo around characters against a bright sky (dropped by default; the same as `--fix remove_radiosity_halo=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.
@@ -145,7 +145,8 @@ slows down rather than dropping frames. Loading screens (frames with almost
 no 3D work) skip their idle time, so the game loads faster than on a PS2;
 music still plays at its own pace there.
 `--stats` prints the host time taken
-by every 600 vblanks (10 s of game time).
+by every 600 vblanks (10 s of game time). Headless runs still build every
+frame the window would show, so their timings include the display.
 
 ### Compiled VU1 microprograms
 

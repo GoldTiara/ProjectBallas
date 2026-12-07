@@ -295,6 +295,9 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
+  // A headless run still builds every frame the window would show (the GPU
+  // renderer's cost depends on it), and drops it.
+  if (headless) kernel.set_frame_sink([](const uint32_t*, int, int) { return true; }, 2);
   // Controller: the window's keyboard and gamepad, plus any scripted input,
   // copied into the game's pad buffers at every vblank.
   const bool have_window = !headless && display_open;

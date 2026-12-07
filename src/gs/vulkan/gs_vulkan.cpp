@@ -532,11 +532,9 @@ struct VulkanBackend::Impl {
     const uint32_t fpsm = bits(run_frame, 24, 6);
     const bool shadow = scale > 1 || fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
     const uint32_t per = shadow ? scale * scale + 1 : 1;
-    // Tiles of at most 5 x 5 pixels: every workgroup walks the run's
-    // primitives that touch its tile, and small tiles skip the most of them.
-    // Measured on the game, larger tiles cost up to 2.5x as much GPU time.
+    // The largest square tile whose invocations fit a workgroup.
     uint32_t t = 1;
-    while ((t + 1) * (t + 1) * per <= 256 && t < 5) ++t;
+    while ((t + 1) * (t + 1) * per <= 256) ++t;
     c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, scale, t, run_zused ? 1u : 0u, per};
     c.groups_x = uint32_t(run_maxx - ox) / t + 1;
     c.groups_y = uint32_t(run_maxy - oy) / t + 1;
