@@ -51,33 +51,6 @@ struct Cmd {
   ClutParams clut{};
 };
 
-// Half-open range of 256-byte blocks.
-struct BlockRange {
-  uint32_t lo = 0, hi = 0;
-  bool empty() const { return lo >= hi; }
-  bool overlaps(const BlockRange& o) const { return !empty() && !o.empty() && lo < o.hi && o.lo < hi; }
-  void add(const BlockRange& o) {
-    if (o.empty()) return;
-    if (empty()) *this = o;
-    else { lo = std::min(lo, o.lo); hi = std::max(hi, o.hi); }
-  }
-};
-
-// Blocks touched by rows 0..height-1 of a buffer (conservative).
-BlockRange buffer_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t width, uint32_t height) {
-  uint32_t pw = 64, ph = 32;
-  switch (psm) {
-    case kPsmCt16: case kPsmCt16S: case kPsmZ16: case kPsmZ16S: ph = 64; break;
-    case kPsmT8: pw = 128; ph = 64; break;
-    case kPsmT4: pw = 128; ph = 128; break;
-    default: break;
-  }
-  const uint32_t stride = std::max<uint32_t>(1, (psm == kPsmT8 || psm == kPsmT4) ? bw / 2 : bw);
-  const uint32_t cols = std::max(stride, (width + pw - 1) / pw);
-  const uint32_t rows = (height + ph - 1) / ph;
-  return {bp, bp + rows * cols * 32};
-}
-
 }  // namespace
 
 struct VulkanBackend::Impl {

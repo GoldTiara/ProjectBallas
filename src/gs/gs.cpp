@@ -213,7 +213,10 @@ void Gs::transfer_data(const uint32_t* words, int n) {
       xfer_bits_ >>= bpp;
       xfer_nbits_ -= bpp;
       if (backend_) xfer_pixels_.push_back(v);
-      else mem_.write(dpsm, dbp, dbw, (dsax + xfer_x_) & 2047, (dsay + xfer_y_) & 2047, v);
+      else {
+        mem_.write(dpsm, dbp, dbw, (dsax + xfer_x_) & 2047, (dsay + xfer_y_) & 2047, v);
+        ++mem_gen_;
+      }
       if (++xfer_x_ == rrw) {
         xfer_x_ = 0;
         if (++xfer_y_ == rrh) xfer_active_ = false;
@@ -245,6 +248,7 @@ void Gs::local_to_local() {
   for (uint32_t y = 0; y < rrh; ++y)
     for (uint32_t x = 0; x < rrw; ++x)
       mem_.write(dpsm, dbp, dbw, (dsax + x) & 2047, (dsay + y) & 2047, tmp[y * rrw + x]);
+  ++mem_gen_;
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +323,7 @@ uint32_t Gs::texel(const Context& c, uint32_t tbp, uint32_t tbw, int u, int v) {
     return r | (g << 8) | (b << 16) | (a << 24);
   };
 
-  const uint32_t raw = mem_.read(psm, tbp, tbw, uint32_t(u), uint32_t(v));
+  const uint32_t raw = tex_mem_->read(psm, tbp, tbw, uint32_t(u), uint32_t(v));
   // Depth formats read as textures hold colours like their CT counterparts
   // (Z32/Z24/Z16/Z16S -> CT32/CT24/CT16/CT16S); only the swizzle differs.
   switch (psm >= kPsmZ32 ? psm & ~0x30u : psm) {
@@ -595,11 +599,26 @@ void Gs::shade(const Prim& p, const Context& c, Fragment& f) {
   }
   if (!zmsk) mem_.write(zpsm, zbp, fbw, uint32_t(f.x), uint32_t(f.y), z);
   ++stats_.pixels;
+  ++mem_gen_;
 }
 
 // ---------------------------------------------------------------------------
 // Primitives
 // ---------------------------------------------------------------------------
+
+// Whether a primitive reaching row maxy - 1 samples blocks of its own frame
+// or depth buffer (the same conservative test as the Vulkan renderer).
+bool Gs::reads_own_target(const Context& c, int maxy) const {
+  const uint32_t h = uint32_t(std::clamp(maxy, 0, int(bits(c.scissor, 48, 11)) + 1));
+  const uint32_t fbw = bits(c.frame, 16, 6);
+  BlockRange target = buffer_blocks(bits(c.frame, 0, 9) * 32, fbw, bits(c.frame, 24, 6), 0, h);
+  if (bits(c.test, 16, 1) || !bits(c.zbuf, 32, 1))
+    target.add(buffer_blocks(bits(c.zbuf, 0, 9) * 32, fbw, bits(c.zbuf, 24, 4) | 0x30, 0, h));
+  const BlockRange tex = buffer_blocks(bits(c.tex0, 0, 14), bits(c.tex0, 14, 6), bits(c.tex0, 20, 6),
+                                       1u << std::min<uint32_t>(bits(c.tex0, 26, 4), 10),
+                                       1u << std::min<uint32_t>(bits(c.tex0, 30, 4), 10));
+  return target.overlaps(tex);
+}
 
 void Gs::vertex_kick(uint64_t data, bool fog, bool draw) {
   const Prim p = current_prim();
@@ -628,6 +647,18 @@ void Gs::vertex_kick(uint64_t data, bool fog, bool draw) {
   if (draw) {
     ++stats_.prims;
     flush_upload();
+    if (!backend_ && p.tme) {
+      int maxy = 0;
+      for (int i = 0; i < needed; ++i) maxy = std::max(maxy, (queue_[i].y >> 4) + 1);
+      if (reads_own_target(c, maxy)) {
+        if (!snapshot_) snapshot_ = std::make_unique<Memory>();
+        if (snapshot_gen_ != mem_gen_) {
+          std::memcpy(snapshot_->data(), mem_.data(), Memory::kSize);
+          snapshot_gen_ = mem_gen_;
+        }
+        tex_mem_ = snapshot_.get();
+      }
+    }
     switch (p.type) {
       case 0: draw_point(queue_[0]); break;
       case 1: case 2: draw_line(queue_[0], queue_[1]); break;
@@ -635,6 +666,7 @@ void Gs::vertex_kick(uint64_t data, bool fog, bool draw) {
       case 6: draw_sprite(queue_[0], queue_[1]); break;
       default: break;
     }
+    tex_mem_ = &mem_;
   }
   switch (p.type) {
     case 2: queue_[0] = queue_[1]; queued_ = 1; break;                           // line strip

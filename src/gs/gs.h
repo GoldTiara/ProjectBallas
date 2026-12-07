@@ -6,6 +6,7 @@
 // baseline: the Vulkan renderer is checked against it.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "gs/backend.h"
@@ -92,7 +93,7 @@ class Gs {
   // patch for this game does.
   void set_radiosity(bool on) { radiosity_ = on; }
 
-  Memory& mem() { return mem_; }
+  Memory& mem() { ++mem_gen_; return mem_; }
   const Stats& stats() const { return stats_; }
 
  private:
@@ -140,6 +141,13 @@ class Gs {
   static DrawVertex draw_vertex(const Vertex& v);
 
   Memory mem_;
+  // A primitive that samples its own frame or depth buffer reads textures
+  // from a copy of memory taken just before it, as the Vulkan renderer does:
+  // the GS reads through its texture cache, not the pixels it is writing.
+  std::unique_ptr<Memory> snapshot_;
+  const Memory* tex_mem_ = &mem_;
+  uint64_t mem_gen_ = 0, snapshot_gen_ = ~0ull;  // bumped on every write to mem_
+  bool reads_own_target(const Context& c, int maxy) const;
   Context ctx_[2];
   uint64_t prim_ = 0, prmode_ = 0, prmodecont_ = 1, rgbaq_ = 0, st_ = 0, uv_ = 0, fog_ = 0;
   uint64_t texa_ = 0, texclut_ = 0, fogcol_ = 0, colclamp_ = 1, pabe_ = 0, dthe_ = 0, dimx_ = 0;

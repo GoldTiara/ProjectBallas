@@ -148,6 +148,19 @@ static void test_gs_draw() {
   ad(kXyz2, (40ull * 16) | ((40ull * 16) << 16));
   ad(kXyz2, (41ull * 16) | ((41ull * 16) << 16));
   CHECK((gs->mem().read(kPsmCt32, 0, 1, 40, 40) & 0xFFFFFF) == 0xA1B2C3);
+
+  // A sprite that samples its own frame one pixel to the left reads memory
+  // as it was before the sprite, not the pixels it has just written (which
+  // would smear the first pixel along the row).
+  for (uint32_t x = 0; x < 16; ++x) gs->mem().write(kPsmCt32, 0, 1, x, 50, 0x80000000u | (x + 1));
+  qw(5 | (1ull << 15) | (1ull << 60), 0xE);
+  ad(kTex0_1, 0ull | (1ull << 14) | (uint64_t(kPsmCt32) << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34) |
+                  (1ull << 35));                            // the frame itself, TCC, DECAL
+  ad(kUv, (0ull * 16 + 8) | ((50ull * 16 + 8) << 16));
+  ad(kXyz2, (1ull * 16) | ((50ull * 16) << 16));
+  ad(kUv, (15ull * 16 + 8) | ((51ull * 16 + 8) << 16));
+  ad(kXyz2, (16ull * 16) | ((51ull * 16) << 16));
+  for (uint32_t x = 1; x < 16; ++x) CHECK((gs->mem().read(kPsmCt32, 0, 1, x, 50) & 0xFF) == x);
 }
 
 // Draws the same random scene with the software reference and the Vulkan
