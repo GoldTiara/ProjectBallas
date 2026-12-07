@@ -34,6 +34,7 @@
 #include "iop/audio_driver.h"
 #include "game/disc.h"
 #include "game/frame_trace.h"
+#include "gpu/vulkan_device.h"
 #include "hlr/frame.h"
 #include "hlr/vulkan/hlr_vulkan.h"
 #include "game/patches.h"
@@ -307,6 +308,15 @@ int main(int argc, char** argv) {
   // --hlr-view instead shows the high-level renderer's own image (a debug
   // view: world only); F2 switches between it and the PS2 renderer's.
   const bool hlr_merge = hlr_on && !hlr_view;
+  // One Vulkan device for the GS backend and the high-level renderer, so the
+  // merged world never leaves the GPU.
+  std::shared_ptr<gpu::VulkanDevice> vk_device;
+  std::unique_ptr<gs::VulkanBackend> gs_gpu;  // created below
+  if (settings.renderer == "vulkan" || hlr_on) {
+    std::string verr;
+    vk_device = gpu::VulkanDevice::create(&verr);
+    if (!vk_device) std::fprintf(stderr, "[ballas] no Vulkan device (%s)\n", verr.c_str());
+  }
   bool hlr_replace = hlr_merge;
   const hlr::Guest guest(c.rdram, kRdramSize);
   std::unique_ptr<hlr::FrameCollector> hlr_frames;
@@ -316,6 +326,7 @@ int main(int argc, char** argv) {
   if (hlr_on) {
     std::string herr;
     hlr::VulkanRenderer::Options ho;
+    ho.device = vk_device;
     if (hlr_merge) {
       // A pixel for every sub-sample the GS renderer draws.
       const unsigned sub = settings.renderer == "vulkan"
@@ -434,8 +445,19 @@ int main(int argc, char** argv) {
         [&](uint32_t spr, uint32_t madr, uint32_t qwc) { hlr_frames->scratch_copied(spr, madr, qwc); });
     kernel.set_vif1_tag_observer([&](uint32_t tadr) {
       const hlr::Frame* f = hlr_frames->vif1_tag(tadr);
+      if (!f) return;
+      if (gs_gpu) {
+        // Same device: the image stays on the GPU.
+        if (!hlr_renderer->render_layer(guest, *f, hlr_cache)) return;
+        gs::Layer layer;
+        layer.width = hlr_renderer->width();
+        layer.height = hlr_renderer->height();
+        layer.device_buffer = hlr_renderer->layer_buffer();
+        kernel.gs().inject(0, layer);
+        return;
+      }
       int w = 0, h = 0;
-      if (!f || !hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h, &hlr_depth)) return;
+      if (!hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h, &hlr_depth)) return;
       kernel.gs().inject(0, gs::Layer{uint32_t(w), uint32_t(h), hlr_image.data(), hlr_depth.data()});
     });
   }
@@ -518,12 +540,12 @@ int main(int argc, char** argv) {
     }
   });
   // GS renderer: compute shaders on the GPU, or the software reference.
-  std::unique_ptr<gs::VulkanBackend> gs_gpu;
   if (settings.renderer == "vulkan") {
     std::string gerr;
     gs::VulkanBackend::Options gopts;
     gopts.scale = unsigned(settings.scale);
     gopts.aa = settings.anti_aliasing ? 2 : 1;
+    gopts.device = vk_device;
     gs_gpu = gs::VulkanBackend::create(gopts, &gerr);
     if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());

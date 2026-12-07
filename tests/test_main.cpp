@@ -319,7 +319,7 @@ static void test_gs_inject() {
       depth[i] = (x / N + y / N) % 3 == 0 ? 0 : 20000 + y * 300;
     }
   const Layer layer{W * N, H * N, rgba.data(), depth.data()};
-  auto setup = [&](Gs& gs) {
+  auto setup = [&](Gs& gs, const Layer& merged) {
     gs.write(kFrame_1, 0 | (1ull << 16) | (uint64_t(kPsmCt32) << 24));
     gs.write(kZbuf_1, 1 | (uint64_t(kPsmZ24 & 0xF) << 24));
     gs.write(kScissor_1, uint64_t(W - 1) << 16 | uint64_t(H - 1) << 48);
@@ -336,11 +336,11 @@ static void test_gs_inject() {
           gs.write(kHwreg, a | (uint64_t(b) << 32));
         }
     }
-    gs.inject(0, layer);
+    gs.inject(0, merged);
     gs.sync();
   };
   Gs ref;
-  setup(ref);
+  setup(ref, layer);
   // Spot checks against the rule.
   const Memory& m = ref.peek_mem();
   const uint32_t lx = 11 * N + N / 2, ly = 20 * N + N / 2;  // pixel (11, 20): drawn, 44600 >= 11000
@@ -361,7 +361,7 @@ static void test_gs_inject() {
     }
     Gs dut;
     dut.set_backend(gpu.get());
-    setup(dut);
+    setup(dut, layer);
     size_t differ = 0;
     for (uint32_t y = 0; y < H; ++y)
       for (uint32_t x = 0; x < W; ++x)
@@ -370,6 +370,54 @@ static void test_gs_inject() {
     std::printf("  merge on the GPU at scale %u: %zu pixels differ from the reference\n", scale, differ);
     CHECK(differ == 0);
   }
+
+  // The same layer left on the GPU by another renderer on a shared device.
+  auto dev = ballas::gpu::VulkanDevice::create(&err);
+  if (!dev) return;
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bci.size = rgba.size() * 8;
+  bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  VkBuffer buf = VK_NULL_HANDLE;
+  CHECK(vkCreateBuffer(dev->device(), &bci, nullptr, &buf) == VK_SUCCESS);
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(dev->device(), buf, &req);
+  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = dev->memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  CHECK(vkAllocateMemory(dev->device(), &mai, nullptr, &mem) == VK_SUCCESS);
+  vkBindBufferMemory(dev->device(), buf, mem, 0);
+  void* p = nullptr;
+  vkMapMemory(dev->device(), mem, 0, VK_WHOLE_SIZE, 0, &p);
+  std::memcpy(p, rgba.data(), rgba.size() * 4);
+  std::memcpy(static_cast<uint8_t*>(p) + rgba.size() * 4, depth.data(), depth.size() * 4);
+  {
+    VulkanBackend::Options o;
+    o.scale = 2;
+    o.aa = 2;
+    o.device = dev;
+    auto gpu = VulkanBackend::create(o, &err);
+    CHECK(gpu != nullptr);
+    if (gpu) {
+      Gs dut;
+      dut.set_backend(gpu.get());
+      Layer on_device;
+      on_device.width = layer.width;
+      on_device.height = layer.height;
+      on_device.device_buffer = uint64_t(buf);
+      setup(dut, on_device);
+      size_t differ = 0;
+      for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x)
+          differ += m.read(kPsmCt32, 0, 1, x, y) != dut.peek_mem().read(kPsmCt32, 0, 1, x, y) ||
+                    m.read(kPsmZ24, 32, 1, x, y) != dut.peek_mem().read(kPsmZ24, 32, 1, x, y);
+      std::printf("  merge from a device buffer: %zu pixels differ from the reference\n", differ);
+      CHECK(differ == 0);
+    }
+  }
+  vkDestroyBuffer(dev->device(), buf, nullptr);
+  vkFreeMemory(dev->device(), mem, nullptr);
 }
 
 static void test_memory_mirrors() {

@@ -15,15 +15,19 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, set = 0, binding = 3) readonly buffer Data { uint data[]; };
+layout(std430, set = 0, binding = 11) readonly buffer LayerBuf { uint layer[]; };
 
 layout(push_constant) uniform Params {
   uint fbp, fbw, fpsm, zbp, zpsm;
   uint width, height;  // GS pixels covered
   uint lw, lh;         // layer size
-  uint offset;         // of the layer in data[]: colour, then depth, per layer pixel
+  uint offset;         // of the layer in data[]: the colour values, then the depth values
   uint scale;          // sub-samples per pixel along each axis
   uint zmax;           // largest depth the buffer holds
+  uint source;         // 0: the layer is in data[]; 1: in layer[] (left on the device)
 } pc;
+
+uint layer_value(uint i) { return pc.source != 0u ? layer[i] : data[pc.offset + i]; }
 
 // The current sub-samples of a pixel: its shadow when valid, else its value.
 uint old_sub(uint s, bool valid, uint psm, uint v, uint kind, uint k) {
@@ -47,8 +51,8 @@ void main() {
     uint hx = x * n + k % n, hy = y * n + k / n;
     uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
     uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
-    uint i = pc.offset + 2u * (ly * pc.lw + lx);
-    uint z = min(data[i + 1u], pc.zmax);
+    uint i = ly * pc.lw + lx;
+    uint z = min(layer_value(pc.lw * pc.lh + i), pc.zmax);
     uint oz = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k) & pc.zmax;
     if (z != 0u && z >= oz) take |= 1u << k;
   }
@@ -62,9 +66,9 @@ void main() {
       uint hx = x * n + k % n, hy = y * n + k / n;
       uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
       uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
-      uint i = pc.offset + 2u * (ly * pc.lw + lx);
-      fc = (data[i] & 0xFFFFFFu) | 0x80000000u;
-      zc = min(data[i + 1u], pc.zmax);
+      uint i = ly * pc.lw + lx;
+      fc = (layer_value(i) & 0xFFFFFFu) | 0x80000000u;
+      zc = min(layer_value(pc.lw * pc.lh + i), pc.zmax);
     } else {
       fc = old_sub(fs, fvalid, pc.fpsm, fv, kKindColour, k);
       zc = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k);

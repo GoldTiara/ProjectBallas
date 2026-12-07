@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/vulkan_device.h"
 #include "hlr/frame.h"
 
 namespace ballas::hlr {
@@ -28,6 +29,8 @@ class VulkanRenderer {
     // render), for merging into the PS2 renderer's frame. Turns MSAA off:
     // the GS renderer's own sub-samples anti-alias the merged image.
     bool gs_depth = false;
+    // The Vulkan device to run on (shared with the GS backend); null creates one.
+    std::shared_ptr<gpu::VulkanDevice> device;
   };
   // Returns nullptr (and fills *error) when no suitable Vulkan device exists.
   static std::unique_ptr<VulkanRenderer> create(const Options& options, std::string* error);
@@ -40,6 +43,16 @@ class VulkanRenderer {
   bool render(const Guest& g, const Frame& frame, SceneCache& cache, std::vector<uint32_t>& rgba, int& width,
               int& height, std::vector<uint32_t>* gs_depth = nullptr);
 
+  // With Options::gs_depth: draws `frame` and leaves its image and GS depth
+  // on the GPU in layer_buffer() (width x height RGBA8 values, then as many
+  // depth values), for a GS backend on the same device to merge. Returns
+  // without waiting for the GPU: work submitted to the device's queue after
+  // this sees the result.
+  bool render_layer(const Guest& g, const Frame& frame, SceneCache& cache);
+  uint64_t layer_buffer() const;  // a VkBuffer
+  uint32_t width() const;
+  uint32_t height() const;
+
   struct Stats {
     uint32_t draws = 0, triangles = 0, skipped = 0;
     uint32_t geometries = 0, textures = 0;  // held on the GPU
@@ -50,6 +63,7 @@ class VulkanRenderer {
  private:
   struct Impl;
   explicit VulkanRenderer(std::unique_ptr<Impl> impl);
+  bool draw(const Guest& g, const Frame& frame, SceneCache& cache, bool to_layer);
   std::unique_ptr<Impl> impl_;
   Stats stats_;
 };

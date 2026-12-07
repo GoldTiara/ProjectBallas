@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "gpu/vulkan_device.h"
 #include "gs/backend.h"
 
 namespace ballas::gs {
@@ -22,6 +23,9 @@ class VulkanBackend final : public Backend {
     // Anti-aliasing: 2 draws twice as many samples again along each axis and
     // averages them down to `scale` (1 = off).
     unsigned aa = 1;
+    // The Vulkan device to run on (shared with the high-level renderer);
+    // null creates one.
+    std::shared_ptr<gpu::VulkanDevice> device;
   };
   // Returns nullptr (and fills *error) when no suitable Vulkan device exists.
   static std::unique_ptr<VulkanBackend> create(const Options& options, std::string* error);

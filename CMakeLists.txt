@@ -83,6 +83,11 @@ target_include_directories(ballas_display PUBLIC src)
 target_link_libraries(ballas_display PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 target_compile_options(ballas_display PRIVATE -Wno-missing-field-initializers)
 
+# The Vulkan device the GPU renderers share.
+add_library(ballas_gpu STATIC src/gpu/vulkan_device.cpp)
+target_include_directories(ballas_gpu PUBLIC src)
+target_link_libraries(ballas_gpu PUBLIC Vulkan::Vulkan)
+
 # GS renderer on the GPU: compute shaders compiled to SPIR-V at build time.
 find_program(GLSLC glslc REQUIRED)
 set(BALLAS_GS_SHADERS gs_draw gs_upload gs_copy gs_clut gs_display gs_inject)
@@ -102,7 +107,7 @@ foreach(shader ${BALLAS_GS_SHADERS})
 endforeach()
 add_library(ballas_gs_vulkan STATIC src/gs/vulkan/gs_vulkan.cpp ${BALLAS_GS_SPV})
 target_include_directories(ballas_gs_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/shaders)
-target_link_libraries(ballas_gs_vulkan PUBLIC ballas_core Vulkan::Vulkan)
+target_link_libraries(ballas_gs_vulkan PUBLIC ballas_core ballas_gpu)
 target_compile_options(ballas_gs_vulkan PRIVATE -Wno-missing-field-initializers)
 
 # High-level renderer on the GPU: graphics shaders compiled the same way.
@@ -122,7 +127,7 @@ foreach(shader hlr.vert hlr.frag)
 endforeach()
 add_library(ballas_hlr_vulkan STATIC src/hlr/vulkan/hlr_vulkan.cpp ${BALLAS_HLR_SPV})
 target_include_directories(ballas_hlr_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/shaders)
-target_link_libraries(ballas_hlr_vulkan PUBLIC ballas_core Vulkan::Vulkan)
+target_link_libraries(ballas_hlr_vulkan PUBLIC ballas_core ballas_gpu)
 target_compile_options(ballas_hlr_vulkan PRIVATE -Wno-missing-field-initializers)
 
 # Launcher UI: Dear ImGui (third_party/imgui, MIT) on SDL3 + Vulkan.

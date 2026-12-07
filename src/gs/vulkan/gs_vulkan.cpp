@@ -39,7 +39,7 @@ constexpr size_t kFlushPrims = 1u << 17;          // flush early past this many 
 constexpr size_t kFlushWords = 16u << 20;         // ... or this many upload words
 constexpr VkDeviceSize kVramSize = Memory::kSize;
 constexpr VkDeviceSize kStampSize = 2 * kVramSize;  // a word per slot (byte address / 2)
-constexpr uint32_t kBindings = 11;
+constexpr uint32_t kBindings = 12;
 constexpr uint32_t kClutSlots = 4096;  // CLUT copies (a batch flushes before it wraps)
 
 // Push constants of each pipeline (see the shaders).
@@ -50,7 +50,7 @@ struct CopyParams {
   uint32_t sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, pass;
 };
 struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut, from, to; };
-struct InjectParams { uint32_t fbp, fbw, fpsm, zbp, zpsm, width, height, lw, lh, offset, scale, zmax; };
+struct InjectParams { uint32_t fbp, fbw, fpsm, zbp, zpsm, width, height, lw, lh, offset, scale, zmax, source; };
 
 struct Cmd {
   enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot, kInject } kind;
@@ -62,6 +62,7 @@ struct Cmd {
   InjectParams inject{};
   DisplayParams display{};
   uint32_t lo = 0, hi = 0;  // kSnapshot: blocks whose shadow is copied
+  VkBuffer layer = VK_NULL_HANDLE;  // kInject: the layer on the device, or null (in the upload data)
 };
 
 // A few block ranges: the buffers a run draws into, or the textures it reads.
@@ -102,6 +103,7 @@ struct RangeSet {
 }  // namespace
 
 struct VulkanBackend::Impl {
+  std::shared_ptr<gpu::VulkanDevice> dev;  // may be shared with the high-level renderer
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -118,7 +120,8 @@ struct VulkanBackend::Impl {
   // Bindings: 0 vram, 1 prims, 2 states, 3 upload data, 4 clut, 5 temp
   // (also the memory snapshot), 6 stamps and 7 sub-samples of the
   // high-resolution shadow (gs_hires.glsl), 8 and 9 their snapshot, 10 the
-  // displayed image.
+  // displayed image, 11 a layer to merge that another renderer left on the
+  // device (bound per flush).
   Buffer vram, clut, temp, stamps, hires, stamps_snap, hires_snap, disp;
   uint32_t scale = 1;  // sub-samples per pixel along each axis
   uint32_t aa = 1;     // of which this many per output pixel along each axis
@@ -259,63 +262,15 @@ struct VulkanBackend::Impl {
       if (error) *error = what;
       return false;
     };
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "ProjectBallas GS";
-    app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &app;
-    const char* layer = "VK_LAYER_KHRONOS_validation";
-    if (std::getenv("BALLAS_VK_VALIDATION")) {
-      ici.enabledLayerCount = 1;
-      ici.ppEnabledLayerNames = &layer;
-    }
-    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return fail("vkCreateInstance failed");
-
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(instance, &n, nullptr);
-    std::vector<VkPhysicalDevice> gpus(n);
-    vkEnumeratePhysicalDevices(instance, &n, gpus.data());
-    int best = -1;
-    for (VkPhysicalDevice g : gpus) {
-      VkPhysicalDeviceFeatures f;
-      vkGetPhysicalDeviceFeatures(g, &f);
-      if (!f.shaderInt64 || !f.shaderFloat64) continue;
-      uint32_t qn = 0;
-      vkGetPhysicalDeviceQueueFamilyProperties(g, &qn, nullptr);
-      std::vector<VkQueueFamilyProperties> qs(qn);
-      vkGetPhysicalDeviceQueueFamilyProperties(g, &qn, qs.data());
-      for (uint32_t i = 0; i < qn; ++i) {
-        if (!(qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(g, &props);
-        const int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
-        if (score > best) {
-          best = score;
-          gpu = g;
-          queue_family = i;
-        }
-        break;
-      }
-    }
-    if (!gpu) return fail("no Vulkan device with compute, shaderInt64 and shaderFloat64");
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(gpu, &props);
+    dev = opts.device ? opts.device : gpu::VulkanDevice::create(error);
+    if (!dev) return false;
+    instance = dev->instance();
+    gpu = dev->gpu();
+    device = dev->device();
+    queue = dev->queue();
+    queue_family = dev->queue_family();
+    const VkPhysicalDeviceProperties& props = dev->properties();
     std::fprintf(stderr, "[gs] Vulkan renderer on %s\n", props.deviceName);
-
-    const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = queue_family;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
-    VkPhysicalDeviceFeatures feats{};
-    feats.shaderInt64 = VK_TRUE;
-    feats.shaderFloat64 = VK_TRUE;
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-    dci.pEnabledFeatures = &feats;
-    if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) return fail("vkCreateDevice failed");
-    vkGetDeviceQueue(device, queue_family, 0, &queue);
 
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -408,6 +363,7 @@ struct VulkanBackend::Impl {
       bind(s.set, 8, stamps_snap);
       bind(s.set, 9, hires_snap);
       bind(s.set, 10, disp);
+      bind(s.set, 11, temp);  // until a layer is merged
       if (!ensure_input(s, s.prims, sizeof(DrawPrim), 1) || !ensure_input(s, s.states, sizeof(DrawState), 2) ||
           !ensure_input(s, s.data, 4, 3))
         return fail("out of host-visible memory");
@@ -438,11 +394,10 @@ struct VulkanBackend::Impl {
       if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       if (pool) vkDestroyCommandPool(device, pool, nullptr);
       if (timing) vkDestroyQueryPool(device, timing, nullptr);
-      vkDestroyDevice(device, nullptr);
       device = VK_NULL_HANDLE;
     }
-    if (instance) vkDestroyInstance(instance, nullptr);
     instance = VK_NULL_HANDLE;
+    dev.reset();
   }
 
   void wait(Slot& s) {
@@ -670,13 +625,16 @@ struct VulkanBackend::Impl {
     close_run();
     Cmd c{Cmd::kInject};
     c.inject = {bits(frame, 0, 9) * 32, bits(frame, 16, 6), fpsm, bits(zbuf, 0, 9) * 32, zpsm, width, height,
-                layer.width, layer.height, uint32_t(data.size()), scale, zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu};
+                layer.width, layer.height, 0, scale, zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu, 0};
     const size_t n = size_t(layer.width) * layer.height;
-    const size_t at = data.size();
-    data.resize(at + 2 * n);
-    for (size_t i = 0; i < n; ++i) {
-      data[at + 2 * i] = layer.rgba[i];
-      data[at + 2 * i + 1] = layer.depth[i];
+    if (layer.device_buffer) {
+      c.layer = reinterpret_cast<VkBuffer>(layer.device_buffer);
+      c.inject.source = 1;
+    } else {
+      if (!layer.rgba || !layer.depth) return;
+      c.inject.offset = uint32_t(data.size());
+      data.insert(data.end(), layer.rgba, layer.rgba + n);
+      data.insert(data.end(), layer.depth, layer.depth + n);
     }
     c.groups_x = (width + 15) / 16;
     c.groups_y = (height + 15) / 16;
@@ -755,6 +713,20 @@ struct VulkanBackend::Impl {
     DisplayRequest req;
     if (frame && !record_display(s, *frame, full, req))
       std::fprintf(stderr, "[gs] out of memory for a %dx%d display image\n", frame->width, frame->height);
+    // A layer on the device is bound for this batch (inject() ends the batch
+    // after one, so each batch has at most one).
+    for (const Cmd& c : cmds)
+      if (c.kind == Cmd::kInject && c.layer) {
+        VkDescriptorBufferInfo info{c.layer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = s.set;
+        w.dstBinding = 11;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &info;
+        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+        break;
+      }
     if (!prims.empty()) std::memcpy(s.prims.ptr, prims.data(), prims.size() * sizeof(DrawPrim));
     if (!states.empty()) std::memcpy(s.states.ptr, states.data(), states.size() * sizeof(DrawState));
     if (!data.empty()) std::memcpy(s.data.ptr, data.data(), data.size() * 4);
@@ -886,7 +858,10 @@ void VulkanBackend::upload(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
 
 void VulkanBackend::inject(uint64_t frame, uint64_t zbuf, uint32_t width, uint32_t height, const Layer& layer) {
   impl_->inject(frame, zbuf, width, height, layer);
-  if (impl_->needs_early_flush()) impl_->flush(nullptr);
+  // A layer on the device is submitted at once: its renderer may write the
+  // buffer again for the next frame, and work it submits after this sees the
+  // merge done (queue order).
+  if (layer.device_buffer || impl_->needs_early_flush()) impl_->flush(nullptr);
 }
 
 void VulkanBackend::copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) {

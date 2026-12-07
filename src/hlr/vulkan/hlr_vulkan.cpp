@@ -162,6 +162,7 @@ void bleed_transparent(std::vector<uint32_t>& px, uint32_t w, uint32_t h) {
 
 struct VulkanRenderer::Impl {
   VulkanRenderer::Options opts;
+  std::shared_ptr<gpu::VulkanDevice> dev;  // may be shared with the GS backend
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
   VkPhysicalDeviceMemoryProperties mem_props{};
@@ -183,6 +184,7 @@ struct VulkanRenderer::Impl {
   VkDeviceMemory gs_depth_mem = VK_NULL_HANDLE;
   VkImageView gs_depth_view = VK_NULL_HANDLE;
   Buffer gs_depth_readback;
+  Buffer layer;  // colour plane then GS depth plane, for the GS backend (render_layer)
   VkRenderPass render_pass = VK_NULL_HANDLE;
   VkFramebuffer framebuffer = VK_NULL_HANDLE;
   Buffer readback;
@@ -208,6 +210,7 @@ struct VulkanRenderer::Impl {
       for (Buffer& b : staging) free_buffer(b);
       free_buffer(readback);
       free_buffer(gs_depth_readback);
+      free_buffer(layer);
       vkDestroySampler(device, sampler, nullptr);
       vkDestroyDescriptorPool(device, desc_pool, nullptr);
       vkDestroyPipeline(device, pipeline, nullptr);
@@ -220,9 +223,7 @@ struct VulkanRenderer::Impl {
       for (VkDeviceMemory m : {colour_mem, depth_mem, resolve_mem, gs_depth_mem}) vkFreeMemory(device, m, nullptr);
       vkDestroyFence(device, fence, nullptr);
       vkDestroyCommandPool(device, pool, nullptr);
-      vkDestroyDevice(device, nullptr);
     }
-    if (instance) vkDestroyInstance(instance, nullptr);
   }
 
   uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
@@ -429,46 +430,15 @@ struct VulkanRenderer::Impl {
       if (error) *error = what;
       return false;
     };
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "ProjectBallas HLR";
-    app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &app;
-    const char* layer = "VK_LAYER_KHRONOS_validation";
-    if (std::getenv("BALLAS_VK_VALIDATION")) {
-      ici.enabledLayerCount = 1;
-      ici.ppEnabledLayerNames = &layer;
-    }
-    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return fail("vkCreateInstance failed");
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(instance, &n, nullptr);
-    std::vector<VkPhysicalDevice> gpus(n);
-    vkEnumeratePhysicalDevices(instance, &n, gpus.data());
-    int best = -1;
-    for (VkPhysicalDevice g : gpus) {
-      uint32_t qn = 0;
-      vkGetPhysicalDeviceQueueFamilyProperties(g, &qn, nullptr);
-      std::vector<VkQueueFamilyProperties> qs(qn);
-      vkGetPhysicalDeviceQueueFamilyProperties(g, &qn, qs.data());
-      for (uint32_t i = 0; i < qn; ++i) {
-        if (!(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(g, &props);
-        const int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
-        if (score > best) {
-          best = score;
-          gpu = g;
-          queue_family = i;
-        }
-        break;
-      }
-    }
-    if (!gpu) return fail("no Vulkan device with graphics");
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(gpu, &props);
-    vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
-    VkPhysicalDeviceFeatures have;
-    vkGetPhysicalDeviceFeatures(gpu, &have);
+    dev = o.device ? o.device : gpu::VulkanDevice::create(error);
+    if (!dev) return false;
+    instance = dev->instance();
+    gpu = dev->gpu();
+    device = dev->device();
+    queue = dev->queue();
+    queue_family = dev->queue_family();
+    mem_props = dev->memory_properties();
+    const VkPhysicalDeviceProperties& props = dev->properties();
     const VkSampleCountFlags counts =
         props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts;
     // GS depth values cannot be resolved: that mode draws one sample a pixel.
@@ -477,24 +447,10 @@ struct VulkanRenderer::Impl {
         samples = VkSampleCountFlagBits(s);
         break;
       }
-    if (have.samplerAnisotropy && o.anisotropy > 1)
+    if (dev->anisotropy() && o.anisotropy > 1)
       anisotropy = std::min(o.anisotropy, props.limits.maxSamplerAnisotropy);
     std::fprintf(stderr, "[hlr] Vulkan renderer on %s, %ux%u, %ux MSAA, %gx anisotropic filtering\n",
                  props.deviceName, o.width, o.height, unsigned(samples), anisotropy);
-
-    const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = queue_family;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
-    VkPhysicalDeviceFeatures feats{};
-    feats.samplerAnisotropy = anisotropy > 1 ? VK_TRUE : VK_FALSE;
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-    dci.pEnabledFeatures = &feats;
-    if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) return fail("vkCreateDevice failed");
-    vkGetDeviceQueue(device, queue_family, 0, &queue);
 
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -530,6 +486,9 @@ struct VulkanRenderer::Impl {
          !make_buffer(VkDeviceSize(o.width) * o.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
                       gs_depth_readback)))
       return fail("cannot create the GS depth target");
+    if (o.gs_depth && !make_buffer(2 * VkDeviceSize(o.width) * o.height * 4,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, layer))
+      return fail("cannot create the layer buffer");
 
     VkAttachmentDescription att[4] = {};
     att[0].format = kColourFormat;  // drawn into (the output itself without MSAA)
@@ -666,7 +625,7 @@ struct VulkanRenderer::Impl {
     dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     VkPipelineColorBlendAttachmentState cba[2] = {};
     cba[0].colorWriteMask = 0xF;
-    cba[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    cba[1] = cba[0];  // identical without independentBlend (the GS depth target has R only)
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbs.attachmentCount = o.gs_depth ? 2 : 1;
     cbs.pAttachments = cba;
@@ -718,20 +677,38 @@ struct VulkanRenderer::Impl {
     return submit_and_wait();
   }
 
+  // The last frame submitted without waiting (render_layer) is done:
+  // its command buffer and staging buffers can be reused.
+  bool in_flight = false;
+  void finish_last() {
+    if (!in_flight) return;
+    vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    in_flight = false;
+    for (Buffer& b : staging) free_buffer(b);
+    staging.clear();
+  }
+
   void begin() {
+    finish_last();
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
   }
 
-  bool submit_and_wait() {
+  bool submit_and_wait() { return submit(true); }
+
+  bool submit(bool wait) {
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     vkResetFences(device, 1, &fence);
     if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+    if (!wait) {
+      in_flight = true;
+      return true;
+    }
     const bool ok = vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ull) == VK_SUCCESS;
     for (Buffer& b : staging) free_buffer(b);
     staging.clear();
@@ -751,10 +728,40 @@ std::unique_ptr<VulkanRenderer> VulkanRenderer::create(const Options& options, s
 bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cache, std::vector<uint32_t>& rgba,
                             int& width, int& height, std::vector<uint32_t>* gs_depth) {
   Impl& d = *impl_;
+  if (!draw(g, frame, cache, false)) return false;
+  width = int(d.opts.width);
+  height = int(d.opts.height);
+  rgba.resize(size_t(width) * height);
+  std::memcpy(rgba.data(), d.readback.mapped, rgba.size() * 4);
+  if (gs_depth) {
+    gs_depth->assign(rgba.size(), 0);
+    if (d.gs_depth) std::memcpy(gs_depth->data(), d.gs_depth_readback.mapped, rgba.size() * 4);
+  }
+  return true;
+}
+
+bool VulkanRenderer::render_layer(const Guest& g, const Frame& frame, SceneCache& cache) {
+  return impl_->gs_depth && draw(g, frame, cache, true);
+}
+
+uint64_t VulkanRenderer::layer_buffer() const { return uint64_t(impl_->layer.buffer); }
+uint32_t VulkanRenderer::width() const { return impl_->opts.width; }
+uint32_t VulkanRenderer::height() const { return impl_->opts.height; }
+
+bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache, bool to_layer) {
+  Impl& d = *impl_;
   const auto t0 = std::chrono::steady_clock::now();
   stats_ = Stats();
   ++d.frame;
   d.begin();
+  if (to_layer) {
+    // The GS backend may still be reading the last layer: drawing into the
+    // targets and copying into the buffer waits for its compute work.
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+  }
 
   // Make sure the GPU holds everything this frame draws.
   struct Draw {
@@ -876,28 +883,37 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
   VkBufferImageCopy copy{};
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   copy.imageExtent = {d.opts.width, d.opts.height, 1};
-  vkCmdCopyImageToBuffer(d.cmd, d.resolve, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.readback.buffer, 1, &copy);
-  if (d.gs_depth)
-    vkCmdCopyImageToBuffer(d.cmd, d.gs_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.gs_depth_readback.buffer, 1,
-                           &copy);
-  VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
-                       nullptr);
+  const VkDeviceSize plane = VkDeviceSize(d.opts.width) * d.opts.height * 4;
+  bool ok;
   const auto t1 = std::chrono::steady_clock::now();
-  const bool ok = d.submit_and_wait();
-  const auto t2 = std::chrono::steady_clock::now();
-  width = int(d.opts.width);
-  height = int(d.opts.height);
-  rgba.resize(size_t(width) * height);
-  std::memcpy(rgba.data(), d.readback.mapped, rgba.size() * 4);
-  if (gs_depth) {
-    gs_depth->assign(rgba.size(), 0);
-    if (d.gs_depth) std::memcpy(gs_depth->data(), d.gs_depth_readback.mapped, rgba.size() * 4);
+  if (to_layer) {
+    // Colour, then depth, into the layer buffer, for the GS backend's
+    // compute shaders; queue order and the barrier below hand it over.
+    vkCmdCopyImageToBuffer(d.cmd, d.resolve, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.layer.buffer, 1, &copy);
+    copy.bufferOffset = plane;
+    vkCmdCopyImageToBuffer(d.cmd, d.gs_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.layer.buffer, 1, &copy);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    ok = d.submit(false);
+  } else {
+    vkCmdCopyImageToBuffer(d.cmd, d.resolve, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.readback.buffer, 1, &copy);
+    if (d.gs_depth)
+      vkCmdCopyImageToBuffer(d.cmd, d.gs_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.gs_depth_readback.buffer, 1,
+                             &copy);
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
+                         nullptr);
+    ok = d.submit(true);
   }
+  const auto t2 = std::chrono::steady_clock::now();
 
-  // Free what has not been drawn for a while (the GPU is idle here).
+  // Free what has not been drawn for a while: nothing the frame in flight
+  // uses, since it was all used in this frame.
   if (d.frame > kKeepFrames) {
     const uint64_t cut = d.frame - kKeepFrames;
     for (auto it = d.geometries.begin(); it != d.geometries.end();) {

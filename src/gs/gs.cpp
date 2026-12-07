@@ -224,12 +224,13 @@ void Gs::inject(int ctx, const Layer& layer) {
   const Context& c = ctx_[ctx & 1];
   // Scissor bounds are inclusive; the layer covers the frame from (0, 0).
   const uint32_t w = bits(c.scissor, 16, 11) + 1, h = bits(c.scissor, 48, 11) + 1;
-  if (!layer.width || !layer.height || !layer.rgba || !layer.depth) return;
+  if (!layer.width || !layer.height) return;
   if (backend_) {
     flush_upload();
     backend_->inject(c.frame, c.zbuf, w, h, layer);
     return;
   }
+  if (!layer.rgba || !layer.depth) return;  // a device buffer needs a GPU backend
   const uint32_t fbp = bits(c.frame, 0, 9) * 32, fbw = bits(c.frame, 16, 6), fpsm = bits(c.frame, 24, 6);
   const uint32_t zbp = bits(c.zbuf, 0, 9) * 32, zpsm = bits(c.zbuf, 24, 4) | 0x30;
   const bool f32 = fpsm == kPsmCt32 || fpsm == kPsmCt24, z32 = zpsm == kPsmZ32 || zpsm == kPsmZ24;

@@ -102,6 +102,10 @@ struct Layer {
   uint32_t width = 0, height = 0;
   const uint32_t* rgba = nullptr;  // R in the low byte; alpha is written as 0x80 (1.0)
   const uint32_t* depth = nullptr; // GS Z values; 0 where the layer draws nothing
+  // Instead of rgba and depth: a VkBuffer on the GPU backend's own device
+  // holding the colour values and then the depth values, written by work
+  // submitted to the device's queue before the backend's next flush.
+  uint64_t device_buffer = 0;
 };
 
 class Backend {
