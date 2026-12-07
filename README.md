@@ -137,6 +137,7 @@ Other options:
 - `--play-movies`: try to play the intro movies (skipped by default; there is no IPU yet).
 - `--deterministic`: fixed clock and guest time independent of the host, so runs repeat exactly (for debugging and benchmarks; with `--stats` it also prints a RAM hash).
 - `--trace-syscalls`, `--trace-sif`: log EE syscalls and SIF RPC calls. `BALLAS_TRACE_AUDIO=1` logs the audio driver.
+- `--trace-frame <vblank>[+<count>] <dir>`: capture the game's rendering over `count` vblanks (default 2): every recompiled function it enters with its arguments, the DMA chains it sends to VIF1 and the GIF, and RAM at the end. `tools/frame-trace/analyze.py` reads the capture (see [docs/ENGINE_MAP.md](docs/ENGINE_MAP.md)). The capture is derived from the game: keep it under `build/`. Run it with `--scale 1 --no-aa`.
 
 The game runs on the host clock: when emulation falls behind it drops frames,
 as a PS2 game does under load, and keeps its real speed. `--no-realtime`

@@ -33,6 +33,7 @@
 #include "host/display.h"
 #include "iop/audio_driver.h"
 #include "game/disc.h"
+#include "game/frame_trace.h"
 #include "game/patches.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
@@ -84,7 +85,8 @@ constexpr const char* kUsage =
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
-    "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
+    "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
+    "              [--trace-frame <vblank>[+<count>] <dir>]\n";
 
 namespace {
 
@@ -134,6 +136,8 @@ int main(int argc, char** argv) {
   std::string iso;
   bool trace = false, trace_sif = false;
   std::string frame_dir;
+  std::string trace_dir;
+  uint64_t trace_first = 0, trace_count = 2;
   int frame_every = 30;
   std::string pad_script_text;
   std::string vu_capture;
@@ -172,6 +176,13 @@ int main(int argc, char** argv) {
     else if (a == "--list-mods") want_list_mods = true;
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
+    else if (a == "--trace-frame" && i + 2 < argc) {
+      const std::string when = argv[++i];
+      trace_first = std::strtoull(when.c_str(), nullptr, 10);
+      if (const size_t plus = when.find('+'); plus != std::string::npos)
+        trace_count = std::strtoull(when.c_str() + plus + 1, nullptr, 10);
+      trace_dir = argv[++i];
+    }
     else if (a == "--pad-script" && i + 1 < argc) pad_script_text = argv[++i];
     else if (a == "--vu-capture" && i + 1 < argc) vu_capture = argv[++i];
     else if (a == "--vu-check") vu_check = true;
@@ -320,7 +331,16 @@ int main(int argc, char** argv) {
       wav.reset();
     }
   }
+  // --trace-frame: one-frame capture for mapping the renderer (frame_trace.h).
+  std::unique_ptr<game::FrameTrace> frame_trace;
+  if (!trace_dir.empty()) {
+    frame_trace = std::make_unique<game::FrameTrace>(trace_dir, trace_first, trace_count);
+    kernel.set_dma_observer([&](int ch, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr) {
+      frame_trace->dma_start(c, ch, chcr, madr, qwc, tadr);
+    });
+  }
   kernel.set_vblank_hook([&] {
+    if (frame_trace) frame_trace->vblank(c, kernel.stats().vblanks);
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());
     iop::pads().update(c, in);

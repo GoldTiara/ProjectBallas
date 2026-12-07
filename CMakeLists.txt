@@ -28,6 +28,7 @@ add_library(ballas_core STATIC
   src/elf/mwo3.cpp
   src/r5900/disasm.cpp
   src/game/disc.cpp
+  src/game/frame_trace.cpp
   src/game/patches.cpp
   src/vu/vif.cpp
   src/gs/gs_memory.cpp

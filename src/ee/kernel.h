@@ -149,6 +149,12 @@ class Kernel : public Hooks {
     sink_every_ = every;
   }
 
+  // Called when the game starts a DMA transfer, before it runs: channel,
+  // CHCR as written, and the channel's MADR, QWC and TADR (for tracing).
+  void set_dma_observer(std::function<void(int, uint32_t, uint32_t, uint32_t, uint32_t)> observer) {
+    dma_observer_ = std::move(observer);
+  }
+
   // Called at the start of every vblank, before its interrupts (input).
   void set_vblank_hook(std::function<void()> hook) { vblank_hook_ = std::move(hook); }
 
@@ -253,6 +259,7 @@ class Kernel : public Hooks {
   uint64_t frames_dumped_ = 0;
   std::function<bool(const uint32_t*, int, int)> frame_sink_;
   std::function<void()> vblank_hook_;
+  std::function<void(int, uint32_t, uint32_t, uint32_t, uint32_t)> dma_observer_;
   int sink_every_ = 1;
   bool quit_requested_ = false;
   std::vector<uint32_t> frame_rgba_;

@@ -1357,6 +1357,9 @@ void Kernel::mmio_write(Context&, uint32_t phys, uint64_t value, int bytes) {
     // completes immediately: STR clears, QWC drains, the channel's D_STAT bit
     // is set and its handlers run.
     ++stats_.dma_transfers;
+    if (dma_observer_)
+      dma_observer_(ch, uint32_t(value), uint32_t(hw_regs_[reg + 0x10]), uint32_t(hw_regs_[reg + 0x20]),
+                    uint32_t(hw_regs_[reg + 0x30]));
     if (ch == 0) {
       // VIF0 is modelled: feed it the transfer.
       dma_walk(reg, uint32_t(value), [this](const uint32_t* words, int n) {

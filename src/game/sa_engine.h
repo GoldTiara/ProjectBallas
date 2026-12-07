@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Addresses and structure offsets of the game's renderer (SLUS-20946), found
+// with --trace-frame. docs/ENGINE_MAP.md says how each was found and how sure
+// it is. Names follow RenderWare 3.x where the layout matches it; the game's
+// own functions get names for their role, since the disc has no symbols.
+//
+// Only numbers live here: no code or data from the game.
+#pragma once
+#include <cstdint>
+
+namespace ballas::game::sa {
+
+// Functions.
+namespace fn {
+// Frame.
+constexpr uint32_t kRenderFrame = 0x00246C00;      // draws the 3D scene and effects once a frame
+// Entity lists, in the order kRenderFrame calls them.
+constexpr uint32_t kRenderListA = 0x0026F9B0;      // 10 entities a frame; calls kRenderEntity via 0x26FFE0
+constexpr uint32_t kRenderListMain = 0x0026FB60;   // most entities; one 0x270050 call each
+constexpr uint32_t kRenderFading = 0x0026FAA0;     // entities drawn late (alpha, fading), via 0x2927A0
+constexpr uint32_t kRenderEntity = 0x002313C0;     // (entity): renders its atomic or clump
+// RenderWare.
+constexpr uint32_t kClumpRender = 0x00379518;           // RpClumpRender(clump)
+constexpr uint32_t kAtomicDefaultRender = 0x00379218;   // AtomicDefaultRenderCallBack(atomic)
+constexpr uint32_t kAtomicSyncFrame = 0x0038CAC8;       // the atomic's frame sync callback
+constexpr uint32_t kPipelineExecute = 0x0036B878;       // RxPipelineExecute(pipeline, object, lock)
+constexpr uint32_t kPS2AllNodeBody = 0x003912A8;        // runs the PS2All callbacks below
+constexpr uint32_t kIm2DRenderPrimitive = 0x0036A410;   // probable
+constexpr uint32_t kIm3DRenderIndexed = 0x00369D28;     // (primType, ...), probable
+constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): uploads to GS memory, probable
+// Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
+constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)
+constexpr uint32_t kAtomicRenderOther = 0x00291CA0;
+}  // namespace fn
+
+// RxPipeline objects (in the game's data) and their PS2All callbacks.
+namespace pipe {
+constexpr uint32_t kBuilding = 0x00C7A2FC;   // most world atomics; callbacks 0x4CF770 / 0x4CEF00 / 0x4CF760
+constexpr uint32_t kVehicle = 0x00C7A1C4;    // callbacks 0x392408 / 0x500310 / 0x5002D0
+constexpr uint32_t kAtomicC7A504 = 0x00C7A504;
+constexpr uint32_t kAtomicC7A294 = 0x00C7A294;
+constexpr uint32_t kIm2D = 0x00C79CE4;
+constexpr uint32_t kIm3DTriList = 0x00C79C48;
+constexpr uint32_t kIm3DLineList = 0x00C79C7C;
+}  // namespace pipe
+
+// Offsets into RenderWare objects in guest memory (RW 3.x PS2 layout).
+namespace off {
+// RwObject header: type in the low byte of the first word (1 atomic, 2 clump, 0 frame).
+// RpAtomic.
+constexpr uint32_t kAtomicFrame = 0x04;            // RwFrame*
+constexpr uint32_t kAtomicSync = 0x10;             // == fn::kAtomicSyncFrame
+constexpr uint32_t kAtomicResEntry = 0x14;
+constexpr uint32_t kAtomicGeometry = 0x18;         // RpGeometry*
+constexpr uint32_t kAtomicBoundingSphere = 0x1C;   // centre xyz, radius (object space)
+constexpr uint32_t kAtomicWorldSphere = 0x2C;
+constexpr uint32_t kAtomicClump = 0x3C;
+constexpr uint32_t kAtomicRenderCallBack = 0x48;
+constexpr uint32_t kAtomicPipeline = 0x6C;         // RxPipeline*
+// RwFrame.
+constexpr uint32_t kFrameModelling = 0x10;         // RwMatrix (right, up, at, pos; 4 floats each)
+constexpr uint32_t kFrameLTM = 0x50;               // world matrix
+// RpGeometry.
+constexpr uint32_t kGeometryFlags = 0x08;          // bit 24 (0x01000000): native PS2 data
+constexpr uint32_t kGeometryNumTriangles = 0x10;
+constexpr uint32_t kGeometryNumVertices = 0x14;
+constexpr uint32_t kGeometryNumMorphTargets = 0x18;
+constexpr uint32_t kGeometryNumTexCoordSets = 0x1C;
+constexpr uint32_t kGeometryMaterials = 0x20;      // RpMaterial** then count
+constexpr uint32_t kGeometryNumMaterials = 0x24;
+constexpr uint32_t kGeometryMeshHeader = 0x54;
+constexpr uint32_t kGeometryMorphTargets = 0x5C;
+// RwResEntry (24 bytes, then the PS2 instance data: mesh count, 0, DMA templates).
+constexpr uint32_t kResEntryOwner = 0x0C;
+constexpr uint32_t kResEntryDestroyNotify = 0x14;  // 0x0038FE08 for instanced geometry
+constexpr uint32_t kResEntryData = 0x18;
+// RpMaterial.
+constexpr uint32_t kMaterialTexture = 0x00;
+constexpr uint32_t kMaterialColour = 0x04;         // RGBA8
+constexpr uint32_t kMaterialPipeline = 0x08;
+// RwTexture.
+constexpr uint32_t kTextureRaster = 0x00;
+constexpr uint32_t kTextureName = 0x10;            // char[32]
+constexpr uint32_t kTextureMask = 0x30;            // char[32]
+constexpr uint32_t kTextureFilterAddressing = 0x50;
+// RwRaster (PS2).
+constexpr uint32_t kRasterPixels = 0x04;
+constexpr uint32_t kRasterPalette = 0x08;
+constexpr uint32_t kRasterWidth = 0x0C;
+constexpr uint32_t kRasterHeight = 0x10;
+constexpr uint32_t kRasterDepth = 0x14;            // bits per pixel
+constexpr uint32_t kRasterStride = 0x18;
+}  // namespace off
+
+}  // namespace ballas::game::sa
