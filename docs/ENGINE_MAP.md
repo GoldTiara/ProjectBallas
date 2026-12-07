@@ -215,6 +215,15 @@ a block at the pointer in gp + 0x11F0 for the microprogram. RenderWare's
 lighting (ambient plus directional times the clamped cosine) reproduces the
 player's shading at the reference frame.
 
+Vehicles (geometry flags 0x77: lit, not prelit) go through RenderWare's
+generic light setup (`0x392098`), which walks the world's light list
+(`RpWorld` + 0x3C, linked through each light's +0x34; `0x389988` calls
+`0x393F98` per light) and lights with every light whose flag 1 is set:
+the two above and up to six extra directional lights (`0xCA1FD0` onwards in
+the capture) that the game switches on for some entities and off again, so
+the list is read when the atomic is drawn. Their materials' surface
+properties (`RpMaterial` + 0x0C: ambient, specular, diffuse) are all 1.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`

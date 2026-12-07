@@ -1031,7 +1031,21 @@ void test_collector() {
     std::memcpy(&r.bytes[dir_frame + sa::off::kFrameLTM + 32 + 8], &down, 4);  // at = (0, 0, -1)
     r.w32(geo + sa::off::kGeometryFlags, 0x01000020);
     CHECK(hlr::read_draw_item(r.guest(), ped, gp, item) && item.lighting.lit && item.lighting.ambient[1] == 0.25f &&
-          item.lighting.colour[2] == 1.0f && item.lighting.direction[2] == -1.0f);
+          item.lighting.count == 1 && item.lighting.directional[0].colour[2] == 1.0f &&
+          item.lighting.directional[0].direction[2] == -1.0f);
+    // Other atomics use the world's lights that are on: here the same two,
+    // and a third directional light that is off.
+    const uint32_t world = 0x9400, off_light = 0x9300;
+    r.w32(sa::var::kSceneWorld, world);
+    const uint32_t head = world + sa::off::kWorldLights;
+    r.w32(off_light, 0x00000103u);
+    r.w32(head, amb + sa::off::kLightWorldLink);
+    r.w32(amb + sa::off::kLightWorldLink, off_light + sa::off::kLightWorldLink);
+    r.w32(off_light + sa::off::kLightWorldLink, dir + sa::off::kLightWorldLink);
+    r.w32(dir + sa::off::kLightWorldLink, head);
+    hlr::Lighting world_light;
+    CHECK(hlr::read_world_lighting(r.guest(), world_light) && world_light.lit && world_light.count == 1 &&
+          world_light.ambient[0] == 0.25f && world_light.directional[0].direction[2] == -1.0f);
     r.w32(skin + sa::off::kSkinNumBones, 3);  // more bones than the hierarchy has nodes
     CHECK(hlr::read_draw_item(r.guest(), ped, 0, item) && !item.drawn);
   }

@@ -18,8 +18,9 @@ layout(push_constant) uniform Params {
 } p;
 
 // Every item's data for the frame, from index flags.w: the ambient light
-// (w: 1 if the item is lit), the directional light's colour, the direction
-// it shines in, in the normals' space; then a skinned item's bones, three
+// (w: 0 if the item is unlit, else 1 + its directional light count), each
+// directional light's colour and the direction it shines in, in the
+// normals' space; then a skinned item's bones, three
 // columns each: out.c = dot(vec4(pos, 1), column c), as RenderWare's row
 // form. They take a vertex to world space less the atomic's position, which
 // mvp adds.
@@ -32,7 +33,9 @@ layout(location = 4) in vec4 in_weights;
 layout(location = 5) in uvec4 in_bones;
 
 vec3 bone_point(uint b, vec4 v) {
-  const uint i = uint(p.flags.w) + 3u + b * 3u;
+  const uint first = uint(p.flags.w);
+  const uint lights = uint(items.data[first].w);
+  const uint i = first + (lights == 0u ? 1u : 2u * lights - 1u) + b * 3u;
   return vec3(dot(v, items.data[i]), dot(v, items.data[i + 1u]), dot(v, items.data[i + 2u]));
 }
 #endif
@@ -61,11 +64,15 @@ void main() {
   const uint item = uint(p.flags.w);
   const vec4 ambient = items.data[item];
   if (ambient.w > 0.5) {
-    // RenderWare's lighting: ambient plus the directional light on the
+    // RenderWare's lighting: ambient plus each directional light on the
     // normal, clamped, in place of the prelight.
     const float n = length(normal);
-    const float lambert = n > 0.0 ? max(0.0, -dot(normal / n, items.data[item + 2u].xyz)) : 0.0;
-    c.rgb = min(ambient.rgb + items.data[item + 1u].rgb * lambert, vec3(1.0));
+    const vec3 unit = n > 0.0 ? normal / n : vec3(0.0);
+    vec3 light = ambient.rgb;
+    const uint count = uint(ambient.w) - 1u;
+    for (uint i = 0u; i < count; ++i)
+      light += items.data[item + 1u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 2u + 2u * i].xyz));
+    c.rgb = min(light, vec3(1.0));
   }
   out_colour = c * p.material;
 }

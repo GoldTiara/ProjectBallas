@@ -99,6 +99,9 @@ constexpr uint32_t kCameraZShift = 0x90;
 // 2 ambient) and flags in byte 2 (1: lights atomics).
 constexpr uint32_t kLightFrame = 0x04;             // RwFrame*: a directional light shines along its LTM's at
 constexpr uint32_t kLightColour = 0x18;            // RGB floats (1.0 is full)
+constexpr uint32_t kLightWorldLink = 0x34;         // its link in the world's light list
+// RpWorld.
+constexpr uint32_t kWorldLights = 0x3C;            // list head of its ambient and directional lights
 // RwFrame.
 constexpr uint32_t kFrameModelling = 0x10;         // RwMatrix (right, up, at, pos; 4 floats each)
 constexpr uint32_t kFrameLTM = 0x50;               // world matrix

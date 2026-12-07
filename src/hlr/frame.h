@@ -43,10 +43,15 @@ struct MaterialState {
 
 // The lights an atomic is drawn with, as the game set them for it.
 struct Lighting {
+  static constexpr int kMaxDirectional = 8;
+  struct Directional {
+    float colour[3] = {};
+    float direction[3] = {};  // where it shines, in world space
+  };
   bool lit = false;  // false: the atomic is drawn with its prelight only
   float ambient[3] = {};
-  float colour[3] = {};     // the directional light's colour
-  float direction[3] = {};  // where the directional light shines, in world space
+  int count = 0;  // directional lights
+  Directional directional[kMaxDirectional];
 };
 
 struct DrawItem {
@@ -69,8 +74,14 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
 void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials);
 
 // The game's current ambient and directional light (gp + kAmbientLightGp,
-// kDirectionalLightGp). False, with `out` unlit, when they cannot be read.
+// kDirectionalLightGp), which the skin pipeline lights peds with. False,
+// with `out` unlit, when they cannot be read.
 bool read_lighting(const Guest& g, uint32_t gp, Lighting& out);
+
+// The lights of the game's world that are on (flag 1) now: what RenderWare's
+// generic light setup lights other atomics (vehicles) with. The ambient
+// lights add up.
+bool read_world_lighting(const Guest& g, Lighting& out);
 
 struct Frame {
   uint64_t number = 0;
@@ -132,9 +143,10 @@ bool draws_pipeline(uint32_t pipeline);
 
 // Reads what the high-level renderer needs to draw the atomic at `addr` as
 // the game is about to: its materials (with the vehicle's paint, given the
-// game's gp), a skinned atomic's bones and, for the pipelines the
-// high-level renderer lights (skinned peds so far), the lights the game set
-// for it (given gp). False when it is not an atomic.
+// game's gp), a skinned atomic's bones and, for geometry that asks for
+// lighting (flag 0x20) in the pipelines the high-level renderer lights
+// (peds, given gp, and vehicles), the lights the game set for it. False
+// when it is not an atomic.
 bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item);
 
 // One decoded geometry. `id` changes whenever the data behind the address

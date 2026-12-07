@@ -862,8 +862,9 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     uint32_t block;  // the item's data in the per-draw buffer (vec4 index)
   };
   std::vector<Draw> draws;
-  // Per item: ambient (w: lit), directional colour, direction in the
-  // normals' space, then a skinned item's bones (three columns each).
+  // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
+  // each directional light's colour and direction in the normals' space,
+  // then a skinned item's bones (three columns each).
   std::vector<float> item_data;
   for (const DrawItem& item : frame.items) {
     const AtomicInfo& a = item.atomic;
@@ -895,16 +896,21 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     }
     const uint32_t block = uint32_t(item_data.size() / 4);
     const Lighting& l = item.lighting;
-    // Skinned normals end up in world space; others stay in the object's,
-    // so the light goes there (the world matrix is a rotation).
-    float dir[3];
-    for (int k = 0; k < 3; ++k)
-      dir[k] = skinned ? l.direction[k]
-                       : l.direction[0] * a.world[k][0] + l.direction[1] * a.world[k][1] + l.direction[2] * a.world[k][2];
-    const float light[12] = {l.ambient[0], l.ambient[1], l.ambient[2], l.lit ? 1.0f : 0.0f,
-                             l.colour[0],  l.colour[1],  l.colour[2],  0,
-                             dir[0],       dir[1],       dir[2],       0};
-    item_data.insert(item_data.end(), light, light + 12);
+    const float head[4] = {l.ambient[0], l.ambient[1], l.ambient[2], l.lit ? float(1 + l.count) : 0.0f};
+    item_data.insert(item_data.end(), head, head + 4);
+    for (int i = 0; l.lit && i < l.count; ++i) {
+      // Skinned normals end up in world space; others stay in the object's,
+      // so the light goes there (rows right, up, at: their dot products).
+      const float* w = l.directional[i].direction;
+      float dir[3];
+      for (int k = 0; k < 3; ++k)
+        dir[k] = skinned ? w[k] : (w[0] * a.world[k][0] + w[1] * a.world[k][1] + w[2] * a.world[k][2]) /
+                                      std::max(1e-6f, a.world[k][0] * a.world[k][0] + a.world[k][1] * a.world[k][1] +
+                                                          a.world[k][2] * a.world[k][2]);
+      const float* c = l.directional[i].colour;
+      const float light[8] = {c[0], c[1], c[2], 0, dir[0], dir[1], dir[2], 0};
+      item_data.insert(item_data.end(), light, light + 8);
+    }
     // The bones are kept relative to the atomic's position and the draw
     // moves them there: world coordinates are in the thousands, where a
     // float has millimetres to spare, and the weights (stored with ten bits

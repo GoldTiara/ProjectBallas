@@ -138,6 +138,22 @@ bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   return skip;
 }
 
+namespace {
+
+// Adds a directional light that is on (flag 1) to `out`.
+void add_directional(const Guest& g, uint32_t light, Lighting& out) {
+  const uint32_t frame = g.u32(light + off::kLightFrame);
+  if (!((g.u32(light) >> 16) & 1) || !g.valid(frame, off::kFrameLTM + 48) || out.count == Lighting::kMaxDirectional)
+    return;
+  Lighting::Directional& d = out.directional[out.count++];
+  for (int k = 0; k < 3; ++k) {
+    d.colour[k] = g.f32(light + off::kLightColour + 4 * k);
+    d.direction[k] = g.f32(frame + off::kFrameLTM + 32 + 4 * k);
+  }
+}
+
+}  // namespace
+
 bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) {
   item = DrawItem();
   std::string err;
@@ -146,9 +162,12 @@ bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) 
   const uint32_t pipeline = item.atomic.pipeline;
   if (pipeline == sa::pipe::kVehicle && gp) apply_vehicle_paint(g, gp, item.materials);
   item.drawn = draws_pipeline(pipeline) && geometry_instanced(g, item.atomic.geometry);
+  const bool lit = g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20;
   if (pipeline == sa::pipe::kSkinPed) {
     if (!read_skin_bones(g, addr, item.bones, err)) item.drawn = false;
-    if (gp && (g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20)) read_lighting(g, gp, item.lighting);
+    if (gp && lit) read_lighting(g, gp, item.lighting);
+  } else if (pipeline == sa::pipe::kVehicle && lit) {
+    read_world_lighting(g, item.lighting);
   }
   return true;
 }
@@ -162,12 +181,28 @@ bool read_lighting(const Guest& g, uint32_t gp, Lighting& out) {
   };
   if (!is_light(ambient, 2) || !is_light(direct, 1)) return false;
   for (int k = 0; k < 3; ++k) out.ambient[k] = g.f32(ambient + off::kLightColour + 4 * k);
-  const uint32_t frame = g.u32(direct + off::kLightFrame);
-  if (((g.u32(direct) >> 16) & 1) && g.valid(frame, off::kFrameLTM + 48))
-    for (int k = 0; k < 3; ++k) {
-      out.colour[k] = g.f32(direct + off::kLightColour + 4 * k);
-      out.direction[k] = g.f32(frame + off::kFrameLTM + 32 + 4 * k);
-    }
+  add_directional(g, direct, out);
+  out.lit = true;
+  return true;
+}
+
+bool read_world_lighting(const Guest& g, Lighting& out) {
+  out = Lighting();
+  const uint32_t world = g.u32(sa::var::kSceneWorld);
+  if (!g.valid(world, off::kWorldLights + 4)) return false;
+  const uint32_t head = world + off::kWorldLights;
+  uint32_t link = g.u32(head);
+  for (int n = 0; link != head && n < 64; ++n, link = g.u32(link)) {
+    const uint32_t l = link - off::kLightWorldLink;
+    if (!g.valid(l, off::kLightWorldLink + 4)) return false;
+    const uint32_t head_word = g.u32(l);
+    if ((head_word & 0xFF) != 3 || !((head_word >> 16) & 1)) continue;  // not a light, or off
+    const uint32_t kind = (head_word >> 8) & 0xFF;
+    if (kind == 2)
+      for (int k = 0; k < 3; ++k) out.ambient[k] += g.f32(l + off::kLightColour + 4 * k);
+    else if (kind == 1)
+      add_directional(g, l, out);
+  }
   out.lit = true;
   return true;
 }
