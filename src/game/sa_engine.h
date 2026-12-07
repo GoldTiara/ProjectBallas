@@ -11,6 +11,12 @@
 
 namespace ballas::game::sa {
 
+// Globals.
+namespace var {
+constexpr uint32_t kSceneWorld = 0x0066CA78;   // RpWorld* of the game's Scene
+constexpr uint32_t kSceneCamera = 0x0066CA7C;  // RwCamera* the 3D scene is drawn with
+}  // namespace var
+
 // Functions.
 namespace fn {
 // Frame.
@@ -58,6 +64,14 @@ constexpr uint32_t kAtomicWorldSphere = 0x2C;
 constexpr uint32_t kAtomicClump = 0x3C;
 constexpr uint32_t kAtomicRenderCallBack = 0x48;
 constexpr uint32_t kAtomicPipeline = 0x6C;         // RxPipeline*
+// RwCamera (object type 4).
+constexpr uint32_t kCameraFrame = 0x04;            // its frame's LTM: right (points left on screen), up, at, position
+constexpr uint32_t kCameraProjection = 0x14;       // 1 perspective, 2 parallel
+constexpr uint32_t kCameraViewWindow = 0x68;       // half extents of the view at distance 1 (x, y)
+constexpr uint32_t kCameraViewOffset = 0x78;
+constexpr uint32_t kCameraNear = 0x80;
+constexpr uint32_t kCameraFar = 0x84;
+constexpr uint32_t kCameraFog = 0x88;              // distance where fog starts
 // RwFrame.
 constexpr uint32_t kFrameModelling = 0x10;         // RwMatrix (right, up, at, pos; 4 floats each)
 constexpr uint32_t kFrameLTM = 0x50;               // world matrix

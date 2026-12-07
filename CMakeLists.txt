@@ -31,6 +31,7 @@ add_library(ballas_core STATIC
   src/game/frame_trace.cpp
   src/game/patches.cpp
   src/hlr/atomic.cpp
+  src/hlr/camera.cpp
   src/hlr/ps2_geometry.cpp
   src/hlr/ps2_texture.cpp
   src/vu/vif.cpp

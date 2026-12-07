@@ -135,12 +135,28 @@ the texture cache last put the raster: its TBP0 minus the first upload's DBP
 gives the offset to apply to CBP. In the reference capture, 566 rasters are
 4-bit, 62 8-bit, 11 16-bit and 2 32-bit; all decode.
 
+## Camera
+
+The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`
+(`0xC6E340` in the capture) the 3D scene is drawn with. The camera is object
+type 4 with a frame at +0x04 (its LTM gives the position and the right, up
+and at vectors; RenderWare's right points to the screen's left), the
+projection type at +0x14, the view window at +0x68 (tan of the half field of
+view along x and y: 0.70 and 0.525 in free roam, a 70-degree horizontal view
+at 4:3), the view offset at +0x78 and the near, far and fog distances at
++0x80 (0.1, 450 and about 37 in the capture).
+
+`ballas-hlr-export` writes this camera next to the scene, and
+`tools/frame-trace/render_blender.py` renders the scene through it in Blender.
+The result lines up with the frame the PS2 renderer drew at the same vblank:
+the same walls, trees, bike and player, without the game's lighting and
+colour filter.
+
 ## Not yet mapped
 
 - Which of the unnamed entity-list and effect functions is which (roads,
   water, shadows, particles, HUD). The next captures should cover a frame
   with water, peds close up, night lighting and the HUD on screen.
-- The camera: view and projection matrices, for drawing the scene natively.
 - Skinned peds (RpSkin) and the vehicle environment map.
 - The colour filter and the distant-scene blur, which the PC port does in
   shaders.

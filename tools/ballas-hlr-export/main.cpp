@@ -19,6 +19,7 @@
 #include "common/file.h"
 #include "game/sa_engine.h"
 #include "hlr/atomic.h"
+#include "hlr/camera.h"
 #include "hlr/guest.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
@@ -173,6 +174,19 @@ int main(int argc, char** argv) {
       vbase += m.mesh.vertices.size();
       tris += m.mesh.indices.size() / 3;
     }
+  }
+
+  // The game's camera, for tools/frame-trace/render_blender.py.
+  hlr::CameraInfo cam;
+  std::string cerr;
+  if (hlr::read_camera(g, 0, cam, cerr)) {
+    std::snprintf(line, sizeof line,
+                  "up %g %g %g\nat %g %g %g\npos %g %g %g\nview_window %g %g\nnear %g\nfar %g\nfog %g\n",
+                  cam.up[0], cam.up[1], cam.up[2], cam.at[0], cam.at[1], cam.at[2], cam.pos[0], cam.pos[1],
+                  cam.pos[2], cam.view_window[0], cam.view_window[1], cam.near_plane, cam.far_plane, cam.fog_plane);
+    write_text(out + "/camera.txt", line);
+  } else {
+    std::printf("camera: %s\n", cerr.c_str());
   }
 
   if (!write_text(out + "/scene.obj", obj) || !write_text(out + "/scene.mtl", mtl)) {

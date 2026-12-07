@@ -71,7 +71,7 @@ Other commands:
 - `ballas-inspect stats <iso> [--overlay NAME]`: instruction histogram.
 - `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
 - `ballas-recomp <iso> -o build/generated`: generate C++ for the executable and all overlays. The output is derived from the game: keep it under `build/` and never commit or share it.
-- `ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]`: decode the atomics of a `--trace-frame` capture (all the ones it drew, by default) with the high-level renderer's data bridge and write them as an OBJ scene with TGA textures, to check the decoders in any 3D viewer. The output is derived from the game: keep it under `build/`.
+- `ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]`: decode the atomics of a `--trace-frame` capture (all the ones it drew, by default) with the high-level renderer's data bridge and write them as an OBJ scene with TGA textures, to check the decoders in any 3D viewer (`tools/frame-trace/render_blender.py` renders it through the game's camera). The output is derived from the game: keep it under `build/`.
 
 ### Running the game
 
