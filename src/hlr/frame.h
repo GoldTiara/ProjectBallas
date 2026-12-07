@@ -32,9 +32,27 @@ struct Context;
 
 namespace ballas::hlr {
 
+// A mesh's material as the game set it up for this draw: vehicles get their
+// paint colours (and paint-job textures) written into their materials just
+// before they are drawn and restored after, so they are read at draw time.
+struct MaterialState {
+  uint32_t colour = 0xFFFFFFFFu;  // RGBA8
+  uint32_t raster = 0;            // the texture's raster, or 0
+};
+
 struct DrawItem {
   AtomicInfo atomic;
+  std::vector<MaterialState> materials;  // one per mesh, in the geometry's mesh order
 };
+
+// The materials of a geometry's meshes as they are now.
+void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState>& out);
+
+// Replaces vehicle marker colours (primary 3CFF00, secondary FF00AF,
+// tertiary 00FFFF, quaternary FF00FF) with the paint of the vehicle being
+// drawn, as the vehicle pipeline does: four indices into the game's colour
+// table, read at gp + kVehicleColoursGp.
+void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials);
 
 struct Frame {
   uint64_t number = 0;
@@ -59,7 +77,8 @@ class FrameCollector {
   // What the hooks call: the game starts drawing a frame, or renders an
   // atomic. atomic() returns true when the game should skip drawing it.
   void begin_frame();
-  bool atomic(uint32_t addr);
+  // `gp` is the game's gp register (for the vehicle being drawn's paint).
+  bool atomic(uint32_t addr, uint32_t gp = 0);
 
   // The last complete frame, or nullptr before the first one.
   const Frame* latest() const { return complete_.empty() ? nullptr : &complete_.back(); }

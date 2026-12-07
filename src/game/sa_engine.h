@@ -19,6 +19,12 @@ constexpr uint32_t kSceneCamera = 0x0066CA7C;  // RwCamera* the 3D scene is draw
 // fills one 8 KB half of the scratchpad (0x70000000) at a time, which DMA
 // channel 8 copies out to main memory; VIF1 sends the result one frame later.
 constexpr uint32_t kPacketWriteGp = 0x1080;
+// Vehicle paint: the colour table (RwRGBA entries) and, at gp +
+// kVehicleColoursGp, the four table indices of the vehicle being drawn
+// (primary, secondary, tertiary, quaternary). The vehicle pipeline's mesh
+// callback (0x500310) puts them in place of the materials' marker colours.
+constexpr uint32_t kVehicleColourTable = 0x007B7EB0;
+constexpr uint32_t kVehicleColoursGp = 0x09E4;
 }  // namespace var
 
 // Functions.

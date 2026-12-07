@@ -768,7 +768,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const GpuGeometry* geo;
     const GpuMesh* mesh;
     VkDescriptorSet set;
-    bool alpha;
+    bool alpha, textured;
+    uint32_t colour;
     Mat4 world;
   };
   std::vector<Draw> draws;
@@ -795,12 +796,18 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     }
     it->second.last_used = d.frame;
     const Mat4 world = world_matrix(a.world);
-    for (const GpuMesh& m : it->second.meshes) {
+    const auto& meshes = it->second.meshes;
+    for (size_t k = 0; k < meshes.size(); ++k) {
+      const GpuMesh& m = meshes[k];
       if (!m.index_count) continue;
+      // The material as the game set it up for this draw, where read.
+      const bool live = k < item.materials.size();
+      const uint32_t raster = live ? item.materials[k].raster : m.raster;
+      const uint32_t colour = live ? item.materials[k].colour : m.colour;
       VkDescriptorSet set = d.white.set;
       bool alpha = false;
-      if (m.raster) {
-        const TextureEntry& te = cache.texture(g, m.raster, d.frame);
+      if (raster) {
+        const TextureEntry& te = cache.texture(g, raster, d.frame);
         if (te.ok) {
           auto ti = d.textures.find(te.id);
           if (ti == d.textures.end()) {
@@ -818,7 +825,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
           }
         }
       }
-      draws.push_back({&it->second, &m, set, alpha, world});
+      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world});
     }
   }
   // Uploads before drawing.
@@ -865,9 +872,9 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       PushConstants pc;
       const Mat4 mvp = mul(vp_m, dr.world);
       std::memcpy(pc.mvp, mvp.m, sizeof pc.mvp);
-      for (int k = 0; k < 4; ++k) pc.material[k] = float((dr.mesh->colour >> (8 * k)) & 0xFF) / 255.0f;
+      for (int k = 0; k < 4; ++k) pc.material[k] = float((dr.colour >> (8 * k)) & 0xFF) / 255.0f;
       pc.flags[0] = dr.mesh->vertex_colours ? 1.0f : 0.0f;
-      pc.flags[1] = dr.mesh->raster ? 1.0f : 0.0f;
+      pc.flags[1] = dr.textured ? 1.0f : 0.0f;
       pc.flags[2] = dr.alpha ? 0.5f : 0.0f;
       pc.flags[3] = 0;
       pc.depth[0] = frame.camera.z_scale;

@@ -34,7 +34,7 @@ bool on_world_point(Context& c, uint32_t) {
 bool on_atomic_render(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t atomic = c.gpr[4].uw[0];
-  if (!g_collector->atomic(atomic)) return false;
+  if (!g_collector->atomic(atomic, c.gpr[28].uw[0])) return false;
   c.gpr[2].ud[0] = atomic;  // AtomicDefaultRenderCallBack returns its atomic
   return true;
 }
@@ -127,14 +127,43 @@ const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
   return nullptr;
 }
 
-bool FrameCollector::atomic(uint32_t addr) {
+bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   if (!frames_) return false;  // before the first frame function call
   DrawItem item;
   std::string err;
   if (!read_atomic(g_, addr, item.atomic, err)) return false;
+  read_materials(g_, item.atomic.geometry, item.materials);
+  if (item.atomic.pipeline == sa::pipe::kVehicle && gp) apply_vehicle_paint(g_, gp, item.materials);
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
   building_.items.push_back(item);
   return replace_ && draws_pipeline(item.atomic.pipeline);
+}
+
+void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState>& out) {
+  out.clear();
+  const uint32_t header = g.u32(geometry + off::kGeometryMeshHeader);
+  if (!g.valid(header, off::kMeshHeaderMeshes)) return;
+  const uint32_t n = std::min<uint32_t>(g.u32(header + off::kMeshHeaderCount) & 0xFFFF, 64);
+  out.resize(n);
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t mat = g.u32(header + off::kMeshHeaderMeshes + k * off::kMeshSize + off::kMeshMaterial);
+    if (!g.valid(mat, off::kMaterialColour + 4)) continue;
+    out[k].colour = g.u32(mat + off::kMaterialColour);
+    const uint32_t tex = g.u32(mat + off::kMaterialTexture);
+    out[k].raster = tex && g.valid(tex, 4) ? g.u32(tex + off::kTextureRaster) : 0;
+  }
+}
+
+void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials) {
+  static constexpr uint32_t kMarkers[4] = {0x00FF3Cu, 0xAF00FFu, 0xFFFF00u, 0xFF00FFu};  // RGB, R low
+  for (MaterialState& m : materials)
+    for (uint32_t i = 0; i < 4; ++i) {
+      if ((m.colour & 0xFFFFFFu) != kMarkers[i]) continue;
+      const uint32_t index = g.u32(gp + sa::var::kVehicleColoursGp) >> (8 * i) & 0xFF;
+      const uint32_t paint = g.u32(sa::var::kVehicleColourTable + 4 * index);
+      m.colour = (m.colour & 0xFF000000u) | (paint & 0xFFFFFFu);
+      break;
+    }
 }
 
 bool draws_pipeline(uint32_t pipeline) { return pipeline != sa::pipe::kSkinPed; }

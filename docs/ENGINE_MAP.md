@@ -168,6 +168,17 @@ the raster, and are stale or zero when the game has not drawn with it (as
 when the high-level renderer draws the world instead). In the reference capture, 566 rasters are
 4-bit, 62 8-bit, 11 16-bit and 2 32-bit; all decode.
 
+## Vehicle paint
+
+Vehicle materials carry marker colours (RGB 3CFF00 primary, FF00AF
+secondary, 00FFFF tertiary, FF00FF quaternary) that stay in the RpMaterial.
+The vehicle pipeline's mesh callback (`0x500310`) swaps them for the paint
+of the vehicle being drawn while it builds the DMA packet: the four bytes
+at gp + 0x9E4 are indices into the colour table at `0x7B7EB0` (RwRGBA
+entries), and only RGB is replaced. Near them, gp + 0x9CC/0x9D0/0x9E8/0x9F0
+drive the light textures (on or off per light) and paint jobs, not yet
+mapped in detail.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`

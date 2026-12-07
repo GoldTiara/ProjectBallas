@@ -949,6 +949,22 @@ void test_collector() {
   CHECK(reached && reached->number == 2 && reached->items.size() == 2);
   CHECK(fc.vif1_tag(0x310050) == nullptr);  // once
 
+  // Vehicle paint: marker colours become the table entries the vehicle's
+  // four colour indices pick.
+  const uint32_t gp = 0x2000;
+  r.w32(gp + sa::var::kVehicleColoursGp, 3 | (5u << 8) | (0u << 16) | (1u << 24));
+  r.w32(sa::var::kVehicleColourTable + 4 * 3, 0xFF1020C0u);
+  r.w32(sa::var::kVehicleColourTable + 4 * 5, 0xFF336699u);
+  r.w32(sa::var::kVehicleColourTable + 4 * 1, 0xFFFFFFFFu);
+  std::vector<hlr::MaterialState> mats(4);
+  mats[0].colour = 0xFF00FF3Cu;  // primary
+  mats[1].colour = 0x80AF00FFu;  // secondary, half transparent
+  mats[2].colour = 0xFF808080u;  // not a marker
+  mats[3].colour = 0xFFFF00FFu;  // quaternary
+  hlr::apply_vehicle_paint(r.guest(), gp, mats);
+  CHECK(mats[0].colour == 0xFF1020C0u && mats[1].colour == 0x80336699u && mats[2].colour == 0xFF808080u &&
+        mats[3].colour == 0xFFFFFFFFu);
+
   // The geometry fingerprint follows the instance data's DMA tags.
   r.w32(0x4000 + sa::off::kGeometryNativeData, 0x5000);
   r.w32(0x5000, 1);
