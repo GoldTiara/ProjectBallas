@@ -64,6 +64,11 @@ class Gs {
   void set_packed_q(float q) { packed_q_ = q; }
   float packed_q() const { return packed_q_; }
 
+  // Merges an image drawn by another renderer into the frame and depth
+  // buffer of drawing context `ctx`, over its scissor rectangle, in order
+  // with everything the GS has been sent (see Layer and Backend::inject).
+  void inject(int ctx, const Layer& layer);
+
   // IMAGE-mode GIF data (or HWREG writes): pixels of a host->local transfer.
   void transfer_data(const uint32_t* words, int n);
 
@@ -95,6 +100,8 @@ class Gs {
   void set_radiosity(bool on) { radiosity_ = on; }
 
   Memory& mem() { ++mem_gen_; return mem_; }
+  // Read-only view of local memory (call sync() first with a backend).
+  const Memory& peek_mem() const { return mem_; }
   const Stats& stats() const { return stats_; }
 
  private:

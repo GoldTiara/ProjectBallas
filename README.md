@@ -31,7 +31,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
 | GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
-| High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-3 of 7 done; `--hlr` shows the world drawn natively (no peds, lighting or effects yet) |
+| High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-4 of 7 done; `--hlr` draws the world natively and merges it into the game's frame, under the player, effects, colour filter and HUD (no lighting yet) |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
@@ -71,7 +71,7 @@ Other commands:
 - `ballas-inspect stats <iso> [--overlay NAME]`: instruction histogram.
 - `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
 - `ballas-recomp <iso> -o build/generated`: generate C++ for the executable and all overlays. The output is derived from the game: keep it under `build/` and never commit or share it.
-- `ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]`: decode the atomics of a `--trace-frame` capture (all the ones it drew, by default) with the high-level renderer's data bridge and write them as an OBJ scene with TGA textures, to check the decoders in any 3D viewer (`tools/frame-trace/render_blender.py` renders it through the game's camera). The output is derived from the game: keep it under `build/`.
+- `ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>] [--render <w>x<h> [--gs-depth]]`: decode the atomics of a `--trace-frame` capture (all the ones it drew, by default) with the high-level renderer's data bridge and write them as an OBJ scene with TGA textures, to check the decoders in any 3D viewer (`tools/frame-trace/render_blender.py` renders it through the game's camera). `--render` also draws them through the game's camera with the Vulkan renderer into `render.ppm`; `--gs-depth` renders as `--hlr` does for merging (no MSAA) and adds each pixel's GS depth in `render.z`. The output is derived from the game: keep it under `build/`.
 
 ### Running the game
 
@@ -133,7 +133,7 @@ Other options:
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
 - `--scale 1-4`: experimental: resolution as a multiple of the PS2's (default 1). Vulkan only; also in the launcher and `[video] scale` in the settings. Costs about 3-4x the GPU time at 2x and 6x at 3x, and the game's own effects (distant blur, colour filter) stay at PS2 resolution.
 - `--aa`, `--no-aa`: experimental anti-aliasing (twice the samples along each axis, averaged; `[video] anti_aliasing`); about 10x the GPU time at 2x.
-- `--hlr`: experimental: also draw the game's world with the high-level renderer (Vulkan, 1440x1080, 4x MSAA, anisotropic filtering); F2 switches the window between its image and the PS2 renderer's. `--hlr-view` starts on its image (with `--headless --dump-frames` it saves its frames as `hlr_*.ppm`). For now it draws the world's buildings, props and vehicles with their textures and prelight only: no player or peds, sky, lighting, colour filter, effects or HUD.
+- `--hlr`: experimental: the game's world (buildings, props, vehicles) is drawn by the high-level renderer (Vulkan, with mipmaps and 16x anisotropic filtering) instead of the GS, one pixel per GS sub-sample (so `--scale` and `--aa` apply), and merged into the game's frame with its depth where the game would have drawn it. The player and peds, shadows, effects, the colour filter and the HUD are still drawn by the game on top. F2 switches back to the game's own world. For now the world has its textures and prelight only (no lighting or night colours, vehicles without their paint colours). `--hlr-view` instead shows the high-level renderer's own image next to the PS2 renderer's (1440x1080, 4x MSAA; F2 switches; with `--headless --dump-frames` it saves its frames as `hlr_*.ppm`).
 - `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
 - `--ps2-radiosity`: keep the game's radiosity glow, which leaves a dark halo around characters against a bright sky (dropped by default; the same as `--fix remove_radiosity_halo=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.

@@ -94,6 +94,16 @@ inline bool display_frame(const DisplayRegs& r, DisplayFrame& f) {
   return f.width > 0 && f.height > 0 && f.width <= 2048 && f.height <= 2048;
 }
 
+// An image drawn by another renderer (the high-level renderer) to merge into
+// a frame and its depth buffer, as if the GS had drawn it there. Pixels map
+// onto the frame's top-left `width` x `height` GS pixels, stretched to fit:
+// the layer is meant to have one pixel per sub-sample of the backend.
+struct Layer {
+  uint32_t width = 0, height = 0;
+  const uint32_t* rgba = nullptr;  // R in the low byte; alpha is written as 0x80 (1.0)
+  const uint32_t* depth = nullptr; // GS Z values; 0 where the layer draws nothing
+};
+
 class Backend {
  public:
   virtual ~Backend() = default;
@@ -106,6 +116,10 @@ class Backend {
   virtual void copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) = 0;
   // Loads the CLUT buffer from memory (TEX0 with CLD already resolved).
   virtual void load_clut(uint64_t tex0, uint64_t texclut) = 0;
+  // Merges `layer` into the 32- or 24-bit frame and depth buffer of FRAME and
+  // ZBUF over `width` x `height` GS pixels: each sub-sample the layer covers
+  // takes its colour and depth where its depth passes a greater-or-equal test.
+  virtual void inject(uint64_t frame, uint64_t zbuf, uint32_t width, uint32_t height, const Layer& layer) = 0;
   // Finishes all work and copies local memory into `mem`.
   virtual void sync(Memory& mem) = 0;
   // Builds the displayed image of `regs` at the backend's own resolution

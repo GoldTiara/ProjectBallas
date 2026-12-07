@@ -24,15 +24,21 @@ class VulkanRenderer {
     uint32_t width = 1440, height = 1080;
     uint32_t msaa = 4;         // samples per pixel (rounded down to what the GPU has)
     float anisotropy = 16.0f;  // 1 = off
+    // Also draws the depth the PS2 would have drawn each pixel with (see
+    // render), for merging into the PS2 renderer's frame. Turns MSAA off:
+    // the GS renderer's own sub-samples anti-alias the merged image.
+    bool gs_depth = false;
   };
   // Returns nullptr (and fills *error) when no suitable Vulkan device exists.
   static std::unique_ptr<VulkanRenderer> create(const Options& options, std::string* error);
   ~VulkanRenderer();
 
   // Draws `frame`, decoding through `cache` what the GPU does not hold yet,
-  // and returns the image as RGBA8 (R in the low byte).
+  // and returns the image as RGBA8 (R in the low byte). With `gs_depth`, also
+  // returns each pixel's GS depth from the game's camera (Options::gs_depth),
+  // 0 where nothing was drawn.
   bool render(const Guest& g, const Frame& frame, SceneCache& cache, std::vector<uint32_t>& rgba, int& width,
-              int& height);
+              int& height, std::vector<uint32_t>* gs_depth = nullptr);
 
   struct Stats {
     uint32_t draws = 0, triangles = 0, skipped = 0;

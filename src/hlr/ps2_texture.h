@@ -41,9 +41,11 @@ class TextureDecoder {
   bool decode(const Guest& g, uint32_t raster, Image& out, std::string& error);
 
   // The same from the parts, for tests: an upload packet (count, then tag
-  // pairs) and the texture's TEX0 as the raster stores it.
-  bool decode(const Guest& g, uint32_t packet, uint64_t tex0, uint32_t width, uint32_t height, Image& out,
-              std::string& error);
+  // pairs), the texture's TEX0 as the raster stores it (its format; the
+  // addresses are ignored) and the palette's offset from the texture in GS
+  // blocks.
+  bool decode(const Guest& g, uint32_t packet, uint64_t tex0, uint32_t palette_offset, uint32_t width,
+              uint32_t height, Image& out, std::string& error);
 
  private:
   std::unique_ptr<gs::Gs> gs_;

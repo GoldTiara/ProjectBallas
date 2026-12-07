@@ -33,9 +33,11 @@ namespace {
 
 constexpr const char* kUsage =
     "usage: ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]\n"
-    "                         [--render <width>x<height>]\n"
+    "                         [--render <width>x<height> [--gs-depth]]\n"
     "  Without --atomic, exports every atomic the capture drew. --render also draws them\n"
-    "  through the game's camera with the Vulkan renderer into <out-dir>/render.ppm.\n";
+    "  through the game's camera with the Vulkan renderer into <out-dir>/render.ppm;\n"
+    "  --gs-depth renders as for merging into the PS2 frame (no MSAA) and also writes the\n"
+    "  GS depth of every pixel into <out-dir>/render.z (32-bit little-endian).\n";
 
 bool write_text(const std::string& path, const std::string& text) {
   FILE* f = std::fopen(path.c_str(), "wb");
@@ -80,9 +82,11 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> atomics;
   size_t limit = ~size_t(0);
   unsigned render_w = 0, render_h = 0;
+  bool gs_depth = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--atomic" && i + 1 < argc) atomics.push_back(uint32_t(std::strtoul(argv[++i], nullptr, 0)));
+    else if (a == "--gs-depth") gs_depth = true;
     else if (a == "--limit" && i + 1 < argc) limit = std::strtoul(argv[++i], nullptr, 0);
     else if (a == "--render" && i + 1 < argc) {
       if (std::sscanf(argv[++i], "%ux%u", &render_w, &render_h) != 2) { std::fputs(kUsage, stderr); return 2; }
@@ -214,15 +218,16 @@ int main(int argc, char** argv) {
     hlr::VulkanRenderer::Options opts;
     opts.width = render_w;
     opts.height = render_h;
+    opts.gs_depth = gs_depth;
     auto renderer = hlr::VulkanRenderer::create(opts, &err);
     if (!renderer) {
       std::fprintf(stderr, "no renderer: %s\n", err.c_str());
       return 1;
     }
     hlr::SceneCache cache;
-    std::vector<uint32_t> rgba;
+    std::vector<uint32_t> rgba, depth;
     int w = 0, h = 0;
-    if (!renderer->render(g, frame, cache, rgba, w, h)) {
+    if (!renderer->render(g, frame, cache, rgba, w, h, gs_depth ? &depth : nullptr)) {
       std::fprintf(stderr, "render failed\n");
       return 1;
     }
@@ -236,6 +241,10 @@ int main(int argc, char** argv) {
         std::fwrite(px, 1, 3, f);
       }
       std::fclose(f);
+    }
+    if (gs_depth && !write_text(out + "/render.z", std::string(reinterpret_cast<const char*>(depth.data()), depth.size() * 4))) {
+      std::fprintf(stderr, "cannot write render.z\n");
+      return 1;
     }
   }
   std::printf("%zu atomics exported (%zu triangles), %zu failed; %zu textures, %zu failed\n", ok, tris, failed,

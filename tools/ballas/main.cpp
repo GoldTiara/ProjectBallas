@@ -299,19 +299,36 @@ int main(int argc, char** argv) {
   if (deterministic) iop::set_fixed_clock(1098792000);  // 2004-10-26 12:00 UTC
   if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
 
-  // --hlr: the high-level renderer (experimental) watches what the game
-  // draws and renders it natively; F2 switches the window between its image
-  // and the PS2 renderer's.
+  // --hlr: the high-level renderer (experimental) draws the game's world
+  // natively, and its image is merged into the PS2 renderer's frame at the
+  // point where the game would have drawn the world, one sample per GS
+  // sub-sample, so characters, effects, the colour filter and the HUD still
+  // come out right on top. F2 switches back to the game's own world.
+  // --hlr-view instead shows the high-level renderer's own image (a debug
+  // view: world only); F2 switches between it and the PS2 renderer's.
+  const bool hlr_merge = hlr_on && !hlr_view;
+  bool hlr_replace = hlr_merge;
   const hlr::Guest guest(c.rdram, kRdramSize);
   std::unique_ptr<hlr::FrameCollector> hlr_frames;
   std::unique_ptr<hlr::VulkanRenderer> hlr_renderer;
   hlr::SceneCache hlr_cache;
-  std::vector<uint32_t> hlr_image;
+  std::vector<uint32_t> hlr_image, hlr_depth;
   if (hlr_on) {
     std::string herr;
-    hlr_renderer = hlr::VulkanRenderer::create({}, &herr);
+    hlr::VulkanRenderer::Options ho;
+    if (hlr_merge) {
+      // A pixel for every sub-sample the GS renderer draws.
+      const unsigned sub = settings.renderer == "vulkan"
+                               ? unsigned(std::clamp(settings.scale, 1, 4)) * (settings.anti_aliasing ? 2u : 1u)
+                               : 1u;
+      ho.width = 640 * sub;
+      ho.height = 448 * sub;
+      ho.gs_depth = true;
+    }
+    hlr_renderer = hlr::VulkanRenderer::create(ho, &herr);
     if (hlr_renderer) {
       hlr_frames = std::make_unique<hlr::FrameCollector>(guest);
+      hlr_frames->set_replace(hlr_replace);
     } else {
       std::fprintf(stderr, "[ballas] no high-level renderer (%s)\n", herr.c_str());
     }
@@ -332,8 +349,14 @@ int main(int argc, char** argv) {
       kernel.set_frame_sink(
           [&](const uint32_t* rgba, int w, int h) {
             if (hlr_frames && display.take_function_key(2)) {
-              hlr_view = !hlr_view;
-              std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
+              if (hlr_merge) {
+                hlr_replace = !hlr_replace;
+                hlr_frames->set_replace(hlr_replace);
+                std::fprintf(stderr, "[hlr] world drawn by the %s renderer\n", hlr_replace ? "high-level" : "PS2");
+              } else {
+                hlr_view = !hlr_view;
+                std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
+              }
             }
             int hw = 0, hh = 0;
             if (hlr_view && hlr_render(hw, hh)) return display.present(hlr_image.data(), hw, hh);
@@ -350,7 +373,7 @@ int main(int argc, char** argv) {
     kernel.set_frame_sink(
         [&](const uint32_t*, int, int) {
           int hw = 0, hh = 0;
-          if (hlr_frames && hlr_render(hw, hh) && hlr_view && !frame_dir.empty()) {
+          if (hlr_view && hlr_frames && hlr_render(hw, hh) && !frame_dir.empty()) {
             // --hlr-view with --dump-frames: the high-level renderer's frames too.
             const uint64_t vb = kernel.stats().vblanks;
             if (vb / 2 % std::max(1, frame_every / 2) == 0) {
@@ -404,6 +427,18 @@ int main(int argc, char** argv) {
     });
   }
   bool hlr_hooked = false;
+  if (hlr_merge && hlr_frames) {
+    // Follow the world point of each frame's DMA packet out of the scratchpad,
+    // and merge the world in when the GS gets there.
+    kernel.set_spr_copy_observer(
+        [&](uint32_t spr, uint32_t madr, uint32_t qwc) { hlr_frames->scratch_copied(spr, madr, qwc); });
+    kernel.set_vif1_tag_observer([&](uint32_t tadr) {
+      const hlr::Frame* f = hlr_frames->vif1_tag(tadr);
+      int w = 0, h = 0;
+      if (!f || !hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h, &hlr_depth)) return;
+      kernel.gs().inject(0, gs::Layer{uint32_t(w), uint32_t(h), hlr_image.data(), hlr_depth.data()});
+    });
+  }
   kernel.set_vblank_hook([&] {
     // The recompiled code registers its functions at boot: hook them after.
     if (hlr_frames && !hlr_hooked) hlr_hooked = hlr_frames->install();

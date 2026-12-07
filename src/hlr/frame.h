@@ -2,8 +2,11 @@
 //
 // What the high-level renderer draws: the list of atomics the game rendered
 // in one frame, with the camera, collected through entry hooks on the
-// game's frame function and RenderWare's atomic render callback. The game
-// still renders as before; this only watches.
+// game's frame function and RenderWare's atomic render callback. With
+// replace on, the game skips drawing the atomics the high-level renderer
+// draws, and the collector finds the point of the game's DMA packet where
+// they would have been drawn, so the high-level renderer's image can be
+// merged into the PS2 renderer's frame there.
 //
 // Geometry and textures are decoded once and kept in SceneCache, keyed by
 // their guest address and checked against a fingerprint of their data every
@@ -11,6 +14,7 @@
 // memory.
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -48,18 +52,45 @@ class FrameCollector {
   bool install();
   static void uninstall();
 
-  // What the hooks call: the game starts drawing a frame, or renders an atomic.
+  // With replace on, the game no longer draws the atomics the high-level
+  // renderer draws (draws_pipeline): their render callback returns at once.
+  void set_replace(bool on) { replace_ = on; }
+
+  // What the hooks call: the game starts drawing a frame, or renders an
+  // atomic. atomic() returns true when the game should skip drawing it.
   void begin_frame();
-  void atomic(uint32_t addr);
+  bool atomic(uint32_t addr);
 
   // The last complete frame, or nullptr before the first one.
-  const Frame* latest() const { return complete_.number ? &complete_ : nullptr; }
+  const Frame* latest() const { return complete_.empty() ? nullptr : &complete_.back(); }
+  // A recent complete frame by number, or nullptr.
+  const Frame* find(uint64_t number) const;
+
+  // The world point: where the game starts drawing entities (fn::kRenderListA),
+  // after the sky. world_marker() records the packet write pointer there;
+  // scratch_copied() follows it out of the scratchpad into main memory;
+  // vif1_tag() returns the frame whose world point the GS has just reached
+  // (the VIF1 DMA read the first tag at or past it), once, or nullptr.
+  void world_marker(uint32_t packet_write);
+  void scratch_copied(uint32_t spr_offset, uint32_t madr, uint32_t qwc);
+  const Frame* vif1_tag(uint32_t tadr);
 
  private:
+  static constexpr size_t kKeep = 4;  // complete frames kept for find()
+  struct Marker {
+    uint64_t frame = 0;
+    uint32_t addr = 0;  // a scratchpad pointer until resolved, then a main-memory address
+  };
   Guest g_;
-  Frame building_, complete_;
+  Frame building_;
+  std::deque<Frame> complete_;
   uint64_t frames_ = 0;
+  bool replace_ = false;
+  std::vector<Marker> pending_, resolved_;
 };
+
+// True for the atomic pipelines the high-level renderer draws itself.
+bool draws_pipeline(uint32_t pipeline);
 
 // One decoded geometry. `id` changes whenever the data behind the address
 // changed, so a GPU copy keyed by id is never stale.

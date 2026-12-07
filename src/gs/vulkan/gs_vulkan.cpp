@@ -28,6 +28,9 @@ const uint32_t kClutSpv[] =
 const uint32_t kDisplaySpv[] =
 #include "gs_display.spv.inc"
     ;
+const uint32_t kInjectSpv[] =
+#include "gs_inject.spv.inc"
+    ;
 
 constexpr uint32_t bits(uint64_t v, int lo, int n) { return uint32_t((v >> lo) & ((1ull << n) - 1)); }
 
@@ -47,14 +50,16 @@ struct CopyParams {
   uint32_t sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, pass;
 };
 struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut, from, to; };
+struct InjectParams { uint32_t fbp, fbw, fpsm, zbp, zpsm, width, height, lw, lh, offset, scale, zmax; };
 
 struct Cmd {
-  enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot } kind;
+  enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot, kInject } kind;
   DrawParams draw{};
   uint32_t groups_x = 0, groups_y = 0;
   UploadParams upload{};
   CopyParams copy{};
   ClutParams clut{};
+  InjectParams inject{};
   DisplayParams display{};
   uint32_t lo = 0, hi = 0;  // kSnapshot: blocks whose shadow is copied
 };
@@ -145,7 +150,7 @@ struct VulkanBackend::Impl {
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline draw_pipe = VK_NULL_HANDLE, upload_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE,
-             clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE;
+             clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE, inject_pipe = VK_NULL_HANDLE;
 
   // Work recorded since the last flush.
   std::vector<DrawPrim> prims;
@@ -375,7 +380,8 @@ struct VulkanBackend::Impl {
     copy_pipe = make_pipeline(kCopySpv, sizeof kCopySpv);
     clut_pipe = make_pipeline(kClutSpv, sizeof kClutSpv);
     display_pipe = make_pipeline(kDisplaySpv, sizeof kDisplaySpv);
-    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe || !display_pipe)
+    inject_pipe = make_pipeline(kInjectSpv, sizeof kInjectSpv);
+    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe || !display_pipe || !inject_pipe)
       return fail("compute pipeline creation failed");
 
     // Memory.
@@ -425,7 +431,7 @@ struct VulkanBackend::Impl {
         for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback, &s.shown}) free_buffer(*b);
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
-      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe})
+      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe})
         if (p) vkDestroyPipeline(device, p, nullptr);
       if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
@@ -655,6 +661,28 @@ struct VulkanBackend::Impl {
     cmds.push_back(c);
   }
 
+  void inject(uint64_t frame, uint64_t zbuf, uint32_t width, uint32_t height, const Layer& layer) {
+    const uint32_t fpsm = bits(frame, 24, 6), zpsm = bits(zbuf, 24, 4) | 0x30;
+    if (!(fpsm == kPsmCt32 || fpsm == kPsmCt24) || !(zpsm == kPsmZ32 || zpsm == kPsmZ24)) return;
+    width = std::min(width, 2048u);
+    height = std::min(height, 2048u);
+    if (!width || !height) return;
+    close_run();
+    Cmd c{Cmd::kInject};
+    c.inject = {bits(frame, 0, 9) * 32, bits(frame, 16, 6), fpsm, bits(zbuf, 0, 9) * 32, zpsm, width, height,
+                layer.width, layer.height, uint32_t(data.size()), scale, zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu};
+    const size_t n = size_t(layer.width) * layer.height;
+    const size_t at = data.size();
+    data.resize(at + 2 * n);
+    for (size_t i = 0; i < n; ++i) {
+      data[at + 2 * i] = layer.rgba[i];
+      data[at + 2 * i + 1] = layer.depth[i];
+    }
+    c.groups_x = (width + 15) / 16;
+    c.groups_y = (height + 15) / 16;
+    cmds.push_back(c);
+  }
+
   bool needs_early_flush() const {
     return prims.size() >= kFlushPrims || data.size() >= kFlushWords || clut_loads >= kClutSlots - 1;
   }
@@ -784,6 +812,11 @@ struct VulkanBackend::Impl {
                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
           continue;
         }
+        case Cmd::kInject:
+          use(inject_pipe);
+          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c.inject, &c.inject);
+          vkCmdDispatch(cmd, c.groups_x, c.groups_y, 1);
+          break;
         case Cmd::kClut:
           use(clut_pipe);
           vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c.clut, &c.clut);
@@ -848,6 +881,11 @@ void VulkanBackend::draw(const DrawState& state, const DrawPrim& prim) {
 void VulkanBackend::upload(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint32_t first,
                            const std::vector<uint32_t>& pixels) {
   impl_->upload(bitbltbuf, trxpos, trxreg, first, pixels);
+  if (impl_->needs_early_flush()) impl_->flush(nullptr);
+}
+
+void VulkanBackend::inject(uint64_t frame, uint64_t zbuf, uint32_t width, uint32_t height, const Layer& layer) {
+  impl_->inject(frame, zbuf, width, height, layer);
   if (impl_->needs_early_flush()) impl_->flush(nullptr);
 }
 

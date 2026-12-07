@@ -220,6 +220,36 @@ void Gs::transfer_data(const uint32_t* words, int n) {
   if (!xfer_active_) flush_upload();
 }
 
+void Gs::inject(int ctx, const Layer& layer) {
+  const Context& c = ctx_[ctx & 1];
+  // Scissor bounds are inclusive; the layer covers the frame from (0, 0).
+  const uint32_t w = bits(c.scissor, 16, 11) + 1, h = bits(c.scissor, 48, 11) + 1;
+  if (!layer.width || !layer.height || !layer.rgba || !layer.depth) return;
+  if (backend_) {
+    flush_upload();
+    backend_->inject(c.frame, c.zbuf, w, h, layer);
+    return;
+  }
+  const uint32_t fbp = bits(c.frame, 0, 9) * 32, fbw = bits(c.frame, 16, 6), fpsm = bits(c.frame, 24, 6);
+  const uint32_t zbp = bits(c.zbuf, 0, 9) * 32, zpsm = bits(c.zbuf, 24, 4) | 0x30;
+  const bool f32 = fpsm == kPsmCt32 || fpsm == kPsmCt24, z32 = zpsm == kPsmZ32 || zpsm == kPsmZ24;
+  if (!f32 || !z32) return;
+  const uint32_t zmax = zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+  Memory& m = mem();
+  // One sample per GS pixel: the layer pixel under its centre.
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint32_t ly = std::min(uint32_t((uint64_t(2 * y + 1) * layer.height) / (2 * h)), layer.height - 1);
+    for (uint32_t x = 0; x < w; ++x) {
+      const uint32_t lx = std::min(uint32_t((uint64_t(2 * x + 1) * layer.width) / (2 * w)), layer.width - 1);
+      const size_t i = size_t(ly) * layer.width + lx;
+      const uint32_t z = std::min(layer.depth[i], zmax);
+      if (!z || z < m.read(zpsm, zbp, fbw, x, y)) continue;
+      m.write(fpsm, fbp, fbw, x, y, (layer.rgba[i] & 0xFFFFFFu) | 0x80000000u);
+      m.write(zpsm, zbp, fbw, x, y, z);
+    }
+  }
+}
+
 void Gs::local_to_local() {
   const uint32_t sbp = bits(bitbltbuf_, 0, 14), sbw = bits(bitbltbuf_, 16, 6);
   const uint32_t spsm = bits(bitbltbuf_, 24, 6);

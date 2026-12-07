@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Merges a layer drawn by another renderer (one value per sub-sample of the
+// high-resolution shadow) into a 32/24-bit frame and depth buffer, as a draw
+// with a greater-or-equal depth test and depth writes would. Each sub-sample
+// the layer covers and passes takes its colour and depth; the others keep
+// theirs. Local memory takes the centre sub-sample, so the stamps stay valid
+// and later draws and the display see the merged shadow. Mirrors Gs::inject
+// at scale 1.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gs_common.glsl"
+#include "gs_hires.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, set = 0, binding = 3) readonly buffer Data { uint data[]; };
+
+layout(push_constant) uniform Params {
+  uint fbp, fbw, fpsm, zbp, zpsm;
+  uint width, height;  // GS pixels covered
+  uint lw, lh;         // layer size
+  uint offset;         // of the layer in data[]: colour, then depth, per layer pixel
+  uint scale;          // sub-samples per pixel along each axis
+  uint zmax;           // largest depth the buffer holds
+} pc;
+
+// The current sub-samples of a pixel: its shadow when valid, else its value.
+uint old_sub(uint s, bool valid, uint psm, uint v, uint kind, uint k) {
+  return valid ? hires[s * pc.scale * pc.scale + k] : hires_expand(psm, v, kind);
+}
+
+void main() {
+  uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+  if (x >= pc.width || y >= pc.height) return;
+  uint n = pc.scale, nn = n * n;
+  uint gw = pc.width * n, gh = pc.height * n;
+
+  uint fv = mem_read(pc.fpsm, pc.fbp, pc.fbw, x, y), zv = mem_read(pc.zpsm, pc.zbp, pc.fbw, x, y);
+  uint fs = slot_of(pc.fpsm, pc.fbp, pc.fbw, x, y), zs = slot_of(pc.zpsm, pc.zbp, pc.fbw, x, y);
+  bool fvalid = stamp_valid(stamps[fs], stamps[fs + 1u], pc.fpsm, fv, kKindColour);
+  bool zvalid = stamp_valid(stamps[zs], stamps[zs + 1u], pc.zpsm, zv, kKindDepth);
+
+  // Which sub-samples the layer takes.
+  uint take = 0u;
+  for (uint k = 0u; k < nn; ++k) {
+    uint hx = x * n + k % n, hy = y * n + k / n;
+    uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
+    uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
+    uint i = pc.offset + 2u * (ly * pc.lw + lx);
+    uint z = min(data[i + 1u], pc.zmax);
+    uint oz = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k) & pc.zmax;
+    if (z != 0u && z >= oz) take |= 1u << k;
+  }
+  if (take == 0u) return;
+
+  uint centre = (n / 2u) * n + n / 2u;
+  uint fnew = 0u, znew = 0u;
+  for (uint k = 0u; k < nn; ++k) {
+    uint fc, zc;
+    if ((take & (1u << k)) != 0u) {
+      uint hx = x * n + k % n, hy = y * n + k / n;
+      uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
+      uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
+      uint i = pc.offset + 2u * (ly * pc.lw + lx);
+      fc = (data[i] & 0xFFFFFFu) | 0x80000000u;
+      zc = min(data[i + 1u], pc.zmax);
+    } else {
+      fc = old_sub(fs, fvalid, pc.fpsm, fv, kKindColour, k);
+      zc = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k);
+    }
+    hires[fs * nn + k] = fc;
+    hires[zs * nn + k] = zc;
+    if (k == centre) { fnew = fc; znew = zc; }
+  }
+  mem_write(pc.fpsm, pc.fbp, pc.fbw, x, y, fnew);
+  mem_write(pc.zpsm, pc.zbp, pc.fbw, x, y, znew);
+  stamp_write(fs, pc.fpsm, mem_read(pc.fpsm, pc.fbp, pc.fbw, x, y), kKindColour);
+  stamp_write(zs, pc.zpsm, mem_read(pc.zpsm, pc.zbp, pc.fbw, x, y), kKindDepth);
+}

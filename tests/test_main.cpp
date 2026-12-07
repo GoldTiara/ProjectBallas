@@ -303,6 +303,75 @@ static void test_gs_vulkan_matches_reference() {
   CHECK(hi->scale() == 2);
 }
 
+// Merging a layer from the high-level renderer: software reference, the GPU
+// at scale 1, and the GPU at scale 2 with AA (whose local memory keeps the
+// centre sub-sample, the one the reference samples) must agree.
+static void test_gs_inject() {
+  using namespace ballas::gs;
+  constexpr uint32_t W = 64, H = 32, N = 4;  // layer: 4 x 4 pixels per GS pixel
+  std::vector<uint32_t> rgba(W * N * H * N), depth(rgba.size());
+  for (uint32_t y = 0; y < H * N; ++y)
+    for (uint32_t x = 0; x < W * N; ++x) {
+      const size_t i = size_t(y) * W * N + x;
+      rgba[i] = 0xFF000000u | (x << 8) | y;
+      // Nothing drawn in every third cell; elsewhere a slope that passes the
+      // depth already there (x * 1000) on part of the frame.
+      depth[i] = (x / N + y / N) % 3 == 0 ? 0 : 20000 + y * 300;
+    }
+  const Layer layer{W * N, H * N, rgba.data(), depth.data()};
+  auto setup = [&](Gs& gs) {
+    gs.write(kFrame_1, 0 | (1ull << 16) | (uint64_t(kPsmCt32) << 24));
+    gs.write(kZbuf_1, 1 | (uint64_t(kPsmZ24 & 0xF) << 24));
+    gs.write(kScissor_1, uint64_t(W - 1) << 16 | uint64_t(H - 1) << 48);
+    // Frame: grey. Depth: x * 1000.
+    for (int buf = 0; buf < 2; ++buf) {
+      gs.write(kBitbltbuf, (uint64_t(buf ? 32 : 0) << 32) | (1ull << 48) |
+                               (uint64_t(buf ? kPsmZ32 : kPsmCt32) << 56));  // Z24's layout, 32 bits a pixel
+      gs.write(kTrxpos, 0);
+      gs.write(kTrxreg, W | (uint64_t(H) << 32));
+      gs.write(kTrxdir, 0);
+      for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; x += 2) {
+          const uint32_t a = buf ? x * 1000 : 0x80404040u, b = buf ? (x + 1) * 1000 : 0x80404040u;
+          gs.write(kHwreg, a | (uint64_t(b) << 32));
+        }
+    }
+    gs.inject(0, layer);
+    gs.sync();
+  };
+  Gs ref;
+  setup(ref);
+  // Spot checks against the rule.
+  const Memory& m = ref.peek_mem();
+  const uint32_t lx = 11 * N + N / 2, ly = 20 * N + N / 2;  // pixel (11, 20): drawn, 44600 >= 11000
+  CHECK(m.read(kPsmCt32, 0, 1, 11, 20) == ((rgba[ly * W * N + lx] & 0xFFFFFFu) | 0x80000000u));
+  CHECK(m.read(kPsmZ24, 32, 1, 11, 20) == 20000 + ly * 300);
+  CHECK(m.read(kPsmCt32, 0, 1, 50, 20) == 0x80404040u);  // fails the depth test
+  CHECK(m.read(kPsmZ24, 32, 1, 50, 20) == 50000);
+  CHECK(m.read(kPsmCt32, 0, 1, 1, 2) == 0x80404040u);    // nothing drawn there
+  std::string err;
+  for (unsigned scale : {1u, 2u}) {
+    VulkanBackend::Options o;
+    o.scale = scale;
+    o.aa = scale == 2 ? 2 : 1;
+    auto gpu = VulkanBackend::create(o, &err);
+    if (!gpu) {
+      std::printf("  (skipping GPU merge: %s)\n", err.c_str());
+      return;
+    }
+    Gs dut;
+    dut.set_backend(gpu.get());
+    setup(dut);
+    size_t differ = 0;
+    for (uint32_t y = 0; y < H; ++y)
+      for (uint32_t x = 0; x < W; ++x)
+        differ += m.read(kPsmCt32, 0, 1, x, y) != dut.peek_mem().read(kPsmCt32, 0, 1, x, y) ||
+                  m.read(kPsmZ24, 32, 1, x, y) != dut.peek_mem().read(kPsmZ24, 32, 1, x, y);
+    std::printf("  merge on the GPU at scale %u: %zu pixels differ from the reference\n", scale, differ);
+    CHECK(differ == 0);
+  }
+}
+
 static void test_memory_mirrors() {
   using ballas::mem::phys_addr;
   CHECK(phys_addr(0x0066D6C0) == 0x0066D6C0);
@@ -744,7 +813,7 @@ void test_texture() {
   hlr::TextureDecoder dec;
   std::string err;
   {
-    // 4x2 CT32 texture; TEX0 says the cache put it at block 0x100.
+    // 4x2 CT32 texture; TEX0 says the cache put it at block 0x100 (ignored).
     Ram r;
     const std::vector<uint32_t> px = {0x80FF0000, 0x4000FF00, 0x000000FF, 0x80123456,
                                       0x10101010, 0x20202020, 0x30303030, 0x7F404040};
@@ -752,7 +821,7 @@ void test_texture() {
     upload(r, 0x3010, 0x4000, 0, 1, kPsmCt32, 4, 2, px);
     const uint64_t tex0 = 0x100 | (1ull << 14) | (uint64_t(kPsmCt32) << 20) | (2ull << 26) | (1ull << 30);
     hlr::Image img;
-    CHECK(dec.decode(r.guest(), 0x3000, tex0, 4, 2, img, err));
+    CHECK(dec.decode(r.guest(), 0x3000, tex0, 0, 4, 2, img, err));
     CHECK(img.width == 4 && img.height == 2 && img.rgba.size() == 8);
     CHECK(img.rgba.size() == 8 && img.rgba[0] == 0xFFFF0000 && img.rgba[1] == 0x8000FF00 &&
           img.rgba[3] == 0xFF123456 && img.rgba[7] == 0xFE404040);
@@ -769,10 +838,12 @@ void test_texture() {
     r.w32(0x3000, 2);
     const uint32_t t2 = upload(r, 0x3010, 0x4000, 0, 1, kPsmT4, 8, 4, nib);
     upload(r, t2, 0x5000, 0x20, 1, kPsmCt32, 8, 2, pal);
+    // TEX0 still holds the addresses of an older placement in the cache:
+    // only the palette offset says where the palette is.
     const uint64_t tex0 = 0x2EC0 | (1ull << 14) | (uint64_t(kPsmT4) << 20) | (3ull << 26) | (2ull << 30) |
-                          (uint64_t(0x2EE0) << 37);
+                          (uint64_t(0x1000) << 37);
     hlr::Image img;
-    CHECK(dec.decode(r.guest(), 0x3000, tex0, 8, 4, img, err));
+    CHECK(dec.decode(r.guest(), 0x3000, tex0, 0x20, 8, 4, img, err));
     bool same = img.rgba.size() == 32;
     for (uint32_t y = 0; same && y < 4; ++y)
       for (uint32_t x = 0; x < 8; ++x) same &= img.rgba[y * 8 + x] == (0xFF000000u | (((x + y) & 15) * 0x10));
@@ -814,6 +885,21 @@ void test_collector() {
   CHECK(f && f->items.size() == 1 && f->items[0].atomic.world[3][1] == 20.0f &&
         f->items[0].atomic.pipeline == sa::pipe::kBuilding);
   CHECK(f && f->camera.view_window[0] == 0.7f && f->camera.far_plane == 450.0f);
+  CHECK(!fc.atomic(atomic));  // replace off: the game still draws it
+
+  // Replace on: the game skips the world's atomics (not skinned peds), and
+  // the world point is followed from the scratchpad into main memory.
+  fc.set_replace(true);
+  CHECK(fc.atomic(atomic));
+  fc.world_marker(0x70002040);           // 0x40 into the second scratchpad half
+  fc.scratch_copied(0x2000, 0x300000, 2);  // a copy that ends before it
+  CHECK(fc.vif1_tag(0x300020) == nullptr);
+  fc.scratch_copied(0x2000, 0x310000, 8);  // the copy that holds it
+  CHECK(fc.vif1_tag(0x310030) == nullptr);  // a tag before the point
+  fc.begin_frame();  // frame 2 completes; the GS reaches its world point during frame 3
+  const hlr::Frame* reached = fc.vif1_tag(0x310050);
+  CHECK(reached && reached->number == 2 && reached->items.size() == 2);
+  CHECK(fc.vif1_tag(0x310050) == nullptr);  // once
 
   // The geometry fingerprint follows the instance data's DMA tags.
   r.w32(0x4000 + sa::off::kGeometryNativeData, 0x5000);
@@ -1409,6 +1495,7 @@ int main() {
   test_gs_memory();
   test_gs_draw();
   test_gs_vulkan_matches_reference();
+  test_gs_inject();
   test_vu_fast_matches_reference();
   test_vu_simd_matches_scalar();
   test_memory_mirrors();

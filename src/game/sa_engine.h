@@ -15,6 +15,10 @@ namespace ballas::game::sa {
 namespace var {
 constexpr uint32_t kSceneWorld = 0x0066CA78;   // RpWorld* of the game's Scene
 constexpr uint32_t kSceneCamera = 0x0066CA7C;  // RwCamera* the 3D scene is drawn with
+// The DMA packet RenderWare builds: write pointer at gp + kPacketWriteGp. It
+// fills one 8 KB half of the scratchpad (0x70000000) at a time, which DMA
+// channel 8 copies out to main memory; VIF1 sends the result one frame later.
+constexpr uint32_t kPacketWriteGp = 0x1080;
 }  // namespace var
 
 // Functions.
@@ -72,6 +76,8 @@ constexpr uint32_t kCameraViewOffset = 0x78;
 constexpr uint32_t kCameraNear = 0x80;
 constexpr uint32_t kCameraFar = 0x84;
 constexpr uint32_t kCameraFog = 0x88;              // distance where fog starts
+constexpr uint32_t kCameraZScale = 0x8C;           // GS depth = zScale / view distance + zShift
+constexpr uint32_t kCameraZShift = 0x90;
 // RwFrame.
 constexpr uint32_t kFrameModelling = 0x10;         // RwMatrix (right, up, at, pos; 4 floats each)
 constexpr uint32_t kFrameLTM = 0x50;               // world matrix
@@ -116,7 +122,8 @@ constexpr uint32_t kRasterStride = 0x18;
 // Upload packet: a count n at +0, then from +0x10 n pairs of DMA tags (cnt
 // with BITBLTBUF, ref with the transfer), VIF DIRECT to the GIF.
 constexpr uint32_t kRasterUpload = 0x24;
-constexpr uint32_t kRasterTex0 = 0x3C;             // TEX0 (unaligned 64 bits) where the cache last put it
+constexpr uint32_t kRasterTex0 = 0x3C;             // TEX0 (unaligned 64 bits): format; TBP/CBP where the cache last put it
+constexpr uint32_t kRasterPaletteOffset = 0x44;    // the palette's GS offset from the texture, in blocks
 }  // namespace off
 
 }  // namespace ballas::game::sa

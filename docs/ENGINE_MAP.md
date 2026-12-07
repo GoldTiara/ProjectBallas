@@ -62,6 +62,36 @@ each did in the reference capture:
 One more atomic pipeline (`0xC7A294`) ran outside `0x246C00`, from
 `0x246EE0`.
 
+### The frame's DMA packet
+
+RenderWare builds the frame's GS work as one DMA packet, written in the
+scratchpad: the write pointer is at gp + 0x1080 (`0x700020F0`-style values),
+filling one 8 KB half at a time while DMA channel 8 (fromSPR) copies the
+other out to main memory. VIF1 sends the packet one frame later, so the GS
+draws frame N while the CPU builds frame N+1, and a snapshot of GS memory
+taken at a function's start on the CPU shows the previous frame. To see what
+a part of the frame drew, the packet write pointer at the function's start
+is followed through the scratchpad copy to its main-memory address, and GS
+memory is read when the VIF1 DMA reaches the first tag at or past it.
+
+Snapshots of the 3D frame buffer (FBP 0x8C0, CT32; Z at 0x1A40, Z24) taken
+that way, with the world's atomics skipped, show the order:
+
+| Point | Frame buffer holds |
+|---|---|
+| `0x246C00`, `0x26F9B0`, `0x26FB60` starts | the sky gradient only (cleared, no depth written) |
+| `0x182850` start | sky and the player (peds come from the entity lists) |
+| `0x2EF180`, `0x298500` starts | plus shadows and the far water and sea plane |
+| `0x246ED0` start (after `0x246C00` returns) | the same: the 3D scene before any post effect |
+| `0x246FC0` start | the colour filter applied, sun and coronas drawn |
+| end of frame | the HUD and text on top |
+
+Depth is cleared to 0 and greater is nearer (ZTST GEQUAL). A point at view
+distance w gets z = zScale / w + zShift, with zScale and zShift in the
+camera (below). The high-level renderer merges the world in at the
+`0x26F9B0` point: after the sky, before anything that depth-tests against
+the world.
+
 ## Drawing an atomic
 
 ```
@@ -130,9 +160,12 @@ pairs of DMA tags, a `cnt` that sets BITBLTBUF and a `ref` with the transfer
 (TRXPOS, TRXREG, TRXDIR and the IMAGE data), each with VIF `DIRECT`. The
 pixels are often uploaded in another format than the texture's (a 4-bit
 texture as 16-bit pixels), relying on the GS swizzle. The first upload is
-level 0; later ones are the palette (and mipmaps). TEX0 at +0x3C is where
-the texture cache last put the raster: its TBP0 minus the first upload's DBP
-gives the offset to apply to CBP. In the reference capture, 566 rasters are
+level 0; later ones are the palette (and mipmaps). The uploads' addresses
+are relative to the raster (the first DBP is 0), and +0x44 holds the
+palette's offset from level 0 in GS blocks. TEX0 at +0x3C gives the format
+(PSM, TBW, CPSM, CSM); its TBP0 and CBP are where the texture cache last put
+the raster, and are stale or zero when the game has not drawn with it (as
+when the high-level renderer draws the world instead). In the reference capture, 566 rasters are
 4-bit, 62 8-bit, 11 16-bit and 2 32-bit; all decode.
 
 ## Camera
@@ -143,8 +176,11 @@ type 4 with a frame at +0x04 (its LTM gives the position and the right, up
 and at vectors; RenderWare's right points to the screen's left), the
 projection type at +0x14, the view window at +0x68 (tan of the half field of
 view along x and y: 0.70 and 0.525 in free roam, a 70-degree horizontal view
-at 4:3), the view offset at +0x78 and the near, far and fog distances at
-+0x80 (0.1, 450 and about 37 in the capture).
+at 4:3), the view offset at +0x78, the near, far and fog distances at
++0x80 (0.1, 450 and about 37 in the capture), and zScale and zShift at +0x8C
+and +0x90 (1677758.75 and -2050.5): the GS depth of a point at view distance
+w is zScale / w + zShift, about 0xFFF971 at the near plane and 1678 at the
+far one.
 
 `ballas-hlr-export` writes this camera next to the scene, and
 `tools/frame-trace/render_blender.py` renders the scene through it in Blender.
@@ -159,4 +195,5 @@ colour filter.
   with water, peds close up, night lighting and the HUD on screen.
 - Skinned peds (RpSkin) and the vehicle environment map.
 - The colour filter and the distant-scene blur, which the PC port does in
-  shaders.
+  shaders. The colour filter runs between `0x246ED0` and `0x246FC0` (see the
+  frame's DMA packet above).

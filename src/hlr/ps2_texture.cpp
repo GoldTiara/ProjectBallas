@@ -32,14 +32,14 @@ TextureDecoder::~TextureDecoder() = default;
 
 bool TextureDecoder::decode(const Guest& g, uint32_t raster, Image& out, std::string& error) {
   namespace off = game::sa::off;
-  if (!g.valid(raster, off::kRasterTex0 + 8)) { error = "raster out of memory"; return false; }
+  if (!g.valid(raster, off::kRasterPaletteOffset + 4)) { error = "raster out of memory"; return false; }
   const uint64_t tex0 = uint64_t(g.u32(raster + off::kRasterTex0)) | (uint64_t(g.u32(raster + off::kRasterTex0 + 4)) << 32);
-  return decode(g, g.u32(raster + off::kRasterUpload), tex0, g.u32(raster + off::kRasterWidth),
-                g.u32(raster + off::kRasterHeight), out, error);
+  return decode(g, g.u32(raster + off::kRasterUpload), tex0, g.u32(raster + off::kRasterPaletteOffset),
+                g.u32(raster + off::kRasterWidth), g.u32(raster + off::kRasterHeight), out, error);
 }
 
-bool TextureDecoder::decode(const Guest& g, uint32_t packet, uint64_t tex0, uint32_t width, uint32_t height,
-                            Image& out, std::string& error) {
+bool TextureDecoder::decode(const Guest& g, uint32_t packet, uint64_t tex0, uint32_t palette_offset, uint32_t width,
+                            uint32_t height, Image& out, std::string& error) {
   if (!g.valid(packet, 16)) { error = "raster has no upload packet"; return false; }
   const uint32_t pairs = g.u32(packet);
   if (pairs == 0 || pairs > 16) { error = "unexpected upload count"; return false; }
@@ -73,11 +73,11 @@ bool TextureDecoder::decode(const Guest& g, uint32_t packet, uint64_t tex0, uint
   gs_->sync();
   const gs::Memory& mem = gs_->mem();
 
-  // TEX0 holds where the texture cache last put the raster; the uploads are
-  // relative to the raster's own start, which is level 0.
+  // The uploads are relative to the raster's own start, which is level 0,
+  // with the palette at a fixed offset from it. TEX0's own addresses are
+  // where the texture cache last put the raster, if it ever did: unused.
   const uint32_t psm = bits(tex0, 20, 6), tbw = bits(tex0, 14, 6);
-  const uint32_t base = (bits(tex0, 0, 14) - first_dbp) & 0x3FFF;
-  const uint32_t tbp = first_dbp, cbp = (bits(tex0, 37, 14) - base) & 0x3FFF;
+  const uint32_t tbp = first_dbp, cbp = (first_dbp + palette_offset) & 0x3FFF;
   const uint32_t cpsm = bits(tex0, 51, 4), csm = bits(tex0, 55, 1);
   if (!gs::psm_valid(psm)) { error = "bad texture format"; return false; }
 

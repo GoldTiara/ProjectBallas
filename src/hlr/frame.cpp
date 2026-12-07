@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 #include "game/sa_engine.h"
 #include "runtime/dispatch.h"
@@ -21,9 +22,21 @@ bool on_render_frame(Context&, uint32_t) {
   return false;
 }
 
-bool on_atomic_render(Context& c, uint32_t) {
-  if (g_collector) g_collector->atomic(c.gpr[4].uw[0]);
+bool on_world_point(Context& c, uint32_t) {
+  if (!g_collector) return false;
+  const uint32_t gp = c.gpr[28].uw[0];
+  uint32_t ptr = 0;
+  std::memcpy(&ptr, c.rdram + ((gp + sa::var::kPacketWriteGp) & 0x1FFFFFCu), 4);
+  g_collector->world_marker(ptr);
   return false;
+}
+
+bool on_atomic_render(Context& c, uint32_t) {
+  if (!g_collector) return false;
+  const uint32_t atomic = c.gpr[4].uw[0];
+  if (!g_collector->atomic(atomic)) return false;
+  c.gpr[2].ud[0] = atomic;  // AtomicDefaultRenderCallBack returns its atomic
+  return true;
 }
 
 // FNV-1a over 32-bit words.
@@ -48,33 +61,83 @@ struct Hash {
 bool FrameCollector::install() {
   g_collector = this;
   return rt::set_entry_hook(0, sa::fn::kRenderFrame, on_render_frame) &&
-         rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, on_atomic_render);
+         rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, on_atomic_render) &&
+         rt::set_entry_hook(0, sa::fn::kRenderListA, on_world_point);
 }
 
 void FrameCollector::uninstall() {
   rt::set_entry_hook(0, sa::fn::kRenderFrame, nullptr);
   rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, nullptr);
+  rt::set_entry_hook(0, sa::fn::kRenderListA, nullptr);
   g_collector = nullptr;
 }
 
 void FrameCollector::begin_frame() {
   if (frames_) {
-    building_.number = frames_;
-    std::swap(complete_, building_);
+    complete_.push_back(std::move(building_));
+    if (complete_.size() > kKeep) complete_.pop_front();
   }
-  ++frames_;
-  building_.items.clear();
-  building_.has_camera = false;
+  building_ = Frame();
+  building_.number = ++frames_;
+  // A world point never reached (the packet was never sent) is dropped.
+  pending_.clear();
+  std::erase_if(resolved_, [this](const Marker& m) { return m.frame + kKeep <= frames_; });
 }
 
-void FrameCollector::atomic(uint32_t addr) {
-  if (!frames_) return;  // before the first frame function call
+const Frame* FrameCollector::find(uint64_t number) const {
+  for (const Frame& f : complete_)
+    if (f.number == number) return &f;
+  return nullptr;
+}
+
+void FrameCollector::world_marker(uint32_t packet_write) {
+  if (!replace_ || !frames_) return;
+  Marker m{frames_, packet_write};
+  if ((packet_write >> 28) == 7) {
+    pending_.push_back(m);  // in the scratchpad: resolved when it is copied out
+  } else {
+    m.addr &= 0x1FFFFFF0u;
+    resolved_.push_back(m);
+  }
+}
+
+void FrameCollector::scratch_copied(uint32_t spr_offset, uint32_t madr, uint32_t qwc) {
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    const uint32_t off = it->addr & 0x3FF0u;
+    if (off >= spr_offset && off - spr_offset < qwc * 16) {
+      resolved_.push_back({it->frame, (madr & 0x1FFFFFF0u) + (off - spr_offset)});
+      it = pending_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
+  if (resolved_.empty()) return nullptr;
+  tadr &= 0x1FFFFFF0u;
+  for (auto it = resolved_.begin(); it != resolved_.end(); ++it) {
+    // The packet is one run of memory: the first tag at or past the point is
+    // within a tag's reach of it.
+    if (tadr < it->addr || tadr - it->addr >= 0x4000) continue;
+    const uint64_t number = it->frame;
+    resolved_.erase(it);
+    return find(number);
+  }
+  return nullptr;
+}
+
+bool FrameCollector::atomic(uint32_t addr) {
+  if (!frames_) return false;  // before the first frame function call
   DrawItem item;
   std::string err;
-  if (!read_atomic(g_, addr, item.atomic, err)) return;
+  if (!read_atomic(g_, addr, item.atomic, err)) return false;
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
   building_.items.push_back(item);
+  return replace_ && draws_pipeline(item.atomic.pipeline);
 }
+
+bool draws_pipeline(uint32_t pipeline) { return pipeline != sa::pipe::kSkinPed; }
 
 uint64_t geometry_fingerprint(const Guest& g, uint32_t geo) {
   Hash h;
@@ -106,7 +169,7 @@ uint64_t raster_fingerprint(const Guest& g, uint32_t raster) {
   // Not the whole raster: TEX0's addresses change whenever the game's
   // texture cache moves it in GS memory.
   for (uint32_t o : {off::kRasterPixels, off::kRasterPalette, off::kRasterWidth, off::kRasterHeight,
-                     off::kRasterDepth, off::kRasterUpload})
+                     off::kRasterDepth, off::kRasterUpload, off::kRasterPaletteOffset})
     h.add(g.u32(raster + o));
   h.add(g.u32(raster + off::kRasterTex0) & ~0x3FFFu);
   h.add(g.u32(raster + off::kRasterTex0 + 4) & ~(0x3FFFu << 5));

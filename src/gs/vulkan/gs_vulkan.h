@@ -32,6 +32,7 @@ class VulkanBackend final : public Backend {
               const std::vector<uint32_t>& pixels) override;
   void copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) override;
   void load_clut(uint64_t tex0, uint64_t texclut) override;
+  void inject(uint64_t frame, uint64_t zbuf, uint32_t width, uint32_t height, const Layer& layer) override;
   void sync(Memory& mem) override;
   bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba, int& width,
                int& height) override;

@@ -18,6 +18,9 @@ struct CameraInfo {
   float view_window[2] = {};  // tan of the half field of view, x and y
   float view_offset[2] = {};
   float near_plane = 0, far_plane = 0, fog_plane = 0;
+  // The GS depth of a point at view distance w is z_scale / w + z_shift
+  // (greater is nearer).
+  float z_scale = 0, z_shift = 0;
   bool perspective = true;
 };
 

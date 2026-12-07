@@ -26,6 +26,7 @@ const uint32_t kFragSpv[] =
 
 constexpr VkFormat kColourFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+constexpr VkFormat kGsDepthFormat = VK_FORMAT_R32_UINT;
 constexpr uint64_t kKeepFrames = 300;  // GPU copies unused this long are freed
 
 // The GPU vertex: position, texture coordinates, day and night prelight.
@@ -41,8 +42,9 @@ struct PushConstants {
   float mvp[16];  // column-major
   float material[4];
   float flags[4];
+  float depth[4];  // GS depth = depth[0] / view distance + depth[1]
 };
-static_assert(sizeof(PushConstants) == 96);
+static_assert(sizeof(PushConstants) == 112);
 
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -176,6 +178,11 @@ struct VulkanRenderer::Impl {
   VkImage colour = VK_NULL_HANDLE, depth = VK_NULL_HANDLE, resolve = VK_NULL_HANDLE;
   VkDeviceMemory colour_mem = VK_NULL_HANDLE, depth_mem = VK_NULL_HANDLE, resolve_mem = VK_NULL_HANDLE;
   VkImageView colour_view = VK_NULL_HANDLE, depth_view = VK_NULL_HANDLE, resolve_view = VK_NULL_HANDLE;
+  // With Options::gs_depth: the GS depth of every pixel, and its readback.
+  VkImage gs_depth = VK_NULL_HANDLE;
+  VkDeviceMemory gs_depth_mem = VK_NULL_HANDLE;
+  VkImageView gs_depth_view = VK_NULL_HANDLE;
+  Buffer gs_depth_readback;
   VkRenderPass render_pass = VK_NULL_HANDLE;
   VkFramebuffer framebuffer = VK_NULL_HANDLE;
   Buffer readback;
@@ -200,6 +207,7 @@ struct VulkanRenderer::Impl {
       free_texture(white);
       for (Buffer& b : staging) free_buffer(b);
       free_buffer(readback);
+      free_buffer(gs_depth_readback);
       vkDestroySampler(device, sampler, nullptr);
       vkDestroyDescriptorPool(device, desc_pool, nullptr);
       vkDestroyPipeline(device, pipeline, nullptr);
@@ -207,9 +215,9 @@ struct VulkanRenderer::Impl {
       vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       vkDestroyFramebuffer(device, framebuffer, nullptr);
       vkDestroyRenderPass(device, render_pass, nullptr);
-      for (VkImageView v : {colour_view, depth_view, resolve_view}) vkDestroyImageView(device, v, nullptr);
-      for (VkImage i : {colour, depth, resolve}) vkDestroyImage(device, i, nullptr);
-      for (VkDeviceMemory m : {colour_mem, depth_mem, resolve_mem}) vkFreeMemory(device, m, nullptr);
+      for (VkImageView v : {colour_view, depth_view, resolve_view, gs_depth_view}) vkDestroyImageView(device, v, nullptr);
+      for (VkImage i : {colour, depth, resolve, gs_depth}) vkDestroyImage(device, i, nullptr);
+      for (VkDeviceMemory m : {colour_mem, depth_mem, resolve_mem, gs_depth_mem}) vkFreeMemory(device, m, nullptr);
       vkDestroyFence(device, fence, nullptr);
       vkDestroyCommandPool(device, pool, nullptr);
       vkDestroyDevice(device, nullptr);
@@ -463,7 +471,8 @@ struct VulkanRenderer::Impl {
     vkGetPhysicalDeviceFeatures(gpu, &have);
     const VkSampleCountFlags counts =
         props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts;
-    for (uint32_t s = std::min(o.msaa, 64u); s > 1; s >>= 1)
+    // GS depth values cannot be resolved: that mode draws one sample a pixel.
+    for (uint32_t s = o.gs_depth ? 1u : std::min(o.msaa, 64u); s > 1; s >>= 1)
       if (counts & s) {
         samples = VkSampleCountFlagBits(s);
         break;
@@ -514,8 +523,15 @@ struct VulkanRenderer::Impl {
       return fail("cannot create the output image");
     if (!make_buffer(VkDeviceSize(o.width) * o.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, readback))
       return fail("cannot create the readback buffer");
+    if (o.gs_depth &&
+        (!make_image(o.width, o.height, 1, kGsDepthFormat, VK_SAMPLE_COUNT_1_BIT,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                     gs_depth, gs_depth_mem, gs_depth_view) ||
+         !make_buffer(VkDeviceSize(o.width) * o.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
+                      gs_depth_readback)))
+      return fail("cannot create the GS depth target");
 
-    VkAttachmentDescription att[3] = {};
+    VkAttachmentDescription att[4] = {};
     att[0].format = kColourFormat;  // drawn into (the output itself without MSAA)
     att[0].samples = samples;
     att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -537,13 +553,25 @@ struct VulkanRenderer::Impl {
     att[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[2].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    // Attachments in order: drawn colour, depth, [resolve], [GS depth].
+    const uint32_t gs_index = ms ? 3 : 2;
+    uint32_t att_count = gs_index;
+    if (o.gs_depth) {
+      att[gs_index] = att[0];
+      att[gs_index].format = kGsDepthFormat;
+      att[gs_index].samples = VK_SAMPLE_COUNT_1_BIT;
+      att[gs_index].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      att[gs_index].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      ++att_count;
+    }
+    VkAttachmentReference crefs[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                      {gs_index, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
     VkAttachmentReference dref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     VkAttachmentReference rref{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sub{};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount = 1;
-    sub.pColorAttachments = &cref;
+    sub.colorAttachmentCount = o.gs_depth ? 2 : 1;
+    sub.pColorAttachments = crefs;
     sub.pDepthStencilAttachment = &dref;
     if (ms) sub.pResolveAttachments = &rref;
     VkSubpassDependency dep{};
@@ -554,17 +582,18 @@ struct VulkanRenderer::Impl {
     dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
     dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    rpci.attachmentCount = ms ? 3 : 2;
+    rpci.attachmentCount = att_count;
     rpci.pAttachments = att;
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
     rpci.dependencyCount = 1;
     rpci.pDependencies = &dep;
     if (vkCreateRenderPass(device, &rpci, nullptr, &render_pass) != VK_SUCCESS) return fail("vkCreateRenderPass failed");
-    VkImageView views[3] = {ms ? colour_view : resolve_view, depth_view, resolve_view};
+    VkImageView views[4] = {ms ? colour_view : resolve_view, depth_view, resolve_view, gs_depth_view};
+    if (!ms) views[2] = gs_depth_view;
     VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fbci.renderPass = render_pass;
-    fbci.attachmentCount = ms ? 3 : 2;
+    fbci.attachmentCount = att_count;
     fbci.pAttachments = views;
     fbci.width = o.width;
     fbci.height = o.height;
@@ -603,6 +632,10 @@ struct VulkanRenderer::Impl {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fs;
     stages[1].pName = "main";
+    const VkBool32 gs_depth_on = o.gs_depth ? VK_TRUE : VK_FALSE;
+    VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
+    VkSpecializationInfo spec{1, &sme, sizeof gs_depth_on, &gs_depth_on};
+    stages[1].pSpecializationInfo = &spec;
     VkVertexInputBindingDescription vib{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription via[4] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, pos)},
@@ -631,11 +664,12 @@ struct VulkanRenderer::Impl {
     dss.depthTestEnable = VK_TRUE;
     dss.depthWriteEnable = VK_TRUE;
     dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    VkPipelineColorBlendAttachmentState cba{};
-    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendAttachmentState cba[2] = {};
+    cba[0].colorWriteMask = 0xF;
+    cba[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
     VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cbs.attachmentCount = 1;
-    cbs.pAttachments = &cba;
+    cbs.attachmentCount = o.gs_depth ? 2 : 1;
+    cbs.pAttachments = cba;
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     ds.dynamicStateCount = 2;
@@ -715,7 +749,7 @@ std::unique_ptr<VulkanRenderer> VulkanRenderer::create(const Options& options, s
 }
 
 bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cache, std::vector<uint32_t>& rgba,
-                            int& width, int& height) {
+                            int& width, int& height, std::vector<uint32_t>* gs_depth) {
   Impl& d = *impl_;
   const auto t0 = std::chrono::steady_clock::now();
   stats_ = Stats();
@@ -733,7 +767,7 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
   std::vector<Draw> draws;
   for (const DrawItem& item : frame.items) {
     const AtomicInfo& a = item.atomic;
-    if (a.pipeline == game::sa::pipe::kSkinPed) {  // needs its bones (a later stage)
+    if (!draws_pipeline(a.pipeline)) {  // skinned peds need their bones (a later stage)
       ++stats_.skipped;
       continue;
     }
@@ -789,15 +823,16 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
   // Opaque meshes first, then those whose texture has transparent texels.
   std::stable_sort(draws.begin(), draws.end(), [](const Draw& x, const Draw& y) { return x.alpha < y.alpha; });
 
-  VkClearValue clears[3] = {};
+  VkClearValue clears[4] = {};
   clears[0].color = {{0.55f, 0.65f, 0.80f, 1.0f}};
   clears[1].depthStencil = {1.0f, 0};
   clears[2].color = clears[0].color;
+  clears[d.samples != VK_SAMPLE_COUNT_1_BIT ? 3 : 2].color.uint32[0] = 0;  // GS depth: nothing drawn
   VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rpbi.renderPass = d.render_pass;
   rpbi.framebuffer = d.framebuffer;
   rpbi.renderArea = {{0, 0}, {d.opts.width, d.opts.height}};
-  rpbi.clearValueCount = 3;
+  rpbi.clearValueCount = 4;
   rpbi.pClearValues = clears;
   vkCmdBeginRenderPass(d.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
   vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
@@ -828,6 +863,9 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
       pc.flags[1] = dr.mesh->raster ? 1.0f : 0.0f;
       pc.flags[2] = dr.alpha ? 0.5f : 0.0f;
       pc.flags[3] = 0;
+      pc.depth[0] = frame.camera.z_scale;
+      pc.depth[1] = frame.camera.z_shift;
+      pc.depth[2] = pc.depth[3] = 0;
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;
@@ -839,13 +877,13 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
   copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   copy.imageExtent = {d.opts.width, d.opts.height, 1};
   vkCmdCopyImageToBuffer(d.cmd, d.resolve, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.readback.buffer, 1, &copy);
-  VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+  if (d.gs_depth)
+    vkCmdCopyImageToBuffer(d.cmd, d.gs_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.gs_depth_readback.buffer, 1,
+                           &copy);
+  VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  hb.buffer = d.readback.buffer;
-  hb.size = VK_WHOLE_SIZE;
-  vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb, 0,
+  vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0,
                        nullptr);
   const auto t1 = std::chrono::steady_clock::now();
   const bool ok = d.submit_and_wait();
@@ -854,6 +892,10 @@ bool VulkanRenderer::render(const Guest& g, const Frame& frame, SceneCache& cach
   height = int(d.opts.height);
   rgba.resize(size_t(width) * height);
   std::memcpy(rgba.data(), d.readback.mapped, rgba.size() * 4);
+  if (gs_depth) {
+    gs_depth->assign(rgba.size(), 0);
+    if (d.gs_depth) std::memcpy(gs_depth->data(), d.gs_depth_readback.mapped, rgba.size() * 4);
+  }
 
   // Free what has not been drawn for a while (the GPU is idle here).
   if (d.frame > kKeepFrames) {

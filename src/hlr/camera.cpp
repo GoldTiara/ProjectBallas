@@ -9,7 +9,7 @@ bool read_camera(const Guest& g, uint32_t camera, CameraInfo& out, std::string& 
   namespace sa = game::sa;
   namespace off = sa::off;
   if (!camera) camera = g.u32(sa::var::kSceneCamera);
-  if (!g.valid(camera, off::kCameraFog + 4) || (g.u32(camera) & 0xFF) != 4) { error = "no camera"; return false; }
+  if (!g.valid(camera, off::kCameraZShift + 4) || (g.u32(camera) & 0xFF) != 4) { error = "no camera"; return false; }
   const uint32_t frame = g.u32(camera + off::kCameraFrame);
   if (!g.valid(frame, off::kFrameLTM + 64)) { error = "camera has no frame"; return false; }
   out = {};
@@ -24,6 +24,8 @@ bool read_camera(const Guest& g, uint32_t camera, CameraInfo& out, std::string& 
   out.near_plane = g.f32(camera + off::kCameraNear);
   out.far_plane = g.f32(camera + off::kCameraFar);
   out.fog_plane = g.f32(camera + off::kCameraFog);
+  out.z_scale = g.f32(camera + off::kCameraZScale);
+  out.z_shift = g.f32(camera + off::kCameraZShift);
   out.perspective = g.u32(camera + off::kCameraProjection) != 2;
   return true;
 }

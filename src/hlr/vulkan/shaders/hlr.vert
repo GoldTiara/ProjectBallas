@@ -11,6 +11,7 @@ layout(push_constant) uniform Params {
   mat4 mvp;
   vec4 material;  // material colour
   vec4 flags;     // x: vertex colours present, y: texture present, z: alpha reference
+  vec4 depth;     // x, y: the GS depth of view distance w is x / w + y
 } p;
 
 layout(location = 0) out vec2 out_uv;
