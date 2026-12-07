@@ -15,8 +15,16 @@ namespace ballas::gs {
 
 class VulkanBackend final : public Backend {
  public:
+  struct Options {
+    // Resolution as a multiple of the PS2's (1 to 4): frames are drawn with
+    // this many samples per pixel along each axis and shown at that size.
+    unsigned scale = 1;
+    // Anti-aliasing: 2 draws twice as many samples again along each axis and
+    // averages them down to `scale` (1 = off).
+    unsigned aa = 1;
+  };
   // Returns nullptr (and fills *error) when no suitable Vulkan device exists.
-  static std::unique_ptr<VulkanBackend> create(std::string* error);
+  static std::unique_ptr<VulkanBackend> create(const Options& options, std::string* error);
   ~VulkanBackend() override;
 
   void draw(const DrawState& state, const DrawPrim& prim) override;
@@ -25,8 +33,10 @@ class VulkanBackend final : public Backend {
   void copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg) override;
   void load_clut(uint64_t tex0, uint64_t texclut) override;
   void sync(Memory& mem) override;
-  bool sync_late(Memory& mem) override;
-  const uint32_t* shadow16() const override;
+  bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba, int& width,
+               int& height) override;
+  // The displayed image's size as a multiple of the PS2's.
+  int scale() const;
 
   // Replaces local memory with `mem` (for tests and state loads).
   void load_memory(const Memory& mem);

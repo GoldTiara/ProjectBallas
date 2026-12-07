@@ -82,7 +82,7 @@ void dump_state(int) {
 constexpr const char* kUsage =
     "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
-    "              [--gs vulkan|software] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n";
 
@@ -128,6 +128,8 @@ int main(int argc, char** argv) {
   // they are never saved.
   std::vector<std::pair<std::string, bool>> fix_overrides;
   std::string renderer_override;
+  int scale_override = 0;
+  int aa_override = -1;
 
   std::string iso;
   bool trace = false, trace_sif = false;
@@ -150,6 +152,9 @@ int main(int argc, char** argv) {
     else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
     else if (a == "--gs" && i + 1 < argc) renderer_override = argv[++i];
+    else if (a == "--scale" && i + 1 < argc) scale_override = std::clamp(std::atoi(argv[++i]), 1, 4);
+    else if (a == "--aa") aa_override = 1;
+    else if (a == "--no-aa") aa_override = 0;
     else if (a == "--no-launcher") no_launcher = true;
     else if (a == "--config" && i + 1 < argc) ++i;  // read above
     else if (a == "--fix" && i + 1 < argc) {
@@ -183,6 +188,8 @@ int main(int argc, char** argv) {
   auto apply_overrides = [&] {
     for (const auto& [id, on] : fix_overrides) settings.set_fix(id, on);
     if (!renderer_override.empty()) settings.renderer = renderer_override;
+    if (scale_override) settings.scale = scale_override;
+    if (aa_override >= 0) settings.anti_aliasing = aa_override != 0;
   };
   if (iso.empty() && !headless && !no_launcher && !want_list_fixes && !want_list_mods) {
     launcher::Model model;
@@ -382,7 +389,10 @@ int main(int argc, char** argv) {
   std::unique_ptr<gs::VulkanBackend> gs_gpu;
   if (settings.renderer == "vulkan") {
     std::string gerr;
-    gs_gpu = gs::VulkanBackend::create(&gerr);
+    gs::VulkanBackend::Options gopts;
+    gopts.scale = unsigned(settings.scale);
+    gopts.aa = settings.anti_aliasing ? 2 : 1;
+    gs_gpu = gs::VulkanBackend::create(gopts, &gerr);
     if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());
     else std::fprintf(stderr, "[ballas] GPU renderer unavailable (%s): using the software renderer\n", gerr.c_str());
   }

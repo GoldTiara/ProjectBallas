@@ -79,10 +79,11 @@ class Gs {
   bool take_signal();
   uint64_t siglblid() const { return siglblid_; }
 
-  // Converts the displayed frame (read circuit selected by PMODE) to RGBA8.
-  // Returns false when nothing is enabled. With `late`, a GPU backend need not
-  // finish its work first: the frame may be the one displayed at the previous
-  // late call.
+  // Converts the displayed frame (read circuit selected by PMODE) to RGBA8,
+  // at the backend's resolution (it may be a multiple of the PS2's). Returns
+  // false when nothing is enabled. With `late`, a GPU backend need not finish
+  // its work first: the frame may be the one displayed at the previous late
+  // call.
   bool read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool late = false);
   // Shows 16-bit frames in the full colour they were drawn with, where the
   // backend keeps it (on by default), instead of the PS2's 16-bit output.
@@ -174,11 +175,6 @@ class Gs {
   uint16_t clut_[512] = {};  // CLUT buffer: CT32 entries split in two halves
 
   uint64_t priv_[128] = {};
-  // Display registers as they were at the last late read_display.
-  struct DisplayRegs {
-    uint64_t pmode = 0, dispfb[2] = {}, display[2] = {};
-  };
-  DisplayRegs late_regs_;
   DisplayRegs display_regs() const;
   bool decode_display(const DisplayRegs& r, std::vector<uint32_t>& rgba, int& width, int& height);
   uint64_t siglblid_ = 0;

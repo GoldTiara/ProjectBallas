@@ -20,7 +20,7 @@ struct DrawState {
   uint64_t texa = 0, fogcol = 0, colclamp = 0, pabe = 0;
   uint64_t tex1 = 0, miptbp1 = 0, miptbp2 = 0, dimx = 0;
   uint32_t flags = 0;  // DrawFlags
-  uint32_t pad = 0;
+  uint32_t clut_slot = 0;  // for a backend's own use: which of its CLUT copies the primitive reads
 
   bool operator==(const DrawState&) const = default;
 };
@@ -63,6 +63,37 @@ static_assert(sizeof(DrawVertex) == 48);
 static_assert(sizeof(DrawPrim) == 192);
 static_assert(sizeof(DrawState) == 136);
 
+// The display registers that pick what is shown.
+struct DisplayRegs {
+  uint64_t pmode = 0, dispfb[2] = {}, display[2] = {};
+};
+
+// The frame buffer rectangle a display shows.
+struct DisplayFrame {
+  uint32_t fbp = 0, fbw = 0, psm = 0, dbx = 0, dby = 0;
+  int width = 0, height = 0;
+};
+
+// The rectangle shown by the first enabled read circuit; false when none is
+// enabled or the size is out of range.
+inline bool display_frame(const DisplayRegs& r, DisplayFrame& f) {
+  int circuit;
+  if (r.pmode & 1) circuit = 0;
+  else if (r.pmode & 2) circuit = 1;
+  else return false;
+  const uint64_t dispfb = r.dispfb[circuit], display = r.display[circuit];
+  auto field = [](uint64_t v, int lo, int n) { return uint32_t((v >> lo) & ((1ull << n) - 1)); };
+  f.fbp = field(dispfb, 0, 9) * 32;
+  f.fbw = field(dispfb, 9, 6);
+  f.psm = field(dispfb, 15, 5);
+  f.dbx = field(dispfb, 32, 11);
+  f.dby = field(dispfb, 43, 11);
+  const uint32_t magh = field(display, 23, 4) + 1, magv = field(display, 27, 2) + 1;
+  f.width = int((field(display, 32, 12) + 1) / magh);
+  f.height = int((field(display, 44, 11) + 1) / magv);
+  return f.width > 0 && f.height > 0 && f.width <= 2048 && f.height <= 2048;
+}
+
 class Backend {
  public:
   virtual ~Backend() = default;
@@ -77,29 +108,13 @@ class Backend {
   virtual void load_clut(uint64_t tex0, uint64_t texclut) = 0;
   // Finishes all work and copies local memory into `mem`.
   virtual void sync(Memory& mem) = 0;
-  // Like sync, but without waiting for the GPU: fills `mem` with local memory
-  // as it was at the previous call and returns false when there was none.
-  virtual bool sync_late(Memory& mem) {
-    sync(mem);
-    return true;
-  }
-  // Full-colour shadow of 16-bit frame buffers, as of the memory the last
-  // sync or sync_late filled: one word per 16-bit pixel, indexed by its byte
-  // address / 2, holding the colour before it was cut to 5 bits per channel
-  // (R in the low byte, bit 31 set when valid). Null when not kept.
-  virtual const uint32_t* shadow16() const { return nullptr; }
+  // Builds the displayed image of `regs` at the backend's own resolution
+  // (full_colour: from its full-colour, high-resolution shadow where valid).
+  // With `late`, starts building it and returns instead the image the
+  // previous late call started, without waiting for the GPU (false when
+  // there was none). Returns false when there is nothing to show.
+  virtual bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba,
+                       int& width, int& height) = 0;
 };
-
-// Full-colour value of a 16-bit pixel `v` from its shadow word `s`, or of v
-// itself when the shadow no longer matches (the memory was written since).
-inline uint32_t shadow_colour(uint32_t s, uint32_t v) {
-  const uint32_t r = (v & 31) << 3, g = ((v >> 5) & 31) << 3, b = ((v >> 10) & 31) << 3;
-  if (s >> 31) {
-    // Dithering moves a channel by at most one 5-bit step.
-    auto near = [](uint32_t full, uint32_t five) { return uint32_t(int(full >> 3) - int(five >> 3) + 1) <= 2; };
-    if (near(s & 0xFF, r) && near((s >> 8) & 0xFF, g) && near((s >> 16) & 0xFF, b)) return s & 0xFFFFFF;
-  }
-  return r | (g << 8) | (b << 16);
-}
 
 }  // namespace ballas::gs

@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,9 @@ const uint32_t kCopySpv[] =
 const uint32_t kClutSpv[] =
 #include "gs_clut.spv.inc"
     ;
+const uint32_t kDisplaySpv[] =
+#include "gs_display.spv.inc"
+    ;
 
 constexpr uint32_t bits(uint64_t v, int lo, int n) { return uint32_t((v >> lo) & ((1ull << n) - 1)); }
 
@@ -31,16 +35,18 @@ constexpr uint32_t kMaxRunPrims = 4096;           // matches kMaxPrims in gs_dra
 constexpr size_t kFlushPrims = 1u << 17;          // flush early past this many primitives
 constexpr size_t kFlushWords = 16u << 20;         // ... or this many upload words
 constexpr VkDeviceSize kVramSize = Memory::kSize;
-constexpr VkDeviceSize kShadowSize = 2 * kVramSize;  // a word per 16-bit pixel
-constexpr VkDeviceSize kReadbackSize = kVramSize + kShadowSize;
+constexpr VkDeviceSize kStampSize = 2 * kVramSize;  // a word per slot (byte address / 2)
+constexpr uint32_t kBindings = 11;
+constexpr uint32_t kClutSlots = 4096;  // CLUT copies (a batch flushes before it wraps)
 
 // Push constants of each pipeline (see the shaders).
-struct DrawParams { int32_t origin_x, origin_y; uint32_t first, count; };
+struct DrawParams { int32_t origin_x, origin_y; uint32_t first, count, scale, tile, zused, per; };
+struct DisplayParams { uint32_t fbp, fbw, psm, dbx, dby, width, height, scale, out_w, out_h, k, full; };
 struct UploadParams { uint32_t dbp, dbw, dpsm, dsax, dsay, rrw, first, count, offset; };
 struct CopyParams {
   uint32_t sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, pass;
 };
-struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut; };
+struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut, from, to; };
 
 struct Cmd {
   enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot } kind;
@@ -49,6 +55,43 @@ struct Cmd {
   UploadParams upload{};
   CopyParams copy{};
   ClutParams clut{};
+  DisplayParams display{};
+  uint32_t lo = 0, hi = 0;  // kSnapshot: blocks whose shadow is copied
+};
+
+// A few block ranges: the buffers a run draws into, or the textures it reads.
+// One range spanning them all would also cover what lies between (such as
+// a frame buffer between two textures) and end runs for nothing.
+struct RangeSet {
+  static constexpr size_t kMax = 16;  // past this, the two closest ranges merge
+  std::vector<BlockRange> ranges;
+
+  void clear() { ranges.clear(); }
+  bool overlaps(const BlockRange& o) const {
+    for (const BlockRange& r : ranges)
+      if (r.overlaps(o)) return true;
+    return false;
+  }
+  void add(BlockRange o) {
+    if (o.empty()) return;
+    for (size_t i = 0; i < ranges.size();) {
+      if (ranges[i].lo <= o.hi && o.lo <= ranges[i].hi) {
+        o.add(ranges[i]);
+        ranges[i] = ranges.back();
+        ranges.pop_back();
+      } else {
+        ++i;
+      }
+    }
+    ranges.push_back(o);
+    if (ranges.size() <= kMax) return;
+    std::sort(ranges.begin(), ranges.end(), [](const BlockRange& a, const BlockRange& b) { return a.lo < b.lo; });
+    size_t best = 0;
+    for (size_t i = 1; i + 1 < ranges.size(); ++i)
+      if (ranges[i + 1].lo - ranges[i].hi < ranges[best + 1].lo - ranges[best].hi) best = i;
+    ranges[best].add(ranges[best + 1]);
+    ranges.erase(ranges.begin() + std::ptrdiff_t(best) + 1);
+  }
 };
 
 }  // namespace
@@ -67,10 +110,14 @@ struct VulkanBackend::Impl {
     VkDeviceSize size = 0;
     void* ptr = nullptr;
   };
-  // Bindings: 0 vram, 1 prims, 2 states, 3 upload data, 4 clut, 5 temp,
-  // 6 full-colour shadow of 16-bit frame buffers (see Backend::shadow16).
-  Buffer vram, clut, temp, shadow;
-  std::vector<uint32_t> shadow_cpu = std::vector<uint32_t>(kShadowSize / 4);
+  // Bindings: 0 vram, 1 prims, 2 states, 3 upload data, 4 clut, 5 temp
+  // (also the memory snapshot), 6 stamps and 7 sub-samples of the
+  // high-resolution shadow (gs_hires.glsl), 8 and 9 their snapshot, 10 the
+  // displayed image.
+  Buffer vram, clut, temp, stamps, hires, stamps_snap, hires_snap, disp;
+  uint32_t scale = 1;  // sub-samples per pixel along each axis
+  uint32_t aa = 1;     // of which this many per output pixel along each axis
+  VkDeviceSize hires_size() const { return kStampSize * scale * scale; }
 
   // Submissions alternate between slots, so the CPU records the next batch
   // while the GPU runs the last one. Each slot owns the inputs its batch reads.
@@ -78,11 +125,18 @@ struct VulkanBackend::Impl {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    Buffer prims, states, data, readback;
+    Buffer prims, states, data, readback, shown;
     bool busy = false;
-    bool readback_pending = false;  // holds a copy sync_late has yet to return
+    bool display_pending = false;  // `shown` holds an image a late display has yet to return
+    int shown_w = 0, shown_h = 0;
   };
   static constexpr int kSlots = 2;
+  // BALLAS_GS_TIMING=1: GPU time of every batch (two timestamps per slot),
+  // printed about once a second of host time.
+  VkQueryPool timing = VK_NULL_HANDLE;
+  double ns_per_tick = 1.0, gpu_ns = 0;
+  uint64_t batches = 0, timed_runs = 0, timed_prims = 0, timed_groups = 0;
+  std::chrono::steady_clock::time_point timing_since = std::chrono::steady_clock::now();
   Slot slots[kSlots];
   int cur = 0;
   VkCommandBuffer cmd = VK_NULL_HANDLE;  // the one being recorded
@@ -91,7 +145,7 @@ struct VulkanBackend::Impl {
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline draw_pipe = VK_NULL_HANDLE, upload_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE,
-             clut_pipe = VK_NULL_HANDLE;
+             clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE;
 
   // Work recorded since the last flush.
   std::vector<DrawPrim> prims;
@@ -102,9 +156,12 @@ struct VulkanBackend::Impl {
   // The open draw run.
   bool run_open = false;
   uint32_t run_frame = 0, run_zbuf = 0;
+  bool run_zused = false;
+  uint32_t clut_slot = 0;   // CLUT copy that primitives recorded now read
+  uint32_t clut_loads = 0;  // loads recorded since the last flush
   int32_t run_minx = 0, run_miny = 0, run_maxx = 0, run_maxy = 0;
   uint32_t run_first = 0;
-  BlockRange run_target, run_textures;
+  RangeSet run_targets, run_textures;
 
   ~Impl() { destroy(); }
 
@@ -139,6 +196,15 @@ struct VulkanBackend::Impl {
     if (b.buf) vkDestroyBuffer(device, b.buf, nullptr);
     if (b.mem) vkFreeMemory(device, b.mem, nullptr);
     b = Buffer{};
+  }
+
+  // Host-visible buffer the GPU copies results into (cached where possible).
+  bool make_readback(Buffer& b, VkDeviceSize size) {
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    return make_buffer(b, size, usage,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ||
+           make_buffer(b, size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   }
 
   // Host-visible input buffer of at least `size` bytes.
@@ -183,7 +249,7 @@ struct VulkanBackend::Impl {
     return p;
   }
 
-  bool init(std::string* error) {
+  bool init(const VulkanBackend::Options& opts, std::string* error) {
     auto fail = [error](const char* what) {
       if (error) *error = what;
       return false;
@@ -260,9 +326,19 @@ struct VulkanBackend::Impl {
       vkCreateFence(device, &fci, nullptr, &s.fence);
     }
 
+    if (std::getenv("BALLAS_GS_TIMING")) {
+      VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+      qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qpci.queryCount = 2 * kSlots;
+      vkCreateQueryPool(device, &qpci, nullptr, &timing);
+      ns_per_tick = props.limits.timestampPeriod;
+    }
+
     // Descriptors and pipelines.
-    VkDescriptorSetLayoutBinding binds[7];
-    for (uint32_t i = 0; i < 7; ++i) {
+    scale = std::clamp(opts.scale, 1u, 4u) * std::clamp(opts.aa, 1u, 2u);
+    aa = std::clamp(opts.aa, 1u, 2u);
+    VkDescriptorSetLayoutBinding binds[kBindings];
+    for (uint32_t i = 0; i < kBindings; ++i) {
       binds[i] = {};
       binds[i].binding = i;
       binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -270,10 +346,10 @@ struct VulkanBackend::Impl {
       binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 7;
+    dslci.bindingCount = kBindings;
     dslci.pBindings = binds;
     vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout);
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7 * kSlots};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kBindings * kSlots};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = kSlots;
     dpci.poolSizeCount = 1;
@@ -298,29 +374,34 @@ struct VulkanBackend::Impl {
     upload_pipe = make_pipeline(kUploadSpv, sizeof kUploadSpv);
     copy_pipe = make_pipeline(kCopySpv, sizeof kCopySpv);
     clut_pipe = make_pipeline(kClutSpv, sizeof kClutSpv);
-    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe) return fail("compute pipeline creation failed");
+    display_pipe = make_pipeline(kDisplaySpv, sizeof kDisplaySpv);
+    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe || !display_pipe)
+      return fail("compute pipeline creation failed");
 
     // Memory.
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (!make_buffer(vram, kVramSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
         !make_buffer(temp, kVramSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !make_buffer(shadow, kShadowSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !make_buffer(clut, 512 * 4, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        !make_buffer(stamps, kStampSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !make_buffer(hires, hires_size(), storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !make_buffer(stamps_snap, kStampSize, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !make_buffer(hires_snap, hires_size(), storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !make_buffer(disp, 4, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !make_buffer(clut, kClutSlots * 512 * 4, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
       return fail("out of GPU memory");
     for (Slot& s : slots) {
-      if (!make_buffer(s.readback, kReadbackSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
-          !make_buffer(s.readback, kReadbackSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        return fail("out of host-visible memory");
+      if (!make_readback(s.readback, kVramSize)) return fail("out of host-visible memory");
     }
     for (Slot& s : slots) {
       bind(s.set, 0, vram);
       bind(s.set, 4, clut);
       bind(s.set, 5, temp);
-      bind(s.set, 6, shadow);
+      bind(s.set, 6, stamps);
+      bind(s.set, 7, hires);
+      bind(s.set, 8, stamps_snap);
+      bind(s.set, 9, hires_snap);
+      bind(s.set, 10, disp);
       if (!ensure_input(s, s.prims, sizeof(DrawPrim), 1) || !ensure_input(s, s.states, sizeof(DrawState), 2) ||
           !ensure_input(s, s.data, 4, 3))
         return fail("out of host-visible memory");
@@ -331,7 +412,7 @@ struct VulkanBackend::Impl {
     begin();
     vkCmdFillBuffer(cmd, vram.buf, 0, VK_WHOLE_SIZE, 0);
     vkCmdFillBuffer(cmd, clut.buf, 0, VK_WHOLE_SIZE, 0);
-    vkCmdFillBuffer(cmd, shadow.buf, 0, VK_WHOLE_SIZE, 0);
+    vkCmdFillBuffer(cmd, stamps.buf, 0, VK_WHOLE_SIZE, 0);
     submit(true);
     return true;
   }
@@ -339,17 +420,18 @@ struct VulkanBackend::Impl {
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
-      for (Buffer* b : {&vram, &clut, &temp, &shadow}) free_buffer(*b);
+      for (Buffer* b : {&vram, &clut, &temp, &stamps, &hires, &stamps_snap, &hires_snap, &disp}) free_buffer(*b);
       for (Slot& s : slots) {
-        for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback}) free_buffer(*b);
+        for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback, &s.shown}) free_buffer(*b);
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
-      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe})
+      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe})
         if (p) vkDestroyPipeline(device, p, nullptr);
       if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
       if (set_layout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       if (pool) vkDestroyCommandPool(device, pool, nullptr);
+      if (timing) vkDestroyQueryPool(device, timing, nullptr);
       vkDestroyDevice(device, nullptr);
       device = VK_NULL_HANDLE;
     }
@@ -362,6 +444,23 @@ struct VulkanBackend::Impl {
     vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(device, 1, &s.fence);
     s.busy = false;
+    if (timing) {
+      uint64_t t[2] = {};
+      const uint32_t first = uint32_t(&s - slots) * 2;
+      if (vkGetQueryPoolResults(device, timing, first, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        gpu_ns += double(t[1] - t[0]) * ns_per_tick;
+      ++batches;
+      const auto now = std::chrono::steady_clock::now();
+      const double host_s = std::chrono::duration<double>(now - timing_since).count();
+      if (host_s >= 1.0) {
+        std::fprintf(stderr, "[gs] GPU busy %.0f ms per s of host time, %llu batches, %llu runs, %llu prims, %llu groups\n",
+                     gpu_ns / 1e6 / host_s, (unsigned long long)batches, (unsigned long long)timed_runs,
+                     (unsigned long long)timed_prims, (unsigned long long)timed_groups);
+        gpu_ns = 0;
+        batches = timed_runs = timed_prims = timed_groups = 0;
+        timing_since = now;
+      }
+    }
   }
 
   // Waits for the current slot's last batch, so its inputs can be rewritten.
@@ -377,12 +476,18 @@ struct VulkanBackend::Impl {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
+    if (timing) {
+      const uint32_t first = uint32_t(cur) * 2;
+      vkCmdResetQueryPool(cmd, timing, first, 2);
+      vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing, first);
+    }
   }
 
   // Submits the current slot and moves to the next. Batches run in submission
   // order: each ends with a barrier that orders it before the next one.
   void submit(bool wait_done) {
     Slot& s = slots[cur];
+    if (timing) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing, uint32_t(cur) * 2 + 1);
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -418,9 +523,23 @@ struct VulkanBackend::Impl {
     if (!run_open) return;
     run_open = false;
     Cmd c{Cmd::kDraw};
-    c.draw = {run_minx, run_miny, run_first, uint32_t(prims.size()) - run_first};
-    c.groups_x = uint32_t(run_maxx - run_minx) / 16 + 1;
-    c.groups_y = uint32_t(run_maxy - run_miny) / 16 + 1;
+    // Above scale 1, sub-samples of the pixel up and left of a primitive's
+    // first one can be inside it.
+    const int32_t grow = scale > 1 ? 1 : 0;
+    const int32_t ox = run_minx - grow, oy = run_miny - grow;
+    // At scale 1 a 32-bit frame is its own shadow; 16-bit frames keep their
+    // full colour in it.
+    const uint32_t fpsm = bits(run_frame, 24, 6);
+    const bool shadow = scale > 1 || fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
+    const uint32_t per = shadow ? scale * scale + 1 : 1;
+    // Tiles of at most 5 x 5 pixels: every workgroup walks the run's
+    // primitives that touch its tile, and small tiles skip the most of them.
+    // Measured on the game, larger tiles cost up to 2.5x as much GPU time.
+    uint32_t t = 1;
+    while ((t + 1) * (t + 1) * per <= 256 && t < 5) ++t;
+    c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, scale, t, run_zused ? 1u : 0u, per};
+    c.groups_x = uint32_t(run_maxx - ox) / t + 1;
+    c.groups_y = uint32_t(run_maxy - oy) / t + 1;
     cmds.push_back(c);
   }
 
@@ -428,10 +547,11 @@ struct VulkanBackend::Impl {
     DrawState s = state;
     const uint32_t frame = uint32_t(s.frame), zbuf = uint32_t(s.zbuf);
     const uint32_t fbw = bits(s.frame, 16, 6);
-    BlockRange target = buffer_blocks(bits(s.frame, 0, 9) * 32, fbw, bits(s.frame, 24, 6), 0, uint32_t(p.maxy) + 1);
+    const BlockRange fb = buffer_blocks(bits(s.frame, 0, 9) * 32, fbw, bits(s.frame, 24, 6), 0, uint32_t(p.maxy) + 1);
     const bool ztest_or_write = bits(s.test, 16, 1) || !bits(s.zbuf, 32, 1);
+    BlockRange zb;
     if (ztest_or_write)
-      target.add(buffer_blocks(bits(s.zbuf, 0, 9) * 32, fbw, bits(s.zbuf, 24, 4) | 0x30, 0, uint32_t(p.maxy) + 1));
+      zb = buffer_blocks(bits(s.zbuf, 0, 9) * 32, fbw, bits(s.zbuf, 24, 4) | 0x30, 0, uint32_t(p.maxy) + 1);
     BlockRange tex;
     if (s.flags & kFlagTme) {
       const uint32_t psm = bits(s.tex0, 20, 6);
@@ -441,19 +561,22 @@ struct VulkanBackend::Impl {
 
     // A primitive that samples its own target reads a snapshot taken just
     // before it. The run rule below gives it a run of its own.
-    if (target.overlaps(tex)) {
+    if (fb.overlaps(tex) || zb.overlaps(tex)) {
       close_run();
-      cmds.push_back(Cmd{Cmd::kSnapshot});
+      Cmd c{Cmd::kSnapshot};
+      c.lo = std::min<uint32_t>(tex.lo, kVramSize / 256);
+      c.hi = std::min<uint32_t>(tex.hi, kVramSize / 256);
+      cmds.push_back(c);
       s.flags |= kFlagSnapshot;
     }
 
     if (run_open) {
-      BlockRange all_targets = run_target;
-      all_targets.add(target);
-      BlockRange all_textures = run_textures;
-      all_textures.add(tex);
+      // Primitives of a run are drawn in parallel tiles, so none may read
+      // what another one writes.
       const uint32_t count = uint32_t(prims.size()) - run_first;
-      if (frame != run_frame || zbuf != run_zbuf || count >= kMaxRunPrims || all_targets.overlaps(all_textures))
+      const bool snap = s.flags & kFlagSnapshot;
+      if (frame != run_frame || zbuf != run_zbuf || count >= kMaxRunPrims || (!snap && run_targets.overlaps(tex)) ||
+          run_textures.overlaps(fb) || run_textures.overlaps(zb))
         close_run();
     }
     if (!run_open) {
@@ -462,23 +585,35 @@ struct VulkanBackend::Impl {
       run_zbuf = zbuf;
       run_first = uint32_t(prims.size());
       run_minx = p.minx; run_miny = p.miny; run_maxx = p.maxx; run_maxy = p.maxy;
-      run_target = {};
-      run_textures = {};
+      run_targets.clear();
+      run_textures.clear();
+      run_zused = false;
     }
-    run_target.add(target);
-    run_textures.add(tex);
+    run_zused = run_zused || ztest_or_write;
+    run_targets.add(fb);
+    run_targets.add(zb);
+    // A primitive that reads a snapshot reads nothing the run writes.
+    if (!(s.flags & kFlagSnapshot)) run_textures.add(tex);
     run_minx = std::min(run_minx, p.minx);
     run_miny = std::min(run_miny, p.miny);
     run_maxx = std::max(run_maxx, p.maxx);
     run_maxy = std::max(run_maxy, p.maxy);
 
+    s.clut_slot = clut_slot;
     if (states.empty() || !(states.back() == s)) states.push_back(s);
     p.state = uint32_t(states.size() - 1);
     prims.push_back(p);
   }
 
+  // Transfers and CLUT loads are recorded ahead of the open run when they
+  // touch nothing it draws or reads: they then run before it, and the run
+  // stays open. Splitting runs at every texture upload and palette change
+  // left most runs a few primitives long.
   void upload(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint32_t first, const std::vector<uint32_t>& px) {
-    close_run();
+    const BlockRange dst = buffer_blocks(bits(bitbltbuf, 32, 14), bits(bitbltbuf, 48, 6), bits(bitbltbuf, 56, 6),
+                                         bits(trxpos, 32, 11) + bits(trxreg, 0, 12),
+                                         bits(trxpos, 48, 11) + bits(trxreg, 32, 12));
+    if (run_targets.overlaps(dst) || run_textures.overlaps(dst)) close_run();
     Cmd c{Cmd::kUpload};
     c.upload.dbp = bits(bitbltbuf, 32, 14);
     c.upload.dbw = bits(bitbltbuf, 48, 6);
@@ -508,45 +643,92 @@ struct VulkanBackend::Impl {
   }
 
   void load_clut(uint64_t tex0, uint64_t texclut) {
-    close_run();
+    // The palette: a CSM1 one fits in a page; CSM2 reads a row of a buffer.
+    const uint32_t cbp = bits(tex0, 37, 14);
+    const BlockRange src = bits(tex0, 55, 1) ? buffer_blocks(cbp, bits(texclut, 0, 6), kPsmCt16, 0,
+                                                             bits(texclut, 12, 10) + 1)
+                                             : BlockRange{cbp, cbp + 32};
+    if (run_targets.overlaps(src)) close_run();
     Cmd c{Cmd::kClut};
-    c.clut = {uint32_t(tex0), uint32_t(tex0 >> 32), uint32_t(texclut)};
+    const uint32_t to = (clut_slot + 1) % kClutSlots;
+    c.clut = {uint32_t(tex0), uint32_t(tex0 >> 32), uint32_t(texclut), clut_slot, to};
+    clut_slot = to;
+    ++clut_loads;
     cmds.push_back(c);
   }
 
-  bool needs_early_flush() const { return prims.size() >= kFlushPrims || data.size() >= kFlushWords; }
+  bool needs_early_flush() const {
+    return prims.size() >= kFlushPrims || data.size() >= kFlushWords || clut_loads >= kClutSlots - 1;
+  }
 
   // ---- execution -----------------------------------------------------------
 
-  void take_readback(const Slot& s, Memory& mem) {
-    std::memcpy(mem.data(), s.readback.ptr, kVramSize);
-    std::memcpy(shadow_cpu.data(), static_cast<const uint8_t*>(s.readback.ptr) + kVramSize, kShadowSize);
+  // Image the display shader is to build at the end of the next flush.
+  struct DisplayRequest {
+    DisplayParams params{};
+    bool on = false;
+  };
+
+  // Records building the image of `f` and copying it to the current slot.
+  // The slot must be idle. Returns false when out of memory.
+  bool record_display(Slot& s, const DisplayFrame& f, bool full, DisplayRequest& req) {
+    const uint32_t out_scale = scale / aa;
+    req.params = {f.fbp, f.fbw, f.psm, f.dbx, f.dby, uint32_t(f.width), uint32_t(f.height), scale,
+                  uint32_t(f.width) * out_scale, uint32_t(f.height) * out_scale, aa, full ? 1u : 0u};
+    const VkDeviceSize bytes = VkDeviceSize(req.params.out_w) * req.params.out_h * 4;
+    if (disp.size < bytes) {
+      // The display buffer is bound in every slot's set: grow it when idle.
+      for (Slot& o : slots) wait(o);
+      free_buffer(disp);
+      if (!make_buffer(disp, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return false;
+      for (Slot& o : slots) bind(o.set, 10, disp);
+    }
+    if (s.shown.size < bytes) {
+      free_buffer(s.shown);
+      if (!make_readback(s.shown, bytes)) return false;
+    }
+    req.on = true;
+    return true;
   }
 
-  // Runs everything recorded; with `mem`, also copies local memory into it.
-  // With `late`, the copy is only started, and `mem` gets the one the last
-  // late flush started instead. Returns whether `mem` was filled.
-  bool flush(Memory* mem, bool late = false) {
+  static void take_display(const Slot& s, std::vector<uint32_t>& rgba, int& width, int& height) {
+    width = s.shown_w;
+    height = s.shown_h;
+    rgba.resize(size_t(width) * size_t(height));
+    std::memcpy(rgba.data(), s.shown.ptr, rgba.size() * 4);
+  }
+
+  // Runs everything recorded. With `mem`, also copies local memory into it.
+  // With `frame`, also builds the displayed image of it: with `late` it is
+  // only started, and `rgba` gets the image the last late flush started
+  // instead (returns whether there was one); otherwise `rgba` gets this one.
+  bool flush(Memory* mem, const DisplayFrame* frame = nullptr, bool full = true, bool late = false,
+             std::vector<uint32_t>* rgba = nullptr, int* width = nullptr, int* height = nullptr) {
     close_run();
-    bool filled = false;
+    bool shown = false;
     if (late) {
       for (Slot& s : slots) {
-        if (!s.readback_pending) continue;
+        if (!s.display_pending) continue;
         wait(s);
-        take_readback(s, *mem);
-        s.readback_pending = false;
-        filled = true;
+        take_display(s, *rgba, *width, *height);
+        s.display_pending = false;
+        shown = true;
       }
     }
-    if (cmds.empty() && !mem) return filled;
+    if (cmds.empty() && !mem && !frame) return shown;
     Slot& s = acquire();
     if (!ensure_input(s, s.prims, std::max<size_t>(1, prims.size()) * sizeof(DrawPrim), 1) ||
         !ensure_input(s, s.states, std::max<size_t>(1, states.size()) * sizeof(DrawState), 2) ||
         !ensure_input(s, s.data, std::max<size_t>(1, data.size()) * 4, 3)) {
       std::fprintf(stderr, "[gs] out of host-visible memory, dropping %zu commands\n", cmds.size());
       cmds.clear();
-      return filled;
+      return shown;
     }
+    DisplayRequest req;
+    if (frame && !record_display(s, *frame, full, req))
+      std::fprintf(stderr, "[gs] out of memory for a %dx%d display image\n", frame->width, frame->height);
     if (!prims.empty()) std::memcpy(s.prims.ptr, prims.data(), prims.size() * sizeof(DrawPrim));
     if (!states.empty()) std::memcpy(s.states.ptr, states.data(), states.size() * sizeof(DrawState));
     if (!data.empty()) std::memcpy(s.data.ptr, data.data(), data.size() * 4);
@@ -560,6 +742,11 @@ struct VulkanBackend::Impl {
     for (const Cmd& c : cmds) {
       switch (c.kind) {
         case Cmd::kDraw:
+          if (timing) {
+            ++timed_runs;
+            timed_prims += c.draw.count;
+            timed_groups += uint64_t(c.groups_x) * c.groups_y;
+          }
           use(draw_pipe);
           vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c.draw, &c.draw);
           vkCmdDispatch(cmd, c.groups_x, c.groups_y, 1);
@@ -583,8 +770,18 @@ struct VulkanBackend::Impl {
         case Cmd::kSnapshot: {
           barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-          VkBufferCopy region{0, 0, kVramSize};
-          vkCmdCopyBuffer(cmd, vram.buf, temp.buf, 1, &region);
+          // Only the blocks the texture can read.
+          if (c.hi > c.lo) {
+            VkBufferCopy region{VkDeviceSize(c.lo) * 256, VkDeviceSize(c.lo) * 256, VkDeviceSize(c.hi - c.lo) * 256};
+            vkCmdCopyBuffer(cmd, vram.buf, temp.buf, 1, &region);
+            // The shadow of the blocks the texture can read: 128 slots a block.
+            const VkDeviceSize first = VkDeviceSize(c.lo) * 128, count = VkDeviceSize(c.hi - c.lo) * 128;
+            VkBufferCopy st{first * 4, first * 4, count * 4};
+            vkCmdCopyBuffer(cmd, stamps.buf, stamps_snap.buf, 1, &st);
+            const VkDeviceSize nn = VkDeviceSize(scale) * scale;
+            VkBufferCopy hr{first * nn * 4, first * nn * 4, count * nn * 4};
+            vkCmdCopyBuffer(cmd, hires.buf, hires_snap.buf, 1, &hr);
+          }
           barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
           continue;
@@ -597,38 +794,51 @@ struct VulkanBackend::Impl {
       }
       compute_barrier();
     }
+    if (req.on) {
+      use(display_pipe);
+      vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof req.params, &req.params);
+      vkCmdDispatch(cmd, (req.params.out_w + 15) / 16, (req.params.out_h + 15) / 16, 1);
+      barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT);
+      VkBufferCopy region{0, 0, VkDeviceSize(req.params.out_w) * req.params.out_h * 4};
+      vkCmdCopyBuffer(cmd, disp.buf, s.shown.buf, 1, &region);
+      s.shown_w = int(req.params.out_w);
+      s.shown_h = int(req.params.out_h);
+    }
     if (mem) {
       barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_ACCESS_TRANSFER_READ_BIT);
       VkBufferCopy region{0, 0, kVramSize};
       vkCmdCopyBuffer(cmd, vram.buf, s.readback.buf, 1, &region);
-      VkBufferCopy shadow_region{0, kVramSize, kShadowSize};
-      vkCmdCopyBuffer(cmd, shadow.buf, s.readback.buf, 1, &shadow_region);
+    }
+    if (mem || req.on)
       barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               VK_ACCESS_HOST_READ_BIT);
-    }
     end_barrier();
-    submit(mem && !late);
-    s.readback_pending = mem && late;
-    if (mem && !late) {
-      take_readback(s, *mem);
-      filled = true;
+    const bool wait_now = mem || (req.on && !late);
+    submit(wait_now);
+    s.display_pending = req.on && late;
+    if (mem) std::memcpy(mem->data(), s.readback.ptr, kVramSize);
+    if (req.on && !late) {
+      take_display(s, *rgba, *width, *height);
+      shown = true;
     }
     prims.clear();
     states.clear();
     data.clear();
     cmds.clear();
-    return filled;
+    clut_loads = 0;
+    return shown;
   }
 };
 
 VulkanBackend::VulkanBackend(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 VulkanBackend::~VulkanBackend() = default;
 
-std::unique_ptr<VulkanBackend> VulkanBackend::create(std::string* error) {
+std::unique_ptr<VulkanBackend> VulkanBackend::create(const Options& options, std::string* error) {
   auto impl = std::make_unique<Impl>();
-  if (!impl->init(error)) return nullptr;
+  if (!impl->init(options, error)) return nullptr;
   return std::unique_ptr<VulkanBackend>(new VulkanBackend(std::move(impl)));
 }
 
@@ -647,11 +857,22 @@ void VulkanBackend::copy_local(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trx
   impl_->copy_local(bitbltbuf, trxpos, trxreg);
 }
 
-void VulkanBackend::load_clut(uint64_t tex0, uint64_t texclut) { impl_->load_clut(tex0, texclut); }
+void VulkanBackend::load_clut(uint64_t tex0, uint64_t texclut) {
+  impl_->load_clut(tex0, texclut);
+  if (impl_->needs_early_flush()) impl_->flush(nullptr);
+}
 
 void VulkanBackend::sync(Memory& mem) { impl_->flush(&mem); }
-const uint32_t* VulkanBackend::shadow16() const { return impl_->shadow_cpu.data(); }
-bool VulkanBackend::sync_late(Memory& mem) { return impl_->flush(&mem, true); }
+
+bool VulkanBackend::display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba,
+                            int& width, int& height) {
+  DisplayFrame f;
+  const bool on = display_frame(regs, f);
+  // Late: the image the previous call started, even when nothing is shown now.
+  return impl_->flush(nullptr, on ? &f : nullptr, full_colour, late, &rgba, &width, &height);
+}
+
+int VulkanBackend::scale() const { return int(impl_->scale / impl_->aa); }
 
 void VulkanBackend::load_memory(const Memory& mem) {
   Impl& m = *impl_;

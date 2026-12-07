@@ -942,7 +942,7 @@ void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
 // Display
 // ---------------------------------------------------------------------------
 
-Gs::DisplayRegs Gs::display_regs() const {
+DisplayRegs Gs::display_regs() const {
   DisplayRegs r;
   r.pmode = priv_[kPmode];
   r.dispfb[0] = priv_[kDispfb1];
@@ -953,43 +953,25 @@ Gs::DisplayRegs Gs::display_regs() const {
 }
 
 bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool late) {
-  if (!late || !backend_) {
-    sync();
-    return decode_display(display_regs(), rgba, width, height);
+  if (backend_) {
+    flush_upload();
+    return backend_->display(display_regs(), full_colour_, late, rgba, width, height);
   }
-  flush_upload();
-  const DisplayRegs then = late_regs_;
-  late_regs_ = display_regs();
-  if (!backend_->sync_late(mem_)) return false;
-  return decode_display(then, rgba, width, height);
+  return decode_display(display_regs(), rgba, width, height);
 }
 
 bool Gs::decode_display(const DisplayRegs& r, std::vector<uint32_t>& rgba, int& width, int& height) {
-  int circuit;
-  if (r.pmode & 1) circuit = 0;
-  else if (r.pmode & 2) circuit = 1;
-  else return false;
-  const uint64_t dispfb = r.dispfb[circuit];
-  const uint64_t display = r.display[circuit];
-  const uint32_t fbp = bits(dispfb, 0, 9) * 32, fbw = bits(dispfb, 9, 6), psm = bits(dispfb, 15, 5);
-  const uint32_t dbx = bits(dispfb, 32, 11), dby = bits(dispfb, 43, 11);
-  const uint32_t magh = bits(display, 23, 4) + 1, magv = bits(display, 27, 2) + 1;
-  width = int((bits(display, 32, 12) + 1) / magh);
-  height = int((bits(display, 44, 11) + 1) / magv);
-  if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return false;
+  DisplayFrame f;
+  if (!display_frame(r, f)) return false;
+  width = f.width;
+  height = f.height;
   rgba.assign(size_t(width) * size_t(height), 0);
-  // A GPU backend keeps the full colour of 16-bit frames: show that instead of
-  // the 5-bit channels (the PS2's own output is that dithered 16-bit image).
-  const uint32_t* shadow = backend_ && full_colour_ ? backend_->shadow16() : nullptr;
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
-      const uint32_t v = mem_.read(psm, fbp, fbw, dbx + uint32_t(x), dby + uint32_t(y));
-      uint32_t out;
-      if (psm == kPsmCt16 || psm == kPsmCt16S)
-        out = shadow ? shadow_colour(shadow[Memory::addr16(fbp, fbw, dbx + uint32_t(x), dby + uint32_t(y), psm) >> 1], v)
-                     : ((v & 31) << 3) | (((v >> 5) & 31) << 11) | (((v >> 10) & 31) << 19);
-      else
-        out = v & 0xFFFFFF;
+      const uint32_t v = mem_.read(f.psm, f.fbp, f.fbw, f.dbx + uint32_t(x), f.dby + uint32_t(y));
+      const uint32_t out = f.psm == kPsmCt16 || f.psm == kPsmCt16S
+                               ? ((v & 31) << 3) | (((v >> 5) & 31) << 11) | (((v >> 10) & 31) << 19)
+                               : v & 0xFFFFFF;
       rgba[size_t(y) * size_t(width) + size_t(x)] = out | 0xFF000000u;
     }
   }

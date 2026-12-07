@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "config/settings.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 
@@ -42,6 +43,8 @@ void Settings::set_fix(std::string_view id, bool on) { fixes.insert_or_assign(st
 void Settings::read(const Ini& ini) {
   iso_path = ini.get_or("game", "iso", iso_path);
   renderer = ini.get_or("video", "renderer", renderer);
+  scale = std::clamp(ini.get_int("video", "scale", scale), 1, 4);
+  anti_aliasing = ini.get_bool("video", "anti_aliasing", anti_aliasing);
   window_width = ini.get_int("video", "width", window_width);
   window_height = ini.get_int("video", "height", window_height);
   fullscreen = ini.get_bool("video", "fullscreen", fullscreen);
@@ -54,6 +57,8 @@ void Settings::read(const Ini& ini) {
 void Settings::write(Ini& ini) const {
   ini.set("game", "iso", iso_path);
   ini.set("video", "renderer", renderer);
+  ini.set_int("video", "scale", scale);
+  ini.set_bool("video", "anti_aliasing", anti_aliasing);
   ini.set_int("video", "width", window_width);
   ini.set_int("video", "height", window_height);
   ini.set_bool("video", "fullscreen", fullscreen);

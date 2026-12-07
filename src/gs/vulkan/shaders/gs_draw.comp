@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Draws a run of GS primitives that share FRAME and ZBUF. One workgroup owns a
-// 16x16 tile of the frame buffer and one invocation owns a pixel, so every
-// pixel sees the primitives in GS order. A port of the software reference
-// rasterizer (Gs::draw_*, shade, sample, texel in src/gs/gs.cpp).
+// Draws a run of GS primitives that share FRAME and ZBUF. A port of the
+// software reference rasterizer (Gs::draw_*, shade, sample, texel in
+// src/gs/gs.cpp).
+//
+// One workgroup owns a tile of tile x tile pixels. Each pixel has one
+// invocation per sub-sample of the high-resolution shadow (see
+// gs_hires.glsl) and one more that draws the pixel itself into local memory
+// exactly as the GS does, so guest-visible memory does not depend on the
+// scale. Every invocation walks the run in GS order. Runs that need no
+// shadow (32-bit frames at scale 1, where the pixel is its own shadow) have
+// only the pixel's invocation.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #include "gs_common.glsl"
+#include "gs_hires.glsl"
 
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 256) in;
 
 struct Vtx {
   int x, y;
@@ -30,37 +38,32 @@ struct State {
   uint64_t frame, zbuf, test, alpha, tex0, clamp_, fba, scissor;
   uint64_t texa, fogcol, colclamp, pabe;
   uint64_t tex1, miptbp1, miptbp2, dimx;
-  uint flags, pad;
+  uint flags, clut_slot;
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer Prims { Prim prims[]; };
 layout(std430, set = 0, binding = 2) readonly buffer States { State states[]; };
-layout(std430, set = 0, binding = 4) readonly buffer Clut { uint clut[512]; };
-// Full-colour shadow of 16-bit frame buffers: a word per 16-bit pixel (byte
-// address / 2), the colour before it was cut to 5 bits, bit 31 when valid.
-layout(std430, set = 0, binding = 6) buffer Shadow { uint shadow16[]; };
-// A copy of memory taken before a draw that reads its own frame (FLAG_SNAPSHOT).
+// CLUT buffers: every load makes a new copy, so the primitives of one run
+// can use different palettes (State.clut_slot picks one).
+layout(std430, set = 0, binding = 4) readonly buffer Clut { uint clut[]; };
+// A copy of memory and of its shadow taken before a draw that reads its own
+// frame (FLAG_SNAPSHOT).
 layout(std430, set = 0, binding = 5) readonly buffer Snapshot { uint snapshot[]; };
-
-// Full-colour value of 16-bit pixel v from its shadow word sw, or v's own
-// colour when the shadow no longer matches. Keep in step with backend.h.
-uvec3 shadow_colour(uint sw, uint v) {
-  uvec3 c = uvec3((v & 31u) << 3, ((v >> 5) & 31u) << 3, ((v >> 10) & 31u) << 3);
-  if ((sw >> 31) != 0u) {
-    uvec3 f = uvec3(sw & 0xFFu, (sw >> 8) & 0xFFu, (sw >> 16) & 0xFFu);
-    ivec3 d = ivec3(f >> 3) - ivec3(c >> 3);
-    if (all(lessThanEqual(abs(d), ivec3(1)))) return f;
-  }
-  return c;
-}
+layout(std430, set = 0, binding = 8) readonly buffer StampsSnap { uint stamps_snap[]; };
+layout(std430, set = 0, binding = 9) readonly buffer HiresSnap { uint hires_snap[]; };
 
 layout(push_constant) uniform Params {
-  int origin_x, origin_y;
+  int origin_x, origin_y;  // pixel at the corner of workgroup (0, 0)
   uint first, count;
+  uint scale;              // sub-samples per pixel along each axis
+  uint tile;               // pixels per workgroup along each axis
+  uint zused;              // some primitive of the run tests or writes depth
+  uint per;                // invocations per pixel: scale * scale sub-samples + 1, or 1 without them
 } pc;
 
 const uint kMaxPrims = 4096u;
 shared uint covered[kMaxPrims / 32u];
+shared uint any_covered;
 
 const uint TYPE_POINT = 0u, TYPE_TRIANGLE = 1u, TYPE_SPRITE = 2u;
 const uint FLAG_IIP = 1u, FLAG_TME = 2u, FLAG_FGE = 4u, FLAG_ABE = 8u, FLAG_FST = 16u, FLAG_DTHE = 32u, FLAG_SNAPSHOT = 64u;
@@ -75,31 +78,51 @@ struct Frag {
 
 int clamp255(int v) { return clamp(v, 0, 255); }
 
-bool is_indexed(uint psm) {
-  return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH;
-}
-
 // The GS draws in raster order, so a primitive that samples its own frame
 // (such as an in-place downsample) reads pixels before it overwrites them.
 // Tiles here run in parallel, so such draws sample a snapshot instead.
 bool tex_snapshot = false;
+// Textures that are render targets with a valid shadow are sampled at high
+// resolution (for the sub-samples, never for local memory).
+bool tex_hires = false;
 uint r32_tex(uint a) {
   uint i = (a & kMask) >> 2;
   return tex_snapshot ? snapshot[i] : vram[i];
 }
 DEFINE_MEM_READ(tex_read, r32_tex)
+uint stamp_tex(uint i) { return tex_snapshot ? stamps_snap[i] : stamps[i]; }
 
-// Texel as A8B8G8R8, alpha already expanded.
-uint texel(State st, uint tbp, uint tbw, int u, int v) {
+// Texel as A8B8G8R8, alpha already expanded, of texel (u, v); with tex_hires,
+// its sub-sample (su, sv) when the texel has a valid shadow.
+uint texel(State st, uint tbp, uint tbw, int u, int v, int su, int sv) {
   uint psm = bits(st.tex0, 20, 6);
   uint cpsm = bits(st.tex0, 51, 4), csa = bits(st.tex0, 56, 5);
   uint ta0 = bits(st.texa, 0, 8), ta1 = bits(st.texa, 32, 8);
   bool aem = bits(st.texa, 15, 1) != 0u;
 
   uint raw = tex_read(psm, tbp, tbw, uint(u), uint(v));
+  bool full16 = false;
+  uint full = 0u;
+  if (tex_hires) {
+    uint s = slot_of(psm, tbp, tbw, uint(u), uint(v));
+    if (s != kNoSlot) {
+      uint st0 = stamp_tex(s), st1 = psm_is32(psm) ? stamp_tex(s + 1u) : 0u;
+      // Only shadows drawn as a frame: a depth shadow whose stamp happens to
+      // match memory that was since written as colour (cleared buffers hold
+      // equal values) would show depth as colour.
+      bool valid = stamp_valid(st0, st1, psm, raw, kKindColour);
+      if (valid) {
+        uint i = s * pc.scale * pc.scale + uint(sv) * pc.scale + uint(su);
+        uint h = tex_snapshot ? hires_snap[i] : hires[i];
+        if (psm_is32(psm)) raw = psm == PSMCT24 || psm == PSMZ24 ? h & 0xFFFFFFu : h;
+        else { full = h; full16 = true; }
+      }
+    }
+  }
   // Depth formats as textures hold colours like their CT counterparts.
   if (psm >= PSMZ32) psm &= ~0x30u;
   uint p16;
+  uint cb = st.clut_slot * 512u;
   if (psm == PSMCT32) return raw;
   if (psm == PSMCT24) {
     uint a = (aem && (raw & 0xFFFFFFu) == 0u) ? 0u : ta0;
@@ -111,13 +134,14 @@ uint texel(State st, uint tbp, uint tbw, int u, int v) {
     bool t8 = psm == PSMT8 || psm == PSMT8H;
     if (cpsm == PSMCT32 || cpsm == PSMCT24) {
       uint k = (t8 ? raw : (csa & 15u) * 16u + raw) & 255u;
-      return (clut[k] & 0xFFFFu) | (clut[k + 256u] << 16);
+      return (clut[cb + k] & 0xFFFFu) | (clut[cb + k + 256u] << 16);
     }
-    p16 = clut[(t8 ? raw : csa * 16u + raw) & 511u] & 0xFFFFu;
+    p16 = clut[cb + ((t8 ? raw : csa * 16u + raw) & 511u)] & 0xFFFFu;
   }
-  uint r = (p16 & 31u) << 3, g = ((p16 >> 5) & 31u) << 3, b = ((p16 >> 10) & 31u) << 3;
+  uint rgb = full16 ? full & 0xFFFFFFu
+                    : ((p16 & 31u) << 3) | (((p16 >> 5) & 31u) << 11) | (((p16 >> 10) & 31u) << 19);
   uint a = (p16 & 0x8000u) != 0u ? ta1 : ((aem && (p16 & 0x7FFFu) == 0u) ? 0u : ta0);
-  return r | (g << 8) | (b << 16) | (a << 24);
+  return rgb | (a << 24);
 }
 
 int wrap(int x, int size, uint mode, uint mn, uint mx) {
@@ -145,30 +169,43 @@ void mip_base(State st, int level, out uint tbp, out uint tbw) {
 ivec4 texc(uint t) { return ivec4(t & 0xFFu, (t >> 8) & 0xFFu, (t >> 16) & 0xFFu, t >> 24); }
 
 // Texel of mip level `level` at that level's texel coordinates, nearest or
-// bilinear (4-bit weights, texel centres at +0.5), as the GS filters.
+// bilinear (4-bit weights, texel centres at +0.5), as the GS filters. With
+// tex_hires, level 0 of a 16/32-bit texture is filtered on the grid of its
+// sub-samples instead.
 uint filtered(State st, int level, float uf, float vf, bool linear) {
   int tw = int(min(bits(st.tex0, 26, 4), 10u)), th = int(min(bits(st.tex0, 30, 4), 10u));
   int w = 1 << max(tw - level, 0), h = 1 << max(th - level, 0);
   uint tbp, tbw;
   mip_base(st, level, tbp, tbw);
+  uint psm = bits(st.tex0, 20, 6);
+  int n = tex_hires && level == 0 && (psm_is32(psm) || psm_is16(psm)) ? int(pc.scale) : 1;
   uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
   uint minu = bits(st.clamp_, 4, 10), maxu = bits(st.clamp_, 14, 10), minv = bits(st.clamp_, 24, 10), maxv = bits(st.clamp_, 34, 10);
   if (wms == 2u) { minu >>= uint(level); maxu >>= uint(level); }
   if (wmt == 2u) { minv >>= uint(level); maxv >>= uint(level); }
+  uf *= float(n);
+  vf *= float(n);
   // Nearest is bilinear with zero weights: one fetch path keeps the shader
   // small, which matters more than the arithmetic saved.
   int ui = linear ? int(floor(uf * 16.0)) - 8 : int(floor(uf)) << 4;
   int vi = linear ? int(floor(vf * 16.0)) - 8 : int(floor(vf)) << 4;
   int fu = ui & 15, fv = vi & 15;
-  int u0 = wrap(ui >> 4, w, wms, minu, maxu) & 2047, v0 = wrap(vi >> 4, h, wmt, minv, maxv) & 2047;
-  int u1 = wrap((ui >> 4) + 1, w, wms, minu, maxu) & 2047, v1 = wrap((vi >> 4) + 1, h, wmt, minv, maxv) & 2047;
   // One texel fetch in a loop rather than four inlined: the fetch is large
-  // (swizzle and CLUT), and four copies slow every draw down.
+  // (swizzle, shadow and CLUT), and four copies slow every draw down.
   ivec4 acc = ivec4(0);
   [[dont_unroll]] for (int i = 0; i < 4; ++i) {
     int wgt = ((i & 1) != 0 ? fu : 16 - fu) * ((i & 2) != 0 ? fv : 16 - fv);
     if (wgt == 0) continue;
-    acc += texc(texel(st, tbp, tbw, (i & 1) != 0 ? u1 : u0, (i & 2) != 0 ? v1 : v0)) * wgt;
+    // Sub-sample coordinates split into texel and sub-sample; wrapping works
+    // on texels, and a clamped texel takes its nearest sub-sample.
+    int su = (ui >> 4) + (i & 1), sv = (vi >> 4) + ((i >> 1) & 1);
+    int tu = su >= 0 ? su / n : -((n - 1 - su) / n), tv = sv >= 0 ? sv / n : -((n - 1 - sv) / n);
+    su -= tu * n;
+    sv -= tv * n;
+    int u = wrap(tu, w, wms, minu, maxu), v = wrap(tv, h, wmt, minv, maxv);
+    if ((wms == 1u || wms == 2u) && u != tu) su = tu < u ? 0 : n - 1;
+    if ((wmt == 1u || wmt == 2u) && v != tv) sv = tv < v ? 0 : n - 1;
+    acc += texc(texel(st, tbp, tbw, u & 2047, v & 2047, su, sv)) * wgt;
   }
   uvec4 o = uvec4(acc >> 8);
   return o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
@@ -253,14 +290,22 @@ void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, ino
   }
 }
 
-void shade(State st, Frag f) {
+// The pixel pipeline for fragment f of pixel (f.x, f.y). With hi = false it
+// reads and writes local memory, exactly as the GS. With hi = true it works
+// on one sub-sample instead: hc and hz hold its colour and depth (see
+// gs_hires.glsl), there is no dithering, and textures are sampled at high
+// resolution.
+void shade(State st, Frag f, bool hi, inout uint hc, inout uint hz) {
   if (f.x < int(bits(st.scissor, 0, 11)) || f.x > int(bits(st.scissor, 16, 11)) ||
       f.y < int(bits(st.scissor, 32, 11)) || f.y > int(bits(st.scissor, 48, 11)))
     return;
   if (f.x < 0 || f.y < 0 || f.x >= 2048 || f.y >= 2048) return;
 
   int r = f.r, g = f.g, b = f.b, a = f.a;
-  if ((st.flags & FLAG_TME) != 0u) sample_texture(st, f, r, g, b, a);
+  if ((st.flags & FLAG_TME) != 0u) {
+    tex_hires = hi;
+    sample_texture(st, f, r, g, b, a);
+  }
   if ((st.flags & FLAG_FGE) != 0u) {
     int fc = f.fog;
     r = (fc * r + (255 - fc) * int(bits(st.fogcol, 0, 8))) >> 8;
@@ -299,24 +344,20 @@ void shade(State st, Frag f) {
     }
   }
 
-  uint dst = mem_read(fpsm, fbp, fbw, x, y);
-  int dr, dg, db, da;
   uint fcls = fpsm >= PSMZ32 ? fpsm & ~0x30u : fpsm;  // a depth format holds colour like CT
   bool fb16 = fcls == PSMCT16 || fcls == PSMCT16S;
-  uint shadow_i = 0u;
-  ivec3 sdst = ivec3(0);  // full-colour destination, for the shadow
-  if (fb16) {
+  uint dst = hi ? hc : mem_read(fpsm, fbp, fbw, x, y);
+  int dr, dg, db, da;
+  if (fb16 && !hi) {
     dr = int((dst & 31u) << 3);
     dg = int(((dst >> 5) & 31u) << 3);
     db = int(((dst >> 10) & 31u) << 3);
     da = (dst & 0x8000u) != 0u ? 0x80 : 0;
-    shadow_i = addr16(fbp, fbw, x, y, fpsm) >> 1;
-    sdst = ivec3(shadow_colour(shadow16[shadow_i], dst));
   } else {
     dr = int(dst & 0xFFu);
     dg = int((dst >> 8) & 0xFFu);
     db = int((dst >> 16) & 0xFFu);
-    da = fcls == PSMCT24 ? 0x80 : int(dst >> 24);
+    da = fb16 ? ((dst >> 31) != 0u ? 0x80 : 0) : fcls == PSMCT24 ? 0x80 : int(dst >> 24);
   }
 
   if (bits(st.test, 14, 1) != 0u && fcls != PSMCT24) {
@@ -327,7 +368,7 @@ void shade(State st, Frag f) {
   uint zmax = zpsm == PSMZ32 ? 0xFFFFFFFFu : zpsm == PSMZ24 ? 0xFFFFFFu : 0xFFFFu;
   uint z = min(f.z, zmax);
   if (bits(st.test, 16, 1) != 0u) {
-    uint zd = mem_read(zpsm, zbp, fbw, x, y);
+    uint zd = hi ? hz & zmax : mem_read(zpsm, zbp, fbw, x, y);
     switch (bits(st.test, 17, 2)) {
       case 0u: return;
       case 1u: break;
@@ -345,22 +386,9 @@ void shade(State st, Frag f) {
     ivec3 vb = sb == 0u ? cs : sb == 1u ? cd : z3;
     ivec3 vd = sd == 0u ? cs : sd == 1u ? cd : z3;
     ivec3 o = (((va - vb) * ca) >> 7) + vd;
-    if (fb16) {
-      // The same blend against the full-colour destination, for the shadow;
-      // memory keeps the GS's own result.
-      ivec3 sa3 = sa == 0u ? cs : sa == 1u ? sdst : z3;
-      ivec3 sb3 = sb == 0u ? cs : sb == 1u ? sdst : z3;
-      ivec3 sd3 = sd == 0u ? cs : sd == 1u ? sdst : z3;
-      sdst = (((sa3 - sb3) * ca) >> 7) + sd3;
-    }
     r = o.x; g = o.y; b = o.z;
-  } else {
-    sdst = ivec3(r, g, b);
   }
-  // The colour as a 32-bit frame would hold it, for the shadow.
-  uint full = bits(st.colclamp, 0, 1) != 0u ? uint(clamp255(sdst.x) | (clamp255(sdst.y) << 8) | (clamp255(sdst.z) << 16))
-                                           : uint((sdst.x & 0xFF) | ((sdst.y & 0xFF) << 8) | ((sdst.z & 0xFF) << 16));
-  if ((st.flags & FLAG_DTHE) != 0u && fb16) {
+  if (!hi && (st.flags & FLAG_DTHE) != 0u && fb16) {
     // DIMX: a 4x4 matrix of signed 3-bit offsets, row y & 3, column x & 3.
     int d = int(bits(st.dimx, int((y & 3u) * 16u + (x & 3u) * 4u), 3) << 29) >> 29;
     r += d; g += d; b += d;
@@ -374,26 +402,40 @@ void shade(State st, Frag f) {
 
   if (alpha_only_rgb) fbmsk |= 0xFF000000u;
   if (write_fb) {
-    uint o;
-    if (fb16) {
-      o = uint((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) != 0 ? 0x8000 : 0));
-      uint m = ((fbmsk >> 3) & 0x1Fu) | (((fbmsk >> 11) & 0x1Fu) << 5) | (((fbmsk >> 19) & 0x1Fu) << 10) |
-               ((fbmsk >> 31) << 15);
-      o = (dst & m) | (o & ~m);
-      shadow16[shadow_i] = (m & 0x7FFFu) == 0u ? full | 0x80000000u : 0u;
+    if (hi) {
+      uint o, m;
+      if (fb16) {
+        // Full colour; FBMSK masks 5-bit channels, widened here to whole bytes.
+        o = uint(r | (g << 8) | (b << 16)) | ((a & 0x80) != 0 ? 0x80000000u : 0u);
+        m = fbmsk & 0x80F8F8F8u;
+        m |= (m & 0x00080808u) * 7u;
+      } else {
+        o = uint(r | (g << 8) | (b << 16) | ((a & 0xFF) << 24));
+        m = fbmsk;
+      }
+      hc = (hc & m) | (o & ~m);
     } else {
-      o = uint(r | (g << 8) | (b << 16) | ((a & 0xFF) << 24));
-      o = (dst & fbmsk) | (o & ~fbmsk);
+      uint o;
+      if (fb16) {
+        o = uint((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80) != 0 ? 0x8000 : 0));
+        uint m = ((fbmsk >> 3) & 0x1Fu) | (((fbmsk >> 11) & 0x1Fu) << 5) | (((fbmsk >> 19) & 0x1Fu) << 10) |
+                 ((fbmsk >> 31) << 15);
+        o = (dst & m) | (o & ~m);
+      } else {
+        o = uint(r | (g << 8) | (b << 16) | ((a & 0xFF) << 24));
+        o = (dst & fbmsk) | (o & ~fbmsk);
+      }
+      mem_write(fpsm, fbp, fbw, x, y, o);
     }
-    mem_write(fpsm, fbp, fbw, x, y, o);
   }
-  if (!zmsk) mem_write(zpsm, zbp, fbw, x, y, z);
+  if (!zmsk) {
+    if (hi) hz = z;
+    else mem_write(zpsm, zbp, fbw, x, y, z);
+  }
 }
 
-Frag vertex_frag(Vtx v, int x, int y) {
+Frag vertex_frag(Vtx v) {
   Frag f;
-  f.x = x;
-  f.y = y;
   f.z = v.z;
   f.r = int(v.rgba & 0xFFu);
   f.g = int((v.rgba >> 8) & 0xFFu);
@@ -405,43 +447,40 @@ Frag vertex_frag(Vtx v, int x, int y) {
   return f;
 }
 
-int64_t edge(Vtx p0, Vtx p1, int64_t px, int64_t py) {
-  return int64_t(p1.x - p0.x) * (py - int64_t(p0.y)) - int64_t(p1.y - p0.y) * (px - int64_t(p0.x));
+int64_t edge(Vtx p0, Vtx p1, int64_t n, int64_t px, int64_t py) {
+  return int64_t(p1.x - p0.x) * n * (py - int64_t(p0.y) * n) - int64_t(p1.y - p0.y) * n * (px - int64_t(p0.x) * n);
 }
 
-void draw(uint index, int x, int y) {
-  Prim p = prims[index];
-  if (x < p.minx || x > p.maxx || y < p.miny || y > p.maxy) return;
-  State st = states[p.state];
+// Fragment of primitive p at the sample (px, py), given in 12.4 units of a
+// grid n times finer than GS pixels (n = 1: the pixel itself). Returns false
+// when the primitive does not cover the sample. Points cover their pixel.
+bool prim_frag(Prim p, int n, int px, int py, out Frag f) {
   if (p.type == TYPE_POINT) {
-    shade(st, vertex_frag(p.v[0], x, y));
-    return;
+    f = vertex_frag(p.v[0]);
+    return true;
   }
   if (p.type == TYPE_SPRITE) {
     Vtx tl = p.v[0], br = p.v[1];
-    float dx = float(br.x - tl.x), dy = float(br.y - tl.y);
-    float tx = dx > 0.0 ? float(x * 16 - tl.x) / dx : 0.0;
-    float ty = dy > 0.0 ? float(y * 16 - tl.y) / dy : 0.0;
-    Frag f = vertex_frag(br, x, y);
+    if (px < tl.x * n || px > br.x * n - 1 || py < tl.y * n || py > br.y * n - 1) return false;
+    float dx = float(br.x - tl.x) * float(n), dy = float(br.y - tl.y) * float(n);
+    float tx = dx > 0.0 ? float(px - tl.x * n) / dx : 0.0;
+    float ty = dy > 0.0 ? float(py - tl.y * n) / dy : 0.0;
+    f = vertex_frag(br);
     f.s = tl.s + (br.s - tl.s) * tx;
     f.t = tl.t + (br.t - tl.t) * ty;
     f.u = tl.u + (br.u - tl.u) * tx;
     f.v = tl.v + (br.v - tl.v) * ty;
-    shade(st, f);
-    return;
+    return true;
   }
   // Triangle.
   Vtx a = p.v[0], b = p.v[1], d = p.v[2];
-  int64_t px = int64_t(x) * 16, py = int64_t(y) * 16;
-  int64_t w0 = edge(b, d, px, py), w1 = edge(d, a, px, py), w2 = edge(a, b, px, py);
+  int64_t n64 = int64_t(n), x64 = int64_t(px), y64 = int64_t(py);
+  int64_t w0 = edge(b, d, n64, x64, y64), w1 = edge(d, a, n64, x64, y64), w2 = edge(a, b, n64, x64, y64);
   if (w0 - int64_t(p.bias & 1u) < 0 || w1 - int64_t((p.bias >> 1) & 1u) < 0 || w2 - int64_t((p.bias >> 2) & 1u) < 0)
-    return;
-  double inv = 1.0 / double(p.area);
+    return false;
+  double inv = 1.0 / (double(p.area) * double(n * n));
   double l0 = double(w0) * inv, l1 = double(w1) * inv, l2 = double(w2) * inv;
   float f0 = float(l0), f1 = float(l1), f2 = float(l2);
-  Frag f;
-  f.x = x;
-  f.y = y;
   // Depth must come out exact where it is constant (the radar masks with
   // z = 0xFFFFFF against map tiles at 0xFFFFFE), so allow for rounding error.
   f.z = a.z == b.z && a.z == d.z ? a.z
@@ -455,7 +494,15 @@ void draw(uint index, int x, int y) {
   f.u = a.u * f0 + b.u * f1 + d.u * f2;
   f.v = a.v * f0 + b.v * f1 + d.v * f2;
   f.fog = int(float(a.fog) * f0 + float(b.fog) * f1 + float(d.fog) * f2);
-  shade(st, f);
+  return true;
+}
+
+// Whether pixel (x, y) is inside the bounds of p, grown by one pixel up and
+// left when `grow` (sub-samples of the pixel before the first covered one
+// can be inside a triangle or sprite).
+bool in_bounds(Prim p, int x, int y, int grow) {
+  if (p.type == TYPE_POINT) grow = 0;
+  return x >= p.minx - grow && x <= p.maxx && y >= p.miny - grow && y <= p.maxy;
 }
 
 void main() {
@@ -463,23 +510,95 @@ void main() {
   for (uint i = tid; i < kMaxPrims / 32u; i += 256u) covered[i] = 0u;
   barrier();
 
-  ivec2 t0 = ivec2(pc.origin_x, pc.origin_y) + ivec2(gl_WorkGroupID.xy) * 16;
-  ivec2 t1 = t0 + 15;
+  int n = int(pc.scale), tile = int(pc.tile), per = int(pc.per);
+  int grow = n > 1 ? 1 : 0;
+  ivec2 t0 = ivec2(pc.origin_x, pc.origin_y) + ivec2(gl_WorkGroupID.xy) * tile;
+  ivec2 t1 = t0 + tile - 1;
   for (uint j = tid; j < pc.count; j += 256u) {
     Prim p = prims[pc.first + j];
-    if (p.maxx >= t0.x && p.minx <= t1.x && p.maxy >= t0.y && p.miny <= t1.y)
+    if (p.maxx >= t0.x && p.minx - grow <= t1.x && p.maxy >= t0.y && p.miny - grow <= t1.y)
       atomicOr(covered[j >> 5], 1u << (j & 31u));
   }
   barrier();
-
-  ivec2 pix = t0 + ivec2(gl_LocalInvocationID.xy);
+  // Nothing in this tile: the whole workgroup stops (a uniform branch).
+  if (tid == 0u) any_covered = 0u;
+  barrier();
   uint words = (pc.count + 31u) / 32u;
+  for (uint w = tid; w < words; w += 256u)
+    if (covered[w] != 0u) any_covered = 1u;
+  barrier();
+  if (any_covered == 0u) return;
+
+  // `per` invocations a pixel: one per sub-sample, then the pixel itself.
+  int pidx = int(tid) / per, k = int(tid) % per;
+  bool native = k == per - 1;
+  ivec2 sub = ivec2(k % n, k / n);
+  ivec2 pix = t0 + ivec2(pidx % tile, pidx / tile);
+  bool used = pidx < tile * tile && pix.x >= 0 && pix.y >= 0 && pix.x < 2048 && pix.y < 2048;
+  int g = native ? 0 : grow;
+
+  bool touched = false;
+  for (uint w = 0u; used && !touched && w < words; ++w) {
+    uint m = covered[w];
+    while (m != 0u) {
+      int bit = findLSB(m);
+      m &= m - 1u;
+      if (in_bounds(prims[pc.first + w * 32u + uint(bit)], pix.x, pix.y, g)) {
+        touched = true;
+        break;
+      }
+    }
+  }
+
+  // The run's frame and depth buffers. A sub-sample is loaded before any
+  // invocation of the pixel draws into local memory.
+  State s0 = states[prims[pc.first].state];
+  uint fbp = bits(s0.frame, 0, 9) * 32u, fbw = bits(s0.frame, 16, 6), fpsm = bits(s0.frame, 24, 6);
+  uint zbp = bits(s0.zbuf, 0, 9) * 32u, zpsm = bits(s0.zbuf, 24, 4) | 0x30u;
+  uint x = uint(pix.x), y = uint(pix.y);
+  uint nn = uint(n * n), si = uint(sub.y * n + sub.x);
+  uint fslot = kNoSlot, zslot = kNoSlot, hc = 0u, hz = 0u;
+  if (touched && per > 1) {
+    fslot = slot_of(fpsm, fbp, fbw, x, y);
+    if (pc.zused != 0u) zslot = slot_of(zpsm, zbp, fbw, x, y);
+    if (!native && fslot != kNoSlot) {
+      uint v = mem_read(fpsm, fbp, fbw, x, y);
+      bool valid = stamp_valid(stamps[fslot], psm_is32(fpsm) ? stamps[fslot + 1u] : 0u, fpsm, v, kKindColour);
+      hc = valid ? hires[fslot * nn + si] : hires_expand(fpsm, v, kKindColour);
+    }
+    if (!native && zslot != kNoSlot) {
+      uint v = mem_read(zpsm, zbp, fbw, x, y);
+      bool valid = stamp_valid(stamps[zslot], psm_is32(zpsm) ? stamps[zslot + 1u] : 0u, zpsm, v, kKindDepth);
+      hz = valid ? hires[zslot * nn + si] : v;
+    }
+  }
+  barrier();
+  if (!touched || (!native && fslot == kNoSlot)) return;
+
+  // The pixel samples at its own position; a sub-sample on a grid n times
+  // finer.
+  int sn = native ? 1 : n;
+  int hx = native ? pix.x * 16 : (pix.x * n + sub.x) * 16, hy = native ? pix.y * 16 : (pix.y * n + sub.y) * 16;
   for (uint w = 0u; w < words; ++w) {
     uint m = covered[w];
     while (m != 0u) {
       int bit = findLSB(m);
       m &= m - 1u;
-      draw(pc.first + w * 32u + uint(bit), pix.x, pix.y);
+      Prim p = prims[pc.first + w * 32u + uint(bit)];
+      if (!in_bounds(p, pix.x, pix.y, g)) continue;
+      Frag f;
+      if (!prim_frag(p, sn, hx, hy, f)) continue;
+      f.x = pix.x;
+      f.y = pix.y;
+      shade(states[p.state], f, !native, hc, hz);
     }
+  }
+
+  if (native) {
+    if (fslot != kNoSlot) stamp_write(fslot, fpsm, mem_read(fpsm, fbp, fbw, x, y), kKindColour);
+    if (zslot != kNoSlot) stamp_write(zslot, zpsm, mem_read(zpsm, zbp, fbw, x, y), kKindDepth);
+  } else {
+    hires[fslot * nn + si] = hc;
+    if (zslot != kNoSlot) hires[zslot * nn + si] = hz;
   }
 }

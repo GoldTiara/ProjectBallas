@@ -368,6 +368,16 @@ struct Ui {
     if (ImGui::Combo("Renderer", &r, renderers, 2)) s.renderer = renderers[r];
     ImGui::SameLine();
     ImGui::TextColored(kDim, r == 0 ? "GPU (recommended)" : "slow reference rasterizer");
+    ImGui::BeginDisabled(r != 0);
+    const char* scales[] = {"1x (640x448, as on the PS2)", "2x (1280x896)", "3x (1920x1344, Full HD)",
+                            "4x (2560x1792)"};
+    int sc = std::clamp(s.scale, 1, 4) - 1;
+    ImGui::SetNextItemWidth(200);
+    if (ImGui::Combo("Resolution", &sc, scales, 4)) s.scale = sc + 1;
+    ImGui::Checkbox("Anti-aliasing", &s.anti_aliasing);
+    ImGui::SameLine();
+    ImGui::TextColored(kDim, "draws at twice the resolution and averages it down (slower)");
+    ImGui::EndDisabled();
     ImGui::SetNextItemWidth(200);
     ImGui::InputInt("Window width", &s.window_width, 64, 256);
     ImGui::SetNextItemWidth(200);

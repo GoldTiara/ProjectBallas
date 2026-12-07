@@ -10,7 +10,7 @@ Supported version: **SLUS-20946 (NTSC-U) v3.00**, executable SHA-1 `5a4edc609864
 
 ## Status
 
-The game boots from the user's ISO, runs through recompiled EE code, and is playable with picture and sound: menus, cutscenes and free roam work. Rendering is at the PS2's native resolution and still has known artifacts. Architecture, current state and roadmap are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The game boots from the user's ISO, runs through recompiled EE code, and is playable with picture and sound: menus, cutscenes and free roam work. The Vulkan renderer draws at up to 4x the PS2's resolution (1920x1344 at 3x) with optional anti-aliasing; rendering still has known artifacts. Architecture, current state and roadmap are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Component | Location | Status |
 |---|---|---|
@@ -30,7 +30,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU1 microprogram compiler (`ballas-recomp --vu1`) | `src/vu/vu_core.h`, `src/recomp/vu_emitter.*` | done |
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
-| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; native resolution only |
+| GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; 1x to 4x resolution and 2x2 anti-aliasing |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
@@ -129,6 +129,8 @@ Other options:
 - `--headless`: no window or sound output.
 - `--no-audio`: no sound output; `--audio-wav <file>` also writes the mixed sound to a WAV file (works headless).
 - `--gs vulkan|software`: GS renderer (default `vulkan`; `software` is the slow reference rasterizer).
+- `--scale 1-4`: resolution as a multiple of the PS2's (default 1; 3 is about FullHD). Vulkan only; also in the launcher and `[video] scale` in the settings.
+- `--aa`, `--no-aa`: anti-aliasing on or off (draws twice the samples along each axis and averages them; `[video] anti_aliasing`).
 - `--ps2-colour`: show the game's 16-bit dithered frame as the PS2 does, instead of the 24-bit colour the Vulkan renderer keeps alongside it (the same as `--fix full_colour=off`).
 - `--ps2-radiosity`: keep the game's radiosity glow, which leaves a dark halo around characters against a bright sky (dropped by default; the same as `--fix remove_radiosity_halo=off`).
 - `--dump-frames <dir> [--dump-every <vblanks>]`: save displayed frames as PPM images.

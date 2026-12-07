@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Loads the CLUT buffer from local memory. Mirrors Gs::load_clut (after its
-// CLD cache check, which stays on the CPU).
+// CLD cache check, which stays on the CPU). The buffer holds many copies of
+// the CLUT: a load copies slot `from` into slot `to` and loads into that, so
+// primitives recorded before it still read the old one.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "gs_common.glsl"
 
 layout(local_size_x = 256) in;
 
-layout(std430, set = 0, binding = 4) buffer Clut { uint clut[512]; };
+layout(std430, set = 0, binding = 4) buffer Clut { uint clut[]; };
 
 layout(push_constant) uniform Params {
   uint tex0_lo, tex0_hi, texclut;
+  uint from, to;
 } pc;
 
 // Index of palette entry i inside a CSM1 CLUT stored as a 16x16 image.
@@ -23,6 +26,11 @@ void main() {
   uint cbp = bits(tex0, 37, 14), cpsm = bits(tex0, 51, 4), csm = bits(tex0, 55, 1), csa = bits(tex0, 56, 5);
   bool t8 = psm == PSMT8 || psm == PSMT8H;
   uint i = gl_LocalInvocationIndex;
+  uint base = pc.to * 512u;
+  clut[base + i] = clut[pc.from * 512u + i];
+  clut[base + i + 256u] = clut[pc.from * 512u + i + 256u];
+  memoryBarrierBuffer();
+  barrier();
   if (i >= (t8 ? 256u : 16u)) return;
   uint x, y, bw = 1u;
   if (csm != 0u) {
@@ -40,9 +48,9 @@ void main() {
   uint v = mem_read(csm != 0u ? PSMCT16 : cpsm, cbp, bw, x, y);
   if (cpsm == PSMCT32 || cpsm == PSMCT24) {
     uint k = (t8 ? i : ((csa & 15u) * 16u + i)) & 255u;
-    clut[k] = v & 0xFFFFu;
-    clut[k + 256u] = v >> 16;
+    clut[base + k] = v & 0xFFFFu;
+    clut[base + k + 256u] = v >> 16;
   } else {
-    clut[(t8 ? i : (csa * 16u + i)) & 511u] = v & 0xFFFFu;
+    clut[base + ((t8 ? i : (csa * 16u + i)) & 511u)] = v & 0xFFFFu;
   }
 }
