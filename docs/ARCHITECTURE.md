@@ -2,7 +2,7 @@
 
 Written December 4, 2026; last updated December 6, 2026. Sections 1 to 3 describe the disc and prior art, section 4 the architecture as planned, with notes where the implementation went another way, and section 5 where things stand.
 
-Goal: statically recompile GTA San Andreas for PS2 into a native Linux executable with a Vulkan renderer, then Windows, mods and optional bug fixes. Academic project. Hard rule: nothing from the game (executable, assets, code generated from it) goes into any repository; users supply their own ISO and everything derived from it is generated on their machine.
+Goal: statically recompile GTA San Andreas for PS2 into a native Linux executable with a Vulkan renderer, then Windows, mods and optional bug fixes. Hard rule: nothing from the game (executable, assets, code generated from it) goes into any repository; users supply their own ISO and everything derived from it is generated on their machine.
 
 ## 1. What is on the disc
 
