@@ -31,6 +31,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | VU differential test (compiled vs interpreter) | `tests/vu_difftest/` | done |
 | GIF and GS (software reference rasterizer) | `src/gs/` | done |
 | GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
+| High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-2 of 7 done, no drawing yet |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
@@ -70,6 +71,7 @@ Other commands:
 - `ballas-inspect stats <iso> [--overlay NAME]`: instruction histogram.
 - `ballas-analyze <iso> [-o build/functions.toml]`: discover functions in the executable and all overlays. The map is derived from the game, so keep it under `build/` (never commit it).
 - `ballas-recomp <iso> -o build/generated`: generate C++ for the executable and all overlays. The output is derived from the game: keep it under `build/` and never commit or share it.
+- `ballas-hlr-export <capture-dir> <out-dir> [--atomic <addr>]... [--limit <n>]`: decode the atomics of a `--trace-frame` capture (all the ones it drew, by default) with the high-level renderer's data bridge and write them as an OBJ scene with TGA textures, to check the decoders in any 3D viewer. The output is derived from the game: keep it under `build/`.
 
 ### Running the game
 

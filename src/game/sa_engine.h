@@ -38,7 +38,7 @@ constexpr uint32_t kAtomicRenderOther = 0x00291CA0;
 namespace pipe {
 constexpr uint32_t kBuilding = 0x00C7A2FC;   // most world atomics; callbacks 0x4CF770 / 0x4CEF00 / 0x4CF760
 constexpr uint32_t kVehicle = 0x00C7A1C4;    // callbacks 0x392408 / 0x500310 / 0x5002D0
-constexpr uint32_t kAtomicC7A504 = 0x00C7A504;
+constexpr uint32_t kSkinPed = 0x00C7A504;  // skinned peds: positions in 1/1024, normals, bone weights
 constexpr uint32_t kAtomicC7A294 = 0x00C7A294;
 constexpr uint32_t kIm2D = 0x00C79CE4;
 constexpr uint32_t kIm3DTriList = 0x00C79C48;
@@ -71,10 +71,18 @@ constexpr uint32_t kGeometryMaterials = 0x20;      // RpMaterial** then count
 constexpr uint32_t kGeometryNumMaterials = 0x24;
 constexpr uint32_t kGeometryMeshHeader = 0x54;
 constexpr uint32_t kGeometryMorphTargets = 0x5C;
+constexpr uint32_t kGeometryNativeData = 0x60;     // count, then one RwResEntry* per mesh
+// RpMeshHeader: flags (bit 0: triangle strips), mesh count (low 16 bits),
+// total indices, then the meshes (indices, index count, material).
+constexpr uint32_t kMeshHeaderCount = 0x04;
+constexpr uint32_t kMeshHeaderMeshes = 0x10;
+constexpr uint32_t kMeshSize = 12;
+constexpr uint32_t kMeshMaterial = 0x08;
 // RwResEntry (24 bytes, then the PS2 instance data: mesh count, 0, DMA templates).
 constexpr uint32_t kResEntryOwner = 0x0C;
 constexpr uint32_t kResEntryDestroyNotify = 0x14;  // 0x0038FE08 for instanced geometry
 constexpr uint32_t kResEntryData = 0x18;
+constexpr uint32_t kResEntryTemplate = 0x20;       // the mesh's DMA template
 // RpMaterial.
 constexpr uint32_t kMaterialTexture = 0x00;
 constexpr uint32_t kMaterialColour = 0x04;         // RGBA8
@@ -91,6 +99,10 @@ constexpr uint32_t kRasterWidth = 0x0C;
 constexpr uint32_t kRasterHeight = 0x10;
 constexpr uint32_t kRasterDepth = 0x14;            // bits per pixel
 constexpr uint32_t kRasterStride = 0x18;
+// Upload packet: a count n at +0, then from +0x10 n pairs of DMA tags (cnt
+// with BITBLTBUF, ref with the transfer), VIF DIRECT to the GIF.
+constexpr uint32_t kRasterUpload = 0x24;
+constexpr uint32_t kRasterTex0 = 0x3C;             // TEX0 (unaligned 64 bits) where the cache last put it
 }  // namespace off
 
 }  // namespace ballas::game::sa

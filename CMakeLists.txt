@@ -30,6 +30,9 @@ add_library(ballas_core STATIC
   src/game/disc.cpp
   src/game/frame_trace.cpp
   src/game/patches.cpp
+  src/hlr/atomic.cpp
+  src/hlr/ps2_geometry.cpp
+  src/hlr/ps2_texture.cpp
   src/vu/vif.cpp
   src/gs/gs_memory.cpp
   src/gs/gs.cpp
@@ -63,6 +66,8 @@ add_executable(ballas-analyze tools/ballas-analyze/main.cpp)
 target_link_libraries(ballas-analyze PRIVATE ballas_core)
 add_executable(ballas-recomp tools/ballas-recomp/main.cpp)
 target_link_libraries(ballas-recomp PRIVATE ballas_core)
+add_executable(ballas-hlr-export tools/ballas-hlr-export/main.cpp)
+target_link_libraries(ballas-hlr-export PRIVATE ballas_core)
 
 # The game runner. Set BALLAS_GENERATED_DIR to a directory produced by
 # `ballas-recomp <iso> -o <dir>` (under build/, never committed) to link the

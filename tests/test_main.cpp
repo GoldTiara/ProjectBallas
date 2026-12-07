@@ -29,6 +29,9 @@
 #include "gs/gif.h"
 #include "gs/vulkan/gs_vulkan.h"
 #include "gs/gs.h"
+#include "hlr/guest.h"
+#include "hlr/ps2_geometry.h"
+#include "hlr/ps2_texture.h"
 #include "vu/vif.h"
 #include "vu/vu_micro.h"
 
@@ -645,6 +648,143 @@ void unpack(State& st, uint32_t code, const std::vector<uint32_t>& data) {
 }
 }  // namespace vif_ref
 
+// High-level renderer data bridge: native geometry and raster decoding on
+// synthetic guest memory.
+namespace hlr_test {
+
+struct Ram {
+  std::vector<uint8_t> bytes = std::vector<uint8_t>(0x10000);
+  void w32(uint32_t a, uint32_t v) { std::memcpy(&bytes[a], &v, 4); }
+  void w16(uint32_t a, uint16_t v) { std::memcpy(&bytes[a], &v, 2); }
+  void w64(uint32_t a, uint64_t v) { std::memcpy(&bytes[a], &v, 8); }
+  hlr::Guest guest() const { return hlr::Guest(bytes.data(), uint32_t(bytes.size())); }
+};
+
+// A DMA tag at `t` with two VIF codes in its upper half.
+void tag(Ram& r, uint32_t t, uint32_t id, uint32_t qwc, uint32_t addr, uint32_t vif0, uint32_t vif1) {
+  r.w32(t, (id << 28) | qwc);
+  r.w32(t + 4, addr);
+  r.w32(t + 8, vif0);
+  r.w32(t + 12, vif1);
+}
+
+void test_geometry() {
+  Ram r;
+  // Four vertices of one batch: positions (V4-16, slot 0), UVs (V2-16,
+  // slot 1), day/night colours (V4-16 unsigned, slot 2). Vertex 2 has ADC.
+  const int16_t pos[4][4] = {{128, 0, 0, 0}, {0, 256, 0, 0}, {-128, 0, 64, int16_t(0x8000)}, {0, 0, 128, 0}};
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) r.w16(0x2000 + 8 * i + 2 * k, uint16_t(pos[i][k]));
+  for (int i = 0; i < 4; ++i) {
+    r.w16(0x2100 + 4 * i, uint16_t(4096 * i / 4));
+    r.w16(0x2102 + 4 * i, uint16_t(-2048));
+  }
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) r.w16(0x2200 + 8 * i + 2 * k, uint16_t(0x1080 + i * 0x0101 + k));
+  const uint32_t stcycl = 0x01000103;
+  tag(r, 0x1000, 3, 2, 0x2000, stcycl, 0x6D000000 | (4 << 16) | 0x8000 | 0);  // ref, UNPACK V4-16 to 0
+  tag(r, 0x1010, 3, 1, 0x2100, stcycl, 0x65000000 | (4 << 16) | 0x8000 | 1);  // ref, UNPACK V2-16 to 1
+  tag(r, 0x1020, 3, 2, 0x2200, stcycl, 0x6D000000 | (4 << 16) | 0xC000 | 2);  // ref, UNPACK V4-16 usn to 2
+  tag(r, 0x1030, 6, 0, 0, 0x04000004, 0x15000000);                         // ret: ITOP 4, MSCALF
+  hlr::Mesh m;
+  std::string err;
+  CHECK(hlr::decode_mesh_template(r.guest(), 0x1000, hlr::kScaleWorld, m, err));
+  CHECK(err.empty());
+  CHECK(m.vertices.size() == 4 && m.batches == 1);
+  CHECK(m.attrs == (hlr::kAttrUv | hlr::kAttrColour | hlr::kAttrNightColour));
+  CHECK(m.vertices.size() == 4 && m.vertices[1].pos[1] == 2.0f && m.vertices[2].pos[0] == -1.0f &&
+        m.vertices[3].pos[2] == 1.0f);
+  CHECK(m.vertices.size() == 4 && m.vertices[2].uv[0] == 0.5f && m.vertices[2].uv[1] == -0.5f);
+  CHECK(m.vertices.size() == 4 && m.vertices[1].colour[0] == 0x81 && m.vertices[1].night[0] == 0x11 &&
+        m.vertices[1].colour[3] == 0x84);
+  // Vertex 2 closes no triangle; vertex 3 closes one, wound as odd.
+  CHECK(m.indices == std::vector<uint32_t>({2, 1, 3}));
+
+  // A tag the template should not hold fails cleanly.
+  tag(r, 0x1030, 5, 0, 0x1000, 0, 0);  // call
+  hlr::Mesh bad;
+  CHECK(!hlr::decode_mesh_template(r.guest(), 0x1000, hlr::kScaleWorld, bad, err) && !err.empty());
+}
+
+// GIF A+D packet with the given register writes, at `a`; returns its size.
+uint32_t ad_packet(Ram& r, uint32_t a, std::initializer_list<std::pair<uint8_t, uint64_t>> regs) {
+  r.w64(a, uint64_t(regs.size()) | (1ull << 60));
+  r.w64(a + 8, 0xE);
+  uint32_t p = a + 16;
+  for (const auto& [reg, v] : regs) {
+    r.w64(p, v);
+    r.w64(p + 8, reg);
+    p += 16;
+  }
+  return p - a;
+}
+
+// One upload (cnt with BITBLTBUF, ref with the transfer) at tag address t.
+uint32_t upload(Ram& r, uint32_t t, uint32_t ref_data, uint32_t dbp, uint32_t dbw,
+                uint32_t dpsm, uint32_t w, uint32_t h, const std::vector<uint32_t>& pixels) {
+  // cnt: its data follows the tag.
+  const uint32_t n0 = ad_packet(r, t + 16, {{0x50, (uint64_t(dbp) << 32) | (uint64_t(dbw) << 48) |
+                                                        (uint64_t(dpsm) << 56)}}) / 16;
+  tag(r, t, 1, n0, 0, 0, 0x50000000 | n0);
+  // ref: TRXPOS/TRXREG/TRXDIR, then the IMAGE data.
+  uint32_t p = ref_data + ad_packet(r, ref_data, {{0x51, 0}, {0x52, w | (uint64_t(h) << 32)}, {0x53, 0}});
+  const uint32_t qw = uint32_t((pixels.size() * 4 + 15) / 16);
+  r.w64(p, qw | (2ull << 58));
+  r.w64(p + 8, 0);
+  for (size_t i = 0; i < pixels.size(); ++i) r.w32(p + 16 + 4 * uint32_t(i), pixels[i]);
+  const uint32_t n1 = (p + 16 + qw * 16 - ref_data) / 16;
+  tag(r, t + 16 + n0 * 16, 3, n1, ref_data, 0, 0x50000000 | n1);
+  return t + 16 + n0 * 16 + 16;  // next tag
+}
+
+void test_texture() {
+  using namespace ballas::gs;
+  hlr::TextureDecoder dec;
+  std::string err;
+  {
+    // 4x2 CT32 texture; TEX0 says the cache put it at block 0x100.
+    Ram r;
+    const std::vector<uint32_t> px = {0x80FF0000, 0x4000FF00, 0x000000FF, 0x80123456,
+                                      0x10101010, 0x20202020, 0x30303030, 0x7F404040};
+    r.w32(0x3000, 1);
+    upload(r, 0x3010, 0x4000, 0, 1, kPsmCt32, 4, 2, px);
+    const uint64_t tex0 = 0x100 | (1ull << 14) | (uint64_t(kPsmCt32) << 20) | (2ull << 26) | (1ull << 30);
+    hlr::Image img;
+    CHECK(dec.decode(r.guest(), 0x3000, tex0, 4, 2, img, err));
+    CHECK(img.width == 4 && img.height == 2 && img.rgba.size() == 8);
+    CHECK(img.rgba.size() == 8 && img.rgba[0] == 0xFFFF0000 && img.rgba[1] == 0x8000FF00 &&
+          img.rgba[3] == 0xFF123456 && img.rgba[7] == 0xFE404040);
+  }
+  {
+    // 8x4 T4 texture with a CT32 palette (CSM1) two uploads later, as the
+    // game's rasters are laid out: pixels at block 0, palette at 0x20.
+    Ram r;
+    std::vector<uint32_t> nib(4);  // 32 pixels, index = x + y (mod 16)
+    for (uint32_t y = 0; y < 4; ++y)
+      for (uint32_t x = 0; x < 8; ++x) nib[y] |= ((x + y) & 15) << (4 * x);
+    std::vector<uint32_t> pal(16);
+    for (uint32_t i = 0; i < 16; ++i) pal[i] = 0x80000000u | (i * 0x10);
+    r.w32(0x3000, 2);
+    const uint32_t t2 = upload(r, 0x3010, 0x4000, 0, 1, kPsmT4, 8, 4, nib);
+    upload(r, t2, 0x5000, 0x20, 1, kPsmCt32, 8, 2, pal);
+    const uint64_t tex0 = 0x2EC0 | (1ull << 14) | (uint64_t(kPsmT4) << 20) | (3ull << 26) | (2ull << 30) |
+                          (uint64_t(0x2EE0) << 37);
+    hlr::Image img;
+    CHECK(dec.decode(r.guest(), 0x3000, tex0, 8, 4, img, err));
+    bool same = img.rgba.size() == 32;
+    for (uint32_t y = 0; same && y < 4; ++y)
+      for (uint32_t x = 0; x < 8; ++x) same &= img.rgba[y * 8 + x] == (0xFF000000u | (((x + y) & 15) * 0x10));
+    CHECK(same);
+  }
+}
+
+}  // namespace hlr_test
+
+static void test_hlr() {
+  hlr_test::test_geometry();
+  hlr_test::test_texture();
+}
+
 static void test_vif_unpack() {
   std::mt19937 rng(5);
   auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
@@ -1223,6 +1363,7 @@ int main() {
   test_memory_mirrors();
   test_vu0_micro();
   test_vif_unpack();
+  test_hlr();
   test_pad_input();
   test_settings();
   test_mods();

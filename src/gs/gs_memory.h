@@ -56,6 +56,25 @@ inline BlockRange buffer_blocks(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t
   return {bp, bp + rows * cols * 32};
 }
 
+// True for the palettised formats (T8, T4 and their high/low variants).
+inline bool psm_indexed(uint32_t psm) {
+  return psm == kPsmT8 || psm == kPsmT4 || psm == kPsmT8H || psm == kPsmT4HL || psm == kPsmT4HH;
+}
+
+// Where palette entry i sits in a CSM1 CLUT: a 16x16 image for 8-bit
+// textures, with entries 8-15 and 16-23 of every 32 swapped, or an 8x2 image
+// for 4-bit ones.
+inline void clut_csm1_position(bool t8, uint32_t i, uint32_t& x, uint32_t& y) {
+  if (t8) {
+    const uint32_t j = (i & ~0x18u) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+    x = j & 15;
+    y = j >> 4;
+  } else {
+    x = i & 7;
+    y = i >> 3;
+  }
+}
+
 // Bits per pixel of a format (24-bit formats occupy 32).
 int psm_bits(uint32_t psm);
 bool psm_valid(uint32_t psm);

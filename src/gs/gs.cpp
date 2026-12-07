@@ -20,13 +20,7 @@ float as_float(uint32_t w) {
 
 int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-// Index of palette entry i inside a CSM1 CLUT stored as a 16x16 image:
-// entries 8-15 and 16-23 of every 32 are swapped.
-uint32_t csm1_index(uint32_t i) { return (i & ~0x18u) | ((i & 0x08) << 1) | ((i & 0x10) >> 1); }
-
-bool is_indexed(uint32_t psm) {
-  return psm == kPsmT8 || psm == kPsmT4 || psm == kPsmT8H || psm == kPsmT4HL || psm == kPsmT4HH;
-}
+bool is_indexed(uint32_t psm) { return psm_indexed(psm); }
 
 }  // namespace
 
@@ -283,13 +277,8 @@ void Gs::load_clut(uint64_t tex0) {
       x = bits(texclut_, 6, 6) * 16 + i;
       y = bits(texclut_, 12, 10);
       bw = bits(texclut_, 0, 6);
-    } else if (t8) {
-      const uint32_t j = csm1_index(i);
-      x = j & 15;
-      y = j >> 4;
     } else {
-      x = i & 7;
-      y = i >> 3;
+      clut_csm1_position(t8, i, x, y);
     }
     const uint32_t v = mem_.read(csm ? kPsmCt16 : cpsm, cbp, bw, x, y);
     if (ct32) {

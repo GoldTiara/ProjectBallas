@@ -91,12 +91,49 @@ over.
 |---|---|---|
 | `0xC7A2FC` | buildings and other static world atomics (1071 atomics, default render callback) | `0x4CF770` / `0x4CEF00` / `0x4CF760` |
 | `0xC7A1C4` | vehicles (render callbacks `0x291050`, `0x2911A0`, `0x290CB0`, `0x290E10`) | `0x392408` / `0x500310`, `0x5073C0` / `0x5002D0`, `0x507340` |
-| `0xC7A504` | atomics with render callback `0x291CA0`, drawn from entity render `0x19B990` (14 atomics; probably peds or their accessories) | `0x510440` / `0x50FAB0` / `0x5101A0` |
+| `0xC7A504` | skinned peds: render callback `0x291CA0`, drawn from entity render `0x19B990` (14 atomics) | `0x510440` / `0x50FAB0` / `0x5101A0` |
 | `0xC79D18` | 8 atomics (render callbacks `0x379218` and `0x291D80`); not drawn in the capture | |
 | `0xC7A294` | atomics drawn from `0x246EE0`, outside the scene | `0x4BFBC0` / `0x4BF380` / `0x4BFBB0` |
 | `0xC79DE8`, `0xC7A058`, `0xC7A0C0` | immediate geometry through `0x3C5000`, not atomics | `0x3C4180`/`0x3C3A70`, `0x5A2590`/`0x5A1E40`, `0x3C6640`/`0x3C6060` |
 | `0xC79C48`, `0xC79C7C` | RwIm3D triangle and line lists (`0x369D28`) | `0x394438` / `0x3945D0` / `0x394F78` |
 | `0xC79CE4` | RwIm2D (`0x36A410`), node body `0x38DF00` | |
+
+## Instance data
+
+A native geometry (flag bit 24) keeps no vertex arrays. `RpGeometry+0x60`
+holds a count and one `RwResEntry` per mesh of its mesh header; the entry's
++0x20 points to the mesh's DMA template, a chain of `ref` (and `cnt`) tags
+ending with `ret`. Each tag's VIF codes unpack one input attribute of a batch
+into VU1 memory (`STCYCL` 3/1 or 4/1: one quadword slot per attribute), then
+`ITOP` gives the batch's vertex count and `MSCALF` runs the microprogram. The
+unpack count can exceed ITOP by one (rounded up to an even number); ITOP is
+the count. Every batch is a triangle strip; a vertex whose position has a
+non-zero w (the ADC flag, 0x8000) closes no triangle.
+
+| Slot | Format | Meaning |
+|---|---|---|
+| 0 | V4-16 | position: xyz in 1/128 (world, buildings) or 1/1024 (vehicles, skinned peds); w is ADC |
+| 1 | V2-16 (V4-16 with a second set) | texture coordinates in 1/4096 |
+| 2 | V4-16 unsigned | day and night colours: the low byte of each component is day, the high byte night |
+| 2 or 3 | V4-8 unsigned | RGBA colour |
+| 2 or 3 | V4-8 signed | normal in 1/127 |
+| 3 | V4-32 | skin: four weights whose low 10 bits carry the bone index |
+
+These match librwgta's description of the game's pipelines (`rsps2.cpp`) and
+were checked on the capture: every drawn atomic decodes, and its vertices fall
+inside its bounding sphere with the scale above.
+
+## Textures
+
+A raster's +0x24 points to its upload packet: a count n, then from +0x10 n
+pairs of DMA tags, a `cnt` that sets BITBLTBUF and a `ref` with the transfer
+(TRXPOS, TRXREG, TRXDIR and the IMAGE data), each with VIF `DIRECT`. The
+pixels are often uploaded in another format than the texture's (a 4-bit
+texture as 16-bit pixels), relying on the GS swizzle. The first upload is
+level 0; later ones are the palette (and mipmaps). TEX0 at +0x3C is where
+the texture cache last put the raster: its TBP0 minus the first upload's DBP
+gives the offset to apply to CBP. In the reference capture, 566 rasters are
+4-bit, 62 8-bit, 11 16-bit and 2 32-bit; all decode.
 
 ## Not yet mapped
 
