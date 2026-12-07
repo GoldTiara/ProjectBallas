@@ -222,6 +222,14 @@ struct VulkanRenderer::Impl {
   VkDeviceSize items_capacity = 0;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkSampler sampler = VK_NULL_HANDLE;
+  // Immediate-mode batches (sky, clouds): pipelines made on first use for
+  // each primitive and blend combination, and a vertex buffer rewritten
+  // every frame (begin() waits for the frame before).
+  VkShaderModule vs_module = VK_NULL_HANDLE, fs_module = VK_NULL_HANDLE;
+  VkBool32 gs_depth_on = VK_FALSE;
+  std::unordered_map<uint32_t, VkPipeline> imm_pipelines;
+  Buffer imm;
+  VkDeviceSize imm_capacity = 0;
   GpuTexture white;
 
   std::unordered_map<uint64_t, GpuGeometry> geometries;  // by GeometryEntry::id
@@ -240,6 +248,10 @@ struct VulkanRenderer::Impl {
       free_buffer(gs_depth_readback);
       free_buffer(layer);
       free_buffer(items);
+      free_buffer(imm);
+      for (auto& [key, p] : imm_pipelines) vkDestroyPipeline(device, p, nullptr);
+      vkDestroyShaderModule(device, vs_module, nullptr);
+      vkDestroyShaderModule(device, fs_module, nullptr);
       vkDestroySampler(device, sampler, nullptr);
       vkDestroyDescriptorPool(device, desc_pool, nullptr);
       vkDestroyPipeline(device, pipeline, nullptr);
@@ -647,9 +659,9 @@ struct VulkanRenderer::Impl {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fs;
     stages[1].pName = "main";
-    const VkBool32 gs_depth_on = o.gs_depth ? VK_TRUE : VK_FALSE;
+    const VkBool32 gs_depth_on_value = o.gs_depth ? VK_TRUE : VK_FALSE;
     VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
-    VkSpecializationInfo spec{1, &sme, sizeof gs_depth_on, &gs_depth_on};
+    VkSpecializationInfo spec{1, &sme, sizeof gs_depth_on_value, &gs_depth_on_value};
     stages[1].pSpecializationInfo = &spec;
     // Skinned atomics have a second stream: weights and bones.
     VkVertexInputBindingDescription vib[2] = {{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX},
@@ -734,9 +746,10 @@ struct VulkanRenderer::Impl {
         pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_pipeline);
       }
     }
-    vkDestroyShaderModule(device, vs, nullptr);
     vkDestroyShaderModule(device, skin_vs, nullptr);
-    vkDestroyShaderModule(device, fs, nullptr);
+    vs_module = vs;
+    fs_module = fs;
+    gs_depth_on = gs_depth_on_value;
     if (pr != VK_SUCCESS) return fail("vkCreateGraphicsPipelines failed");
 
     VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192},
@@ -802,6 +815,118 @@ struct VulkanRenderer::Impl {
     in_flight = false;
     for (Buffer& b : staging) free_buffer(b);
     staging.clear();
+  }
+
+  // RenderWare's blend functions (RwBlendFunction) as Vulkan factors.
+  static VkBlendFactor blend_factor(uint8_t f) {
+    switch (f) {
+      case RenderStates::kBlendZero: return VK_BLEND_FACTOR_ZERO;
+      case RenderStates::kBlendOne: return VK_BLEND_FACTOR_ONE;
+      case RenderStates::kBlendSrcColour: return VK_BLEND_FACTOR_SRC_COLOR;
+      case RenderStates::kBlendInvSrcColour: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+      case RenderStates::kBlendSrcAlpha: return VK_BLEND_FACTOR_SRC_ALPHA;
+      case RenderStates::kBlendInvSrcAlpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      case RenderStates::kBlendDestAlpha: return VK_BLEND_FACTOR_DST_ALPHA;
+      case RenderStates::kBlendInvDestAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+      case RenderStates::kBlendDestColour: return VK_BLEND_FACTOR_DST_COLOR;
+      case RenderStates::kBlendInvDestColour: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+      case RenderStates::kBlendSrcAlphaSat: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+      default: return VK_BLEND_FACTOR_ONE;
+    }
+  }
+
+  // The pipeline for immediate-mode batches drawn before the world: no
+  // depth test or writes (the world is drawn over them), the GS depth
+  // written so the merge takes their pixels, and the batch's blend when on.
+  VkPipeline immediate_pipeline(bool lines, bool blend, uint8_t src, uint8_t dst) {
+    if (blend && opts.gs_depth && !dev->independent_blend()) blend = false;
+    const uint32_t key = (lines ? 1u : 0u) | (blend ? 2u : 0u) | (blend ? (uint32_t(src) << 4 | uint32_t(dst) << 8) : 0u);
+    auto it = imm_pipelines.find(key);
+    if (it != imm_pipelines.end()) return it->second;
+    VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_module;
+    stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_module;
+    stages[1].pName = "main";
+    VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
+    VkSpecializationInfo spec{1, &sme, sizeof gs_depth_on, &gs_depth_on};
+    stages[1].pSpecializationInfo = &spec;
+    VkVertexInputBindingDescription vib{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription via[5] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, pos)},
+        {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(GpuVertex, uv)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, colour)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, night)},
+        {6, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(GpuVertex, normal)},
+    };
+    VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vib;
+    vis.vertexAttributeDescriptionCount = 5;
+    vis.pVertexAttributeDescriptions = via;
+    VkPipelineInputAssemblyStateCreateInfo ias{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ias.topology = lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vps.viewportCount = 1;
+    vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo mss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    mss.rasterizationSamples = samples;
+    VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    dss.depthTestEnable = VK_FALSE;
+    dss.depthWriteEnable = VK_FALSE;
+    VkPipelineColorBlendAttachmentState cba[2] = {};
+    cba[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    cba[1].colorWriteMask = cba[0].colorWriteMask;
+    if (blend) {
+      cba[0].blendEnable = VK_TRUE;
+      cba[0].srcColorBlendFactor = blend_factor(src);
+      cba[0].dstColorBlendFactor = blend_factor(dst);
+      cba[0].colorBlendOp = VK_BLEND_OP_ADD;
+      cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cbs.attachmentCount = opts.gs_depth ? 2 : 1;
+    cbs.pAttachments = cba;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vis;
+    gpci.pInputAssemblyState = &ias;
+    gpci.pViewportState = &vps;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &mss;
+    gpci.pDepthStencilState = &dss;
+    gpci.pColorBlendState = &cbs;
+    gpci.pDynamicState = &ds;
+    gpci.layout = layout;
+    gpci.renderPass = render_pass;
+    VkPipeline p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    imm_pipelines[key] = p;
+    return p;
+  }
+
+  bool reserve_imm(VkDeviceSize bytes) {
+    if (bytes <= imm_capacity) return true;
+    free_buffer(imm);
+    imm_capacity = 0;
+    const VkDeviceSize size = std::max<VkDeviceSize>(bytes * 2, 64 * 1024);
+    if (!make_buffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true, imm)) return false;
+    imm_capacity = size;
+    return true;
   }
 
   void begin() {
@@ -907,6 +1032,64 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const float right[3] = {at[1] * up[2] - at[2] * up[1], at[2] * up[0] - at[0] * up[2], at[0] * up[1] - at[1] * up[0]};
     for (int k = 0; k < 3; ++k) cam_rows[0][k] = right[k], cam_rows[1][k] = up[k], cam_rows[2][k] = at[k];
   }
+  // The GPU copy of a raster's texture, uploading it on first use.
+  auto texture = [&](uint32_t r) -> const GpuTexture* {
+    const TextureEntry& te = cache.texture(g, r, d.frame);
+    if (!te.ok) return nullptr;
+    auto ti = d.textures.find(te.id);
+    if (ti == d.textures.end()) {
+      GpuTexture gt;
+      if (!d.upload_texture(te.image, gt)) {
+        d.free_texture(gt);
+        return nullptr;
+      }
+      ti = d.textures.emplace(te.id, gt).first;
+    }
+    ti->second.last_used = d.frame;
+    return &ti->second;
+  };
+  // Immediate-mode batches drawn before the world (sky, clouds), in the
+  // game's order, unlit (the first item block), ahead of the atomics.
+  struct ImmDraw {
+    VkPipeline pipeline;
+    VkDescriptorSet set;
+    bool textured;
+    uint32_t first_index, index_count;
+  };
+  std::vector<ImmDraw> imm_draws;
+  std::vector<GpuVertex> imm_vertices;
+  std::vector<uint32_t> imm_indices;
+  for (const ImmediateBatch& b : frame.immediates) {
+    if (b.phase != ImmediateBatch::kBackground && b.phase != ImmediateBatch::kScene) continue;
+    VkDescriptorSet set = d.white.set;
+    bool tex_alpha = false;
+    const GpuTexture* t = b.states.raster ? texture(b.states.raster) : nullptr;
+    if (t) {
+      set = t->set;
+      tex_alpha = t->alpha;
+    }
+    const bool blend = b.states.vertex_alpha || tex_alpha;
+    const VkPipeline p = d.immediate_pipeline(b.primitive == ImmediateBatch::kLines, blend, b.states.src_blend,
+                                              b.states.dest_blend);
+    if (!p) continue;
+    const uint32_t base = uint32_t(imm_vertices.size());
+    for (const ImmediateVertex& v : b.vertices) {
+      GpuVertex gv{};
+      std::memcpy(gv.pos, v.pos, sizeof gv.pos);
+      gv.uv[0] = v.uv[0];
+      gv.uv[1] = v.uv[1];
+      for (int k = 0; k < 4; ++k) gv.colour[k] = uint8_t((((v.colour >> (8 * k)) & 0xFF) + 1) >> 1);  // 0x80 is 1.0
+      if (!b.states.vertex_alpha) gv.colour[3] = 0x80;
+      imm_vertices.push_back(gv);
+    }
+    const uint32_t first = uint32_t(imm_indices.size());
+    for (uint32_t i : b.indices) imm_indices.push_back(base + i);
+    imm_draws.push_back({p, set, t != nullptr, first, uint32_t(b.indices.size())});
+  }
+  if (!imm_draws.empty()) {
+    const float unlit[16] = {};  // ambient w = 0: unlit
+    item_data.insert(item_data.end(), unlit, unlit + 16);
+  }
   for (const DrawItem& item : frame.items) {
     const AtomicInfo& a = item.atomic;
     if (!item.drawn) {  // left to the game
@@ -982,22 +1165,6 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       const bool live = k < item.materials.size();
       const uint32_t raster = live ? item.materials[k].raster : m.raster;
       const uint32_t colour = live ? item.materials[k].colour : m.colour;
-      // The GPU copy of a raster's texture, uploading it on first use.
-      auto texture = [&](uint32_t r) -> const GpuTexture* {
-        const TextureEntry& te = cache.texture(g, r, d.frame);
-        if (!te.ok) return nullptr;
-        auto ti = d.textures.find(te.id);
-        if (ti == d.textures.end()) {
-          GpuTexture gt;
-          if (!d.upload_texture(te.image, gt)) {
-            d.free_texture(gt);
-            return nullptr;
-          }
-          ti = d.textures.emplace(te.id, gt).first;
-        }
-        ti->second.last_used = d.frame;
-        return &ti->second;
-      };
       VkDescriptorSet set = d.white.set;
       bool alpha = false;
       if (const GpuTexture* t = raster ? texture(raster) : nullptr) {
@@ -1023,6 +1190,15 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       draws.clear();
     } else {
       std::memcpy(d.items.mapped, item_data.data(), item_data.size() * 4);
+    }
+  }
+  const VkDeviceSize imm_vbytes = imm_vertices.size() * sizeof(GpuVertex);
+  if (!imm_draws.empty()) {
+    if (!d.reserve_imm(imm_vbytes + imm_indices.size() * 4)) {
+      imm_draws.clear();
+    } else {
+      std::memcpy(d.imm.mapped, imm_vertices.data(), imm_vbytes);
+      std::memcpy(static_cast<uint8_t*>(d.imm.mapped) + imm_vbytes, imm_indices.data(), imm_indices.size() * 4);
     }
   }
   // Uploads before drawing.
@@ -1061,6 +1237,35 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     VkDescriptorSet bound_env = d.white.set;
     vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 2, 1, &bound_env, 0, nullptr);
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    if (!imm_draws.empty()) {
+      const VkDeviceSize zero = 0;
+      vkCmdBindVertexBuffers(d.cmd, 0, 1, &d.imm.buffer, &zero);
+      vkCmdBindIndexBuffer(d.cmd, d.imm.buffer, imm_vbytes, VK_INDEX_TYPE_UINT32);
+      for (const ImmDraw& dr : imm_draws) {
+        if (dr.pipeline != bound_pipeline) {
+          vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dr.pipeline);
+          bound_pipeline = dr.pipeline;
+        }
+        if (dr.set != bound_set) {
+          vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 0, 1, &dr.set, 0, nullptr);
+          bound_set = dr.set;
+        }
+        PushConstants pc{};
+        std::memcpy(pc.mvp, vp_m.m, sizeof pc.mvp);
+        for (int k = 0; k < 4; ++k) pc.material[k] = 1.0f;
+        pc.flags[0] = 1.0f;
+        pc.flags[1] = dr.textured ? 1.0f : 0.0f;
+        pc.flags[3] = 0.0f;  // the unlit block
+        pc.depth[0] = frame.camera.z_scale;
+        pc.depth[1] = frame.camera.z_shift;
+        pc.depth[3] = 1.0f;
+        vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc,
+                           &pc);
+        vkCmdDrawIndexed(d.cmd, dr.index_count, 1, dr.first_index, 0, 0);
+        ++stats_.draws;
+      }
+    }
+    bound = nullptr;
     for (const Draw& dr : draws) {
       const VkPipeline want = dr.translucent ? (dr.geo->skinned ? d.blend_skin_pipeline : d.blend_pipeline)
                                              : (dr.geo->skinned ? d.skin_pipeline : d.pipeline);

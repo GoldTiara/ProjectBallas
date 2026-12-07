@@ -31,6 +31,45 @@ bool on_world_point(Context& c, uint32_t) {
   return false;
 }
 
+bool on_render_state(Context& c, uint32_t) {
+  if (g_collector) g_collector->render_state(c.gpr[4].uw[0], c.gpr[5].uw[0]);
+  return false;
+}
+
+bool on_sky_background(Context&, uint32_t) {
+  if (g_collector) g_collector->sky_begin();
+  return false;
+}
+
+bool on_scene_end(Context&, uint32_t) {
+  if (g_collector) g_collector->scene_end();
+  return false;
+}
+
+bool on_im3d_transform(Context& c, uint32_t) {
+  if (g_collector) g_collector->im3d_transform(c.gpr[4].uw[0], c.gpr[5].uw[0], c.gpr[6].uw[0]);
+  return false;
+}
+
+bool on_im3d_render(Context& c, uint32_t) {
+  if (!g_collector || !g_collector->im3d_render(c.gpr[4].uw[0], c.gpr[5].uw[0], c.gpr[6].uw[0])) return false;
+  c.gpr[2].ud[0] = 1;  // TRUE
+  return true;
+}
+
+bool on_batch_flush(Context& c, uint32_t) {
+  if (!g_collector) return false;
+  const uint32_t batch = c.gpr[4].uw[0];
+  uint32_t count = 0;
+  std::memcpy(&count, c.rdram + ((batch + off::kBatchCount) & 0x1FFFFFCu), 4);
+  if (!g_collector->batch_flush(batch)) return false;
+  // As the flush does: the batch is emptied and the count returned.
+  const uint32_t zero = 0;
+  std::memcpy(c.rdram + ((batch + off::kBatchCount) & 0x1FFFFFCu), &zero, 4);
+  c.gpr[2].ud[0] = count;
+  return true;
+}
+
 bool on_atomic_render(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t atomic = c.gpr[4].uw[0];
@@ -62,13 +101,22 @@ bool FrameCollector::install() {
   g_collector = this;
   return rt::set_entry_hook(0, sa::fn::kRenderFrame, on_render_frame) &&
          rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, on_atomic_render) &&
-         rt::set_entry_hook(0, sa::fn::kRenderListA, on_world_point);
+         rt::set_entry_hook(0, sa::fn::kRenderListA, on_world_point) &&
+         rt::set_entry_hook(0, sa::fn::kRenderStateSet, on_render_state) &&
+         rt::set_entry_hook(0, sa::fn::kRenderSkyBackground, on_sky_background) &&
+         rt::set_entry_hook(0, sa::fn::kSceneEnd, on_scene_end) &&
+         rt::set_entry_hook(0, sa::fn::kIm3DTransform, on_im3d_transform) &&
+         rt::set_entry_hook(0, sa::fn::kIm3DRenderIndexed, on_im3d_render) &&
+         rt::set_entry_hook(0, sa::fn::kBatchFlush, on_batch_flush);
 }
 
 void FrameCollector::uninstall() {
   rt::set_entry_hook(0, sa::fn::kRenderFrame, nullptr);
   rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, nullptr);
   rt::set_entry_hook(0, sa::fn::kRenderListA, nullptr);
+  for (uint32_t f : {sa::fn::kRenderStateSet, sa::fn::kRenderSkyBackground, sa::fn::kSceneEnd, sa::fn::kIm3DTransform,
+                     sa::fn::kIm3DRenderIndexed, sa::fn::kBatchFlush})
+    rt::set_entry_hook(0, f, nullptr);
   g_collector = nullptr;
 }
 
@@ -79,6 +127,9 @@ void FrameCollector::begin_frame() {
   }
   building_ = Frame();
   building_.number = ++frames_;
+  building_.immediates = std::move(background_);
+  background_.clear();
+  phase_ = ImmediateBatch::kScene;
   // A world point never reached (the packet was never sent) is dropped.
   pending_.clear();
   std::erase_if(resolved_, [this](const Marker& m) { return m.frame + kKeep <= frames_; });
@@ -91,6 +142,7 @@ const Frame* FrameCollector::find(uint64_t number) const {
 }
 
 void FrameCollector::world_marker(uint32_t packet_write) {
+  phase_ = ImmediateBatch::kWorld;
   if (!replace_ || !frames_) return;
   Marker m{frames_, packet_write};
   if ((packet_write >> 28) == 7) {
@@ -135,6 +187,46 @@ bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
   const bool skip = replace_ && item.drawn;
   building_.items.push_back(std::move(item));
+  return skip;
+}
+
+void FrameCollector::sky_begin() {
+  phase_ = ImmediateBatch::kBackground;
+  background_.clear();
+}
+
+void FrameCollector::im3d_transform(uint32_t vertices, uint32_t count, uint32_t matrix) {
+  if (!read_im3d_vertices(g_, vertices, count, matrix, im3d_vertices_)) im3d_vertices_.clear();
+}
+
+bool FrameCollector::im3d_render(uint32_t type, uint32_t indices, uint32_t count) {
+  ImmediateBatch batch;
+  if (!read_im3d_primitive(g_, type, indices, count, im3d_vertices_, batch)) return false;
+  return add_immediate(std::move(batch));
+}
+
+bool FrameCollector::batch_flush(uint32_t addr) {
+  if (!frames_) return false;
+  if (!building_.has_camera) {
+    std::string err;
+    building_.has_camera = read_camera(g_, 0, building_.camera, err);
+  }
+  ImmediateBatch batch;
+  if (!building_.has_camera || !read_batch(g_, addr, building_.camera, batch)) return false;
+  return add_immediate(std::move(batch));
+}
+
+bool FrameCollector::add_immediate(ImmediateBatch&& batch) {
+  if (!frames_) return false;
+  batch.phase = phase_;
+  batch.states = states_;
+  batch.replaced =
+      replace_ && (phase_ == ImmediateBatch::kBackground || phase_ == ImmediateBatch::kScene);
+  const bool skip = batch.replaced;
+  if (phase_ == ImmediateBatch::kBackground)
+    background_.push_back(std::move(batch));
+  else
+    building_.immediates.push_back(std::move(batch));
   return skip;
 }
 

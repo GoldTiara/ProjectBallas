@@ -36,6 +36,8 @@ constexpr uint32_t kDirectionalLightGp = 0x00D0;
 // kEnvMapDefaults). The vehicle mesh callback (0x5073C0) reads it.
 constexpr uint32_t kEnvMapPluginGp = 0xFFFFD3B4u;
 constexpr uint32_t kEnvMapDefaults = 0x00865150;
+// The game's primitive batch (sprites, triangles; flushed by fn::kBatchFlush).
+constexpr uint32_t kBatch = 0x00836CF0;
 }  // namespace var
 
 // Functions.
@@ -53,9 +55,15 @@ constexpr uint32_t kAtomicDefaultRender = 0x00379218;   // AtomicDefaultRenderCa
 constexpr uint32_t kAtomicSyncFrame = 0x0038CAC8;       // the atomic's frame sync callback
 constexpr uint32_t kPipelineExecute = 0x0036B878;       // RxPipelineExecute(pipeline, object, lock)
 constexpr uint32_t kPS2AllNodeBody = 0x003912A8;        // runs the PS2All callbacks below
-constexpr uint32_t kIm2DRenderPrimitive = 0x0036A410;   // probable
-constexpr uint32_t kIm3DRenderIndexed = 0x00369D28;     // (primType, ...), probable
+constexpr uint32_t kRenderStateSet = 0x0034FEF8;        // RwRenderStateSet(state, value)
+constexpr uint32_t kIm3DTransform = 0x0036A410;         // RwIm3DTransform(vertices, count, matrix, flags)
+constexpr uint32_t kIm3DRenderIndexed = 0x00369D28;     // RwIm3DRenderIndexedPrimitive(type, indices, count)
+constexpr uint32_t kIm3DEnd = 0x0036A4B8;               // RwIm3DEnd()
 constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): uploads to GS memory, probable
+// Immediate-mode drawing (ENGINE_MAP.md, "Immediate-mode drawing").
+constexpr uint32_t kRenderSkyBackground = 0x002EDD70;  // the sky gradient, just before kRenderFrame
+constexpr uint32_t kSceneEnd = 0x00246ED0;             // called right after kRenderFrame returns
+constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the game's primitive batch, empties it
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)
 constexpr uint32_t kAtomicRenderOther = 0x00291CA0;
@@ -157,6 +165,23 @@ constexpr uint32_t kMatFXType = 0x20;
 constexpr uint32_t kEnvMapScaleX = 0x00;
 constexpr uint32_t kEnvMapScaleY = 0x01;
 constexpr uint32_t kEnvMapShininess = 0x04;
+// The game's primitive batch (var::kBatch): a count, elements from +0x10
+// (at most 256, their size depending on the type) and the type.
+constexpr uint32_t kBatchCount = 0x00;
+constexpr uint32_t kBatchElements = 0x10;
+constexpr uint32_t kBatchType = 0x6810;            // uint8
+constexpr uint32_t kBatchMax = 256;
+// Batch types 1 and 2: sprites, 40 bytes: world position, width, height,
+// u0 v0 u1 v1 (u16, 4.12), RGBA8, cos and sin of the rotation.
+constexpr uint32_t kSpriteSize = 40;
+// Batch types 8 and 9: triangles, 60 bytes: three positions, three UV
+// pairs (s16, 4.12), three RGBA8.
+constexpr uint32_t kTriangleSize = 60;
+// RwIm3DVertex (PS2): position, normal, RGBA8 at +0x0C, u, v.
+constexpr uint32_t kIm3DVertexSize = 36;
+constexpr uint32_t kIm3DVertexColour = 0x0C;
+constexpr uint32_t kIm3DVertexU = 0x1C;
+constexpr uint32_t kIm3DVertexV = 0x20;
 // RwTexture.
 constexpr uint32_t kTextureRaster = 0x00;
 constexpr uint32_t kTextureName = 0x10;            // char[32]

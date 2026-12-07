@@ -253,7 +253,8 @@ an alpha-sorted list (`0x292340` from `0x2701D8`, walking the list at
 
 ## Immediate-mode drawing (sky, clouds, shadows, effects)
 
-Mapped, not yet used by the high-level renderer.
+The high-level renderer collects both paths (`src/hlr/immediate.*`) and,
+with `--hlr`, takes over everything drawn before the world point.
 
 - `0x34FEF8` is `RwRenderStateSet(state, value)`: 1 raster, 6 z test, 8 z
   write, 0xA/0xB source/destination blend, 0xC vertex alpha, 0xE fog,
@@ -280,9 +281,25 @@ Mapped, not yet used by the high-level renderer.
   RGBA8), added by `0x3C4DF0`: 113 a frame from the shadows (`0x117700`)
   and 42 from `0x298500`.
 
+A sprite's width and height are half sizes in screen pixels (of a 640x448
+screen) times the view distance, so in the camera's plane they span
+width x tan(half fov x) / 320 units (and likewise with 224 for the height)
+at any distance; the low clouds are 320 x 640 by 40 x 448 at 800 units
+ahead, at z = 40, following the camera. The rotation stores sin at +0x20
+and cos at +0x24.
+
+In a walk at sunrise the frame's immediate batches were: the sky (Im3D, 20
+vertices, no texture, blending off as vertex alpha is off); the three line
+lists (white, vertex alpha 0x02 to 0x52, between z 500 and 600); the low
+clouds (sprites, additive: source and destination blend one, no depth
+test); after the world point, shadows and other triangles (type 9, with
+depth test and no depth writes); after the frame function, sprites for
+the sun and coronas.
+
 Everything the GS draws before the world point (sky, clouds, the line
-lists) has to move to the high-level renderer together, since the merge
-there would cover it.
+lists) moves to the high-level renderer together, since the merge there
+would cover it: those batches are drawn first, without depth, writing a GS
+depth so the merge takes their pixels.
 
 ## Camera
 

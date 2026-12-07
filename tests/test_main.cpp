@@ -1103,12 +1103,111 @@ void test_collector() {
   CHECK(a != hlr::geometry_fingerprint(r.guest(), 0x4000));
 }
 
+// Immediate-mode drawing: render states, Im3D vertices and primitives, and
+// the game's primitive batch.
+void test_immediate() {
+  namespace off = game::sa::off;
+  Ram r;
+  auto wf = [&](uint32_t a, float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    r.w32(a, b);
+  };
+  hlr::RenderStates st;
+  st.set(hlr::RenderStates::kRaster, 0x1234);
+  st.set(hlr::RenderStates::kZWrite, 0);
+  st.set(hlr::RenderStates::kSrcBlend, hlr::RenderStates::kBlendOne);
+  st.set(hlr::RenderStates::kVertexAlpha, 1);
+  st.set(99, 5);  // unknown: ignored
+  CHECK(st.raster == 0x1234 && !st.zwrite && st.ztest && st.src_blend == hlr::RenderStates::kBlendOne &&
+        st.vertex_alpha);
+
+  // Two Im3D vertices moved by a matrix (scale 2, then +10 in x).
+  const uint32_t verts = 0x1000, matrix = 0x1100, idx = 0x1200;
+  for (uint32_t i = 0; i < 2; ++i) {
+    const uint32_t v = verts + i * off::kIm3DVertexSize;
+    wf(v, 1.0f + i);
+    wf(v + 4, 2.0f);
+    wf(v + 8, 3.0f);
+    r.w32(v + off::kIm3DVertexColour, 0x80FF0000u + i);
+    wf(v + off::kIm3DVertexU, 0.25f);
+    wf(v + off::kIm3DVertexV, 0.75f);
+  }
+  wf(matrix + 0, 2);
+  wf(matrix + 20, 2);
+  wf(matrix + 40, 2);
+  wf(matrix + 48, 10);
+  std::vector<hlr::ImmediateVertex> iv;
+  CHECK(hlr::read_im3d_vertices(r.guest(), verts, 2, matrix, iv));
+  CHECK(iv.size() == 2 && iv[1].pos[0] == 14.0f && iv[1].pos[1] == 4.0f && iv[1].pos[2] == 6.0f &&
+        iv[1].colour == 0x80FF0001u && iv[0].uv[0] == 0.25f && iv[0].uv[1] == 0.75f);
+  r.w16(idx, 0);
+  r.w16(idx + 2, 1);
+  r.w16(idx + 4, 1);
+  hlr::ImmediateBatch b;
+  CHECK(hlr::read_im3d_primitive(r.guest(), 1, idx, 3, iv, b));  // a line list: the odd index is dropped
+  CHECK(b.primitive == hlr::ImmediateBatch::kLines && b.indices.size() == 2 && b.indices[1] == 1);
+  CHECK(!hlr::read_im3d_primitive(r.guest(), 5, idx, 3, iv, b));  // a fan: not handled
+  r.w16(idx, 7);
+  CHECK(!hlr::read_im3d_primitive(r.guest(), 1, idx, 2, iv, b));  // index out of range
+
+  // The game's batch: one sprite facing the camera, unrotated.
+  hlr::CameraInfo cam;
+  cam.right[0] = -1;  // RenderWare's right points to the screen's left
+  cam.up[2] = 1;
+  cam.at[1] = 1;
+  cam.view_window[0] = 0.5f;
+  cam.view_window[1] = 0.5f;
+  const uint32_t batch = 0x2000, e = batch + off::kBatchElements;
+  r.w32(batch + off::kBatchCount, 1);
+  r.bytes[batch + off::kBatchType] = 1;
+  wf(e, 100);
+  wf(e + 4, 200);
+  wf(e + 8, 30);
+  wf(e + 0x0C, 640);  // half width 640 * 0.5 / 320 = 1
+  wf(e + 0x10, 896);  // half height 896 * 0.5 / 224 = 2
+  r.w16(e + 0x14, 0);
+  r.w16(e + 0x16, 0);
+  r.w16(e + 0x18, 0x1000);
+  r.w16(e + 0x1A, 0x800);
+  r.w32(e + 0x1C, 0xFF102030u);
+  wf(e + 0x20, 0);  // sin
+  wf(e + 0x24, 1);  // cos
+  CHECK(hlr::read_batch(r.guest(), batch, cam, b));
+  CHECK(b.source == 1 && b.vertices.size() == 4 && b.indices.size() == 6);
+  // The first corner is the top left: 1 to the screen's left, 2 up.
+  CHECK(b.vertices[0].pos[0] == 99.0f && b.vertices[0].pos[1] == 200.0f && b.vertices[0].pos[2] == 32.0f &&
+        b.vertices[0].uv[0] == 0.0f && b.vertices[0].uv[1] == 0.0f && b.vertices[2].pos[0] == 101.0f &&
+        b.vertices[2].pos[2] == 28.0f && b.vertices[2].uv[0] == 1.0f && b.vertices[2].uv[1] == 0.5f &&
+        b.vertices[0].colour == 0xFF102030u);
+
+  // Triangles: three positions, UVs in 4.12, colours.
+  r.bytes[batch + off::kBatchType] = 9;
+  for (uint32_t k = 0; k < 3; ++k) {
+    wf(e + 12 * k, float(k));
+    wf(e + 12 * k + 4, 0);
+    wf(e + 12 * k + 8, 0);
+    r.w16(e + 0x24 + 4 * k, uint16_t(0x1000 * k));
+    r.w16(e + 0x26 + 4 * k, uint16_t(int16_t(-0x800)));
+    r.w32(e + 0x30 + 4 * k, 0x11223300u + k);
+  }
+  CHECK(hlr::read_batch(r.guest(), batch, cam, b));
+  CHECK(b.source == 9 && b.vertices.size() == 3 && b.vertices[2].pos[0] == 2.0f && b.vertices[2].uv[0] == 2.0f &&
+        b.vertices[1].uv[1] == -0.5f && b.vertices[2].colour == 0x11223302u);
+  r.bytes[batch + off::kBatchType] = 3;  // not understood
+  CHECK(!hlr::read_batch(r.guest(), batch, cam, b));
+  r.bytes[batch + off::kBatchType] = 9;
+  r.w32(batch + off::kBatchCount, 0);  // empty
+  CHECK(!hlr::read_batch(r.guest(), batch, cam, b));
+}
+
 }  // namespace hlr_test
 
 static void test_hlr() {
   hlr_test::test_geometry();
   hlr_test::test_texture();
   hlr_test::test_collector();
+  hlr_test::test_immediate();
 }
 
 static void test_vif_unpack() {

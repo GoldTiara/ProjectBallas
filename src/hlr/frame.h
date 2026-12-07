@@ -23,6 +23,7 @@
 #include "hlr/atomic.h"
 #include "hlr/camera.h"
 #include "hlr/guest.h"
+#include "hlr/immediate.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
 #include "hlr/skin.h"
@@ -96,6 +97,9 @@ struct Frame {
   bool has_camera = false;
   CameraInfo camera;
   std::vector<DrawItem> items;
+  // Immediate-mode batches, in the order the game drew them (the sky
+  // gradient, drawn just before the frame function, first).
+  std::vector<ImmediateBatch> immediates;
 };
 
 class FrameCollector {
@@ -116,6 +120,19 @@ class FrameCollector {
   void begin_frame();
   // `gp` is the game's gp register (for the vehicle being drawn's paint).
   bool atomic(uint32_t addr, uint32_t gp = 0);
+
+  // Immediate-mode drawing (see immediate.h). The game sets a render state;
+  // starts the sky (the background phase, before the frame function);
+  // transforms Im3D vertices and draws them; flushes its primitive batch;
+  // returns from the frame function. The draw calls return true when the
+  // game should skip drawing: with replace on, for everything before the
+  // world point that the high-level renderer can draw.
+  void render_state(uint32_t state, uint32_t value) { states_.set(state, value); }
+  void sky_begin();
+  void im3d_transform(uint32_t vertices, uint32_t count, uint32_t matrix);
+  bool im3d_render(uint32_t type, uint32_t indices, uint32_t count);
+  bool batch_flush(uint32_t batch);
+  void scene_end() { phase_ = ImmediateBatch::kPost; }
 
   // The last complete frame, or nullptr before the first one.
   const Frame* latest() const { return complete_.empty() ? nullptr : &complete_.back(); }
@@ -143,6 +160,12 @@ class FrameCollector {
   uint64_t frames_ = 0;
   bool replace_ = false;
   std::vector<Marker> pending_, resolved_;
+  // Immediate-mode state.
+  RenderStates states_;
+  ImmediateBatch::Phase phase_ = ImmediateBatch::kPost;
+  std::vector<ImmediateVertex> im3d_vertices_;
+  std::vector<ImmediateBatch> background_;  // drawn before the frame function: the next frame's
+  bool add_immediate(ImmediateBatch&& batch);
 };
 
 // True for the atomic pipelines the high-level renderer draws itself
