@@ -251,6 +251,39 @@ an alpha-sorted list (`0x292340` from `0x2701D8`, walking the list at
 `0x7B81B0` with `0x292740`), whose per-atomic callback is the stub
 `0x292350`, a `j` to `AtomicDefaultRenderCallBack`.
 
+## Immediate-mode drawing (sky, clouds, shadows, effects)
+
+Mapped, not yet used by the high-level renderer.
+
+- `0x34FEF8` is `RwRenderStateSet(state, value)`: 1 raster, 6 z test, 8 z
+  write, 0xA/0xB source/destination blend, 0xC vertex alpha, 0xE fog,
+  0x14 cull.
+- RenderWare Im3D: `0x36A410` `RwIm3DTransform(vertices, count, matrix,
+  flags)` (36-byte vertices: position at +0x00, RGBA8 at +0x0C, u and v at
+  +0x1C and +0x20; it ORs 0x18 into the flags), `0x369D28`
+  `RwIm3DRenderIndexedPrimitive(type, indices, count)` (3 triangle list, 1
+  line list), `0x36A4B8` `RwIm3DEnd`. About seven batches a frame.
+- The sky gradient is `0x2EDD70`, called just before `0x246C00`: it fills
+  the game's temporary buffer (vertices at gp + 0x1294, u16 indices at the
+  pointer in gp - 0x34B4, counts at gp + 0x158 and gp + 0x154) with five
+  world-space quads around the camera (`0x2ED9C0` adds one) and draws them
+  through `0x2F5CF0` with Im3D (no texture, no depth test or write).
+  `0x2E1260` draws three Im3D line lists inside `0x246C00`.
+- The game's own primitive batch at `0x836CF0`: count at +0x00, elements
+  from +0x10 (at most 256), element type at +0x6810. `0x3C5000` flushes it
+  (jump table at `0x651160`, one renderer per type, through VU1 pipelines)
+  and zeroes the count; `0x3C52C0` changes the type (flushing first).
+  Types 1 and 2 are sprites (40 bytes: world position, width, height, u0
+  v0 u1 v1 as u16 4.12, RGBA8, then cos and sin of the rotation), added by
+  `0x3C45D0`; the clouds (`0x2EC370`) use them. Types 8 and 9 are
+  triangles (60 bytes: three positions, three s16 4.12 UV pairs, three
+  RGBA8), added by `0x3C4DF0`: 113 a frame from the shadows (`0x117700`)
+  and 42 from `0x298500`.
+
+Everything the GS draws before the world point (sky, clouds, the line
+lists) has to move to the high-level renderer together, since the merge
+there would cover it.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`
