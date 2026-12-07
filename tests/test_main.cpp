@@ -1118,9 +1118,11 @@ void test_immediate() {
   st.set(hlr::RenderStates::kZWrite, 0);
   st.set(hlr::RenderStates::kSrcBlend, hlr::RenderStates::kBlendOne);
   st.set(hlr::RenderStates::kVertexAlpha, 1);
+  st.set(hlr::RenderStates::kFog, 1);
+  st.set(hlr::RenderStates::kFogColour, 0xFF102030u);
   st.set(99, 5);  // unknown: ignored
   CHECK(st.raster == 0x1234 && !st.zwrite && st.ztest && st.src_blend == hlr::RenderStates::kBlendOne &&
-        st.vertex_alpha);
+        st.vertex_alpha && st.fog && st.fog_colour == 0xFF102030u);
 
   // Two Im3D vertices moved by a matrix (scale 2, then +10 in x).
   const uint32_t verts = 0x1000, matrix = 0x1100, idx = 0x1200;

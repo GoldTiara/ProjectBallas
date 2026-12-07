@@ -89,7 +89,7 @@ constexpr const char* kUsage =
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
-    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view]\n";
+    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n";
 
 namespace {
 
@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
   bool hlr_on = false, hlr_view = false;  // high-level renderer (experimental), and whether the window shows it
+  bool hlr_ab = false;  // --hlr-ab: the world alternates between the renderers every --dump-every vblanks
   bool no_audio = false;
   std::string audio_wav;
   for (int i = 1; i < argc; ++i) {
@@ -157,6 +158,7 @@ int main(int argc, char** argv) {
     else if (a == "--headless") headless = true;
     else if (a == "--hlr") hlr_on = true;
     else if (a == "--hlr-view") hlr_on = hlr_view = true;
+    else if (a == "--hlr-ab") hlr_on = hlr_ab = true;
     else if (a == "--no-audio") no_audio = true;
     else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
     else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
@@ -464,6 +466,13 @@ int main(int argc, char** argv) {
   kernel.set_vblank_hook([&] {
     // The recompiled code registers its functions at boot: hook them after.
     if (hlr_frames && !hlr_hooked) hlr_hooked = hlr_frames->install();
+    // --hlr-ab: for comparing the renderers on (nearly) the same scene, the
+    // world is drawn by the PS2 renderer for one --dump-every period and by
+    // the high-level one for the next, so dumped frames alternate.
+    if (hlr_ab && hlr_frames && hlr_merge) {
+      const bool on = kernel.stats().vblanks / uint64_t(std::max(1, frame_every)) % 2 == 1;
+      if (on != hlr_replace) hlr_frames->set_replace(hlr_replace = on);
+    }
     if (frame_trace) frame_trace->vblank(c, kernel.stats().vblanks);
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (have_window) in = merge(in, display.pad());

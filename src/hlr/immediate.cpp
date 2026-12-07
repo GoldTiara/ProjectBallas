@@ -19,6 +19,7 @@ void RenderStates::set(uint32_t state, uint32_t value) {
     case kDestBlend: dest_blend = uint8_t(value); break;
     case kVertexAlpha: vertex_alpha = value != 0; break;
     case kFog: fog = value != 0; break;
+    case kFogColour: fog_colour = value; break;
     case kCull: cull = uint8_t(value); break;
     default: break;
   }

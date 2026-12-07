@@ -58,8 +58,17 @@ struct PushConstants {
   // GS depth = depth[0] / view distance + depth[1]; [2]: environment map
   // coefficient; [3]: the material's ambient coefficient.
   float depth[4];
+  // [0]: 1 if the draw is fogged; [1]: 1 for the building pipeline's
+  // prelight formula; [2]: 1 if the mesh has night colours.
+  float fog[4];
 };
-static_assert(sizeof(PushConstants) == 112);
+static_assert(sizeof(PushConstants) == 128);  // Vulkan's guaranteed minimum
+
+// The per-frame storage buffer's first blocks (vec4 indices): the frame's
+// globals, then the data of unlit items.
+constexpr uint32_t kGlobalsBlock = 0;
+constexpr uint32_t kUnlitBlock = 3;
+static_assert(kUnlitBlock == kGlobalsBlock + 3, "the globals are three vec4s");
 
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -72,6 +81,7 @@ struct GpuMesh {
   int32_t vertex_offset = 0;
   uint32_t raster = 0, colour = 0;
   bool vertex_colours = false;
+  bool night_colours = false;  // a day/night prelight pair
 };
 
 struct GpuGeometry {
@@ -445,6 +455,7 @@ struct VulkanRenderer::Impl {
       gm.raster = e.rasters[k];
       gm.colour = e.colours[k];
       gm.vertex_colours = (m.attrs & kAttrColour) != 0;
+      gm.night_colours = gm.vertex_colours && (m.attrs & kAttrNightColour) != 0;
       out.meshes.push_back(gm);
       for (const Vertex& v : m.vertices) {
         GpuVertex g;
@@ -1036,6 +1047,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     float env_coefficient;
     bool translucent;  // blended (material alpha below 255)
     float ambient;     // the material's ambient coefficient
+    bool building;     // drawn by the building pipeline (its own colour formula)
   };
   std::vector<Draw> draws;
   // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
@@ -1076,6 +1088,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     bool textured;
     uint32_t first_index, index_count;
     bool after_world;
+    bool fogged;  // the batch's fog render state
   };
   std::vector<ImmDraw> imm_draws;
   std::vector<GpuVertex> imm_vertices;
@@ -1113,9 +1126,17 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     }
     const uint32_t first = uint32_t(imm_indices.size());
     for (uint32_t i : b.indices) imm_indices.push_back(base + i);
-    imm_draws.push_back({p, set, t != nullptr, first, uint32_t(b.indices.size()), after_world});
+    imm_draws.push_back({p, set, t != nullptr, first, uint32_t(b.indices.size()), after_world, b.states.fog});
   }
-  if (!imm_draws.empty()) {
+  // The frame's globals (kGlobalsBlock): the fog colour (w: 1 if the world
+  // is fogged); the fog and far planes, the building pipeline's day/night
+  // balance and night alpha weight; its ambient colour. Then the unlit
+  // block (kUnlitBlock).
+  {
+    const float globals[12] = {frame.fog_colour[0], frame.fog_colour[1], frame.fog_colour[2], frame.fog ? 1.0f : 0.0f,
+                               frame.camera.fog_plane, frame.camera.far_plane, frame.night_balance, frame.night_alpha,
+                               frame.building_ambient[0], frame.building_ambient[1], frame.building_ambient[2], 0.0f};
+    item_data.insert(item_data.end(), globals, globals + 12);
     const float unlit[16] = {};  // ambient w = 0: unlit
     item_data.insert(item_data.end(), unlit, unlit + 16);
   }
@@ -1209,7 +1230,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         }
       const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
       draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient,
-                       translucent, live ? item.materials[k].ambient : 1.0f});
+                       translucent, live ? item.materials[k].ambient : 1.0f, a.pipeline == game::sa::pipe::kBuilding});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).
@@ -1290,10 +1311,11 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         for (int k = 0; k < 4; ++k) pc.material[k] = 1.0f;
         pc.flags[0] = 1.0f;
         pc.flags[1] = dr.textured ? 1.0f : 0.0f;
-        pc.flags[3] = 0.0f;  // the unlit block
+        pc.flags[3] = float(kUnlitBlock);
         pc.depth[0] = frame.camera.z_scale;
         pc.depth[1] = frame.camera.z_shift;
         pc.depth[3] = 1.0f;
+        pc.fog[0] = dr.fogged ? 1.0f : 0.0f;
         vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc,
                            &pc);
         vkCmdDrawIndexed(d.cmd, dr.index_count, 1, dr.first_index, 0, 0);
@@ -1343,6 +1365,9 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.depth[1] = frame.camera.z_shift;
       pc.depth[2] = dr.env_coefficient;
       pc.depth[3] = dr.ambient;
+      pc.fog[0] = frame.fog ? 1.0f : 0.0f;
+      pc.fog[1] = dr.building && dr.mesh->vertex_colours ? 1.0f : 0.0f;
+      pc.fog[2] = dr.mesh->night_colours ? 1.0f : 0.0f;
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;

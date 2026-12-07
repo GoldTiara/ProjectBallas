@@ -16,9 +16,14 @@ layout(push_constant) uniform Params {
   vec4 flags;     // x: vertex colours present, y: texture present, z: alpha reference, w: the item's data
   vec4 depth;     // x, y: the GS depth of view distance w is x / w + y; z: environment map coefficient;
                   // w: the material's ambient coefficient
+  vec4 fog;       // x: 1 if the draw is fogged; y: 1 for the building pipeline's prelight; z: 1 with night colours
 } p;
 
-// Every item's data for the frame, from index flags.w: the ambient light
+// The frame's globals come first: the fog colour (w: 1 if the world is
+// fogged); the fog and far planes (x, y), the building pipeline's day/night
+// balance (z) and night alpha weight (w); its ambient colour (xyz, as
+// byte / 255.1). Every item's data for the
+// frame follows, from index flags.w: the ambient light
 // (w: 0 if the item is unlit, else 1 + its directional light count), the
 // rows of the matrix that turns its normals into camera space, each
 // directional light's colour and the direction it shines in, in the
@@ -45,6 +50,7 @@ vec3 bone_point(uint b, vec4 v) {
 layout(location = 0) out vec2 out_uv;
 layout(location = 1) out vec4 out_colour;
 layout(location = 2) out vec3 out_view_normal;  // for environment maps
+layout(location = 3) out vec4 out_fog;          // the fog colour, and how much of the fragment is kept (a)
 
 void main() {
 #ifdef SKINNED
@@ -63,7 +69,32 @@ void main() {
 #endif
   gl_Position = p.mvp * vec4(pos, 1.0);
   out_uv = in_uv;
+  // RenderWare's linear fog: none before the camera's fog plane, all of
+  // the fog colour at its far plane.
+  const vec4 fog_colour = items.data[0];
+  const vec2 planes = items.data[1].xy;
+  out_fog = vec4(fog_colour.rgb, 1.0);
+  if (p.fog.x > 0.5 && fog_colour.w > 0.5 && planes.y > planes.x)
+    out_fog.a = clamp((planes.y - gl_Position.w) / (planes.y - planes.x), 0.0, 1.0);
   vec4 c = p.flags.x > 0.5 ? min(in_colour * 2.0, vec4(1.0)) : vec4(1.0);
+  vec4 material = p.material;
+  if (p.fog.y > 0.5) {
+    // The building pipeline's VU program, in bytes: the prelight (day and
+    // night blended by the balance, the alpha by its own weight) times the
+    // material colour, plus the ambient colour times the material's ambient
+    // coefficient, clamped to 255. The material colour is scaled by 1/507
+    // when textured (the GS then doubles it: 128 is 1.0) and 1/255 when
+    // not, so the prelight comes out at byte / 255 either way; the ambient
+    // does not, and counts twice as much on textured meshes.
+    const vec4 dn = items.data[1];
+    const vec4 weight = p.fog.z > 0.5 ? vec4(dn.zzz, dn.w) : vec4(0.0);
+    const vec4 prelight = mix(in_colour, in_night, weight);
+    const bool textured = p.flags.y > 0.5;
+    const vec3 ambient = items.data[2].rgb * 255.0 * p.depth.w / (textured ? 128.0 : 255.0);
+    c.rgb = min(prelight.rgb * p.material.rgb + ambient, vec3(textured ? 255.0 / 128.0 : 1.0));
+    c.a = prelight.a * p.material.a;
+    material = vec4(1.0);
+  }
   const uint item = uint(p.flags.w);
   const vec4 ambient = items.data[item];
   out_view_normal = vec3(dot(normal, items.data[item + 1u].xyz), dot(normal, items.data[item + 2u].xyz),
@@ -79,5 +110,5 @@ void main() {
       light += items.data[item + 4u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 5u + 2u * i].xyz));
     c.rgb = min(light, vec3(1.0));
   }
-  out_colour = c * p.material;
+  out_colour = c * material;
 }

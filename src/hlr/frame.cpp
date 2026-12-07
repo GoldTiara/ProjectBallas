@@ -127,6 +127,13 @@ void FrameCollector::begin_frame() {
   }
   building_ = Frame();
   building_.number = ++frames_;
+  // Clamped to 0..1 (and NaN to 0): read from memory the game may be
+  // writing.
+  auto unit = [](float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; };
+  building_.night_balance = unit(g_.f32(sa::var::kGp + sa::var::kNightBalanceGp));
+  building_.night_alpha = unit(1.0f - g_.f32(sa::var::kGp + sa::var::kDayAlphaGp));
+  for (int k = 0; k < 3; ++k)
+    building_.building_ambient[k] = float(g_.u8(sa::var::kGp + sa::var::kBuildingAmbientGp + k)) / 255.1f;
   building_.immediates = std::move(background_);
   background_.clear();
   phase_ = ImmediateBatch::kScene;
@@ -185,6 +192,10 @@ bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   if (!read_draw_item(g_, addr, gp, item)) return false;
   std::string err;
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
+  if (building_.items.empty()) {
+    building_.fog = states_.fog;
+    for (int k = 0; k < 3; ++k) building_.fog_colour[k] = float((states_.fog_colour >> (16 - 8 * k)) & 0xFF) / 255.0f;
+  }
   const bool skip = replace_ && item.drawn;
   building_.items.push_back(std::move(item));
   return skip;

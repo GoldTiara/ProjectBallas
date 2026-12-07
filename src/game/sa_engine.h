@@ -36,6 +36,16 @@ constexpr uint32_t kDirectionalLightGp = 0x00D0;
 // kEnvMapDefaults). The vehicle mesh callback (0x5073C0) reads it.
 constexpr uint32_t kEnvMapPluginGp = 0xFFFFD3B4u;
 constexpr uint32_t kEnvMapDefaults = 0x00865150;
+// The building pipeline's colour constants, uploaded by its mesh callback
+// (0x4CEF00) to VU memory 0x3CE and 0x3CF with every mesh: the day/night
+// balance (float, gp + 0x1470: 0 by day, 1 at night, between around dawn
+// and dusk) that blends each vertex's day and night prelight; one minus
+// gp + 0xC4C (float), the weight of the night alpha; and an ambient colour
+// (RGB bytes at gp - 0x2F80) added to every vertex, times the material's
+// ambient coefficient. ENGINE_MAP.md has the VU program's formula.
+constexpr uint32_t kNightBalanceGp = 0x1470;
+constexpr uint32_t kDayAlphaGp = 0x0C4C;
+constexpr uint32_t kBuildingAmbientGp = 0xFFFFD080u;
 // The game's primitive batch (sprites, triangles; flushed by fn::kBatchFlush).
 constexpr uint32_t kBatch = 0x00836CF0;
 }  // namespace var

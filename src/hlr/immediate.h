@@ -26,6 +26,7 @@ struct RenderStates {
     kDestBlend = 11,
     kVertexAlpha = 12,
     kFog = 14,
+    kFogColour = 15,
     kCull = 20,
   };
   // RwBlendFunction values.
@@ -46,6 +47,7 @@ struct RenderStates {
   bool ztest = true, zwrite = true, vertex_alpha = false, fog = false;
   uint8_t src_blend = kBlendSrcAlpha, dest_blend = kBlendInvSrcAlpha;
   uint8_t cull = 1;  // 1 none, 2 back, 3 front
+  uint32_t fog_colour = 0;  // RenderWare's packing: A << 24 | R << 16 | G << 8 | B
 
   // Applies one RwRenderStateSet call (unknown states are ignored).
   void set(uint32_t state, uint32_t value);

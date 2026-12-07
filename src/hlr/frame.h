@@ -96,6 +96,17 @@ struct Frame {
   uint64_t number = 0;
   bool has_camera = false;
   CameraInfo camera;
+  // The building pipeline's colour constants (sa::var::kNightBalanceGp):
+  // how far the prelight is blended towards the night colours, the weight
+  // of the night alpha, and the ambient colour added (0 to 1, as the game
+  // scales it: byte / 255.1).
+  float night_balance = 0.0f;
+  float night_alpha = 1.0f;
+  float building_ambient[3] = {};
+  // The fog render states when the first atomic was drawn: whether the
+  // world is fogged and the colour (0 to 1).
+  bool fog = false;
+  float fog_colour[3] = {};
   std::vector<DrawItem> items;
   // Immediate-mode batches, in the order the game drew them (the sky
   // gradient, drawn just before the frame function, first).

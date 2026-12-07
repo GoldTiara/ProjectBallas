@@ -226,6 +226,35 @@ properties are at `RpMaterial` + 0x0C (ambient, specular, diffuse); car
 bodies have an ambient coefficient of 0.5 (0.2 on some dark parts), which
 scales the ambient light.
 
+## Building colours (day and night)
+
+The building pipeline's mesh callback (`0x4CEF00`) uploads, with every
+mesh, the constants its VU program colours vertices with: VU memory 0x3CE
+holds the day/night balance (gp + 0x1470: 0 by day, 1 at night, between
+around dawn and dusk; 0.27 at 06:44) and one minus gp + 0xC4C (0 by day,
+about 1 at midnight, though the "always midnight" cheat leaves it at 0);
+0x3CF an ambient colour, the bytes at gp - 0x2F80 divided by 255.1 (dark
+grey by day, (20, 20, 37) at midnight). Then 0x3FB gets the material colour
+times 1/507 when the material has a texture or 1/255 when not (alpha
+always times 1/507, the float at gp - 0x7EF4), and 0x3FC the material's
+ambient coefficient times 255 (gp - 0x7EF0).
+
+The microprogram for meshes with day and night colours (at `0x170` in VU1
+memory) splits each V4-16 colour into its day byte (low) and night byte
+(high), and computes, in bytes:
+
+    rgb = min(mix(day, night, balance) * material + ambient * 255 * coefficient, 255)
+    a   = mix(day alpha, night alpha, 1 - [gp + 0xC4C]) * material alpha
+
+The variant for RGBA prelight (V4-8) is the same without the night colour.
+The GS then modulates the texture by the colour with 128 as 1.0, so on a
+textured mesh the prelight comes out at byte / 255 times the material
+colour, as it does untextured, while the ambient term counts twice as much
+and the sum can brighten the texture up to twice. Reading the prelight with
+0x80 as 1.0, as the high-level renderer first did, made buildings twice as
+bright where the prelight is below 0x80 and left them black at night where
+the ambient colour is what lights them.
+
 ## Environment maps
 
 A material's MatFX data is at `RpMaterial` + 0x1C (0 without effects). The
@@ -329,6 +358,14 @@ and +0x90 (1677758.75 and -2050.5): the GS depth of a point at view distance
 w is zScale / w + zShift, about 0xFFF971 at the near plane and 1678 at the
 far one.
 
+Fog is RenderWare's: with the fog render state on (`RwRenderStateSet`
+state 14), a vertex keeps all of its colour up to the camera's fog distance
+and none of it at the far plane, linearly between, and the rest is the fog
+colour (state 15, packed as A << 24 | R << 16 | G << 8 | B). The game sets
+both from its time cycle every frame: (191, 145, 103) with the fog from 40
+units at dawn, (5, 5, 16) from about 100 units at night; the far plane
+stays near 450.
+
 `ballas-hlr-export` writes this camera next to the scene, and
 `tools/frame-trace/render_blender.py` renders the scene through it in Blender.
 The result lines up with the frame the PS2 renderer drew at the same vblank:
@@ -342,6 +379,8 @@ colour filter.
   with water, peds close up, night lighting and the HUD on screen.
 - Where the light colours come from (the time cycle and each entity's
   brightness), the extra point lights, and the vehicle environment map.
+  The building pipeline's colour constants are mapped (see "Building
+  colours"), but not the code that computes them from the time cycle.
 - The colour filter and the distant-scene blur, which the PC port does in
   shaders. The colour filter runs between `0x246ED0` and `0x246FC0` (see the
   frame's DMA packet above).
