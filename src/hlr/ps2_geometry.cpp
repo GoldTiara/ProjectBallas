@@ -204,6 +204,18 @@ bool decode_mesh_template(const Guest& g, uint32_t tmpl, float scale, Mesh& out,
   return flush_batch(batch, scale, out, error);
 }
 
+bool geometry_instanced(const Guest& g, uint32_t geometry) {
+  if (!g.valid(geometry, 0x70) || !(g.u32(geometry + off::kGeometryFlags) & 0x01000000)) return false;
+  const uint32_t header = g.u32(geometry + off::kGeometryMeshHeader);
+  const uint32_t native = g.u32(geometry + off::kGeometryNativeData);
+  if (!g.valid(header, 16) || !g.valid(native, 4)) return false;
+  const uint32_t meshes = g.u32(header + off::kMeshHeaderCount) & 0xFFFF;
+  if (meshes == 0 || meshes > 256 || g.u32(native) != meshes || !g.valid(native, 4 + 4 * meshes)) return false;
+  for (uint32_t k = 0; k < meshes; ++k)
+    if (!g.valid(g.u32(native + 4 + 4 * k), off::kResEntryTemplate + 4)) return false;
+  return true;
+}
+
 bool decode_geometry(const Guest& g, uint32_t geometry, float scale, std::vector<GeometryMesh>& out,
                      std::string& error) {
   if (!g.valid(geometry, 0x70)) { error = "geometry out of memory"; return false; }

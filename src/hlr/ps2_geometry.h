@@ -73,6 +73,11 @@ struct GeometryMesh {
   Mesh mesh;
 };
 
+// True when every mesh of the geometry has its instance data: the game
+// builds it the first time the geometry is drawn, so an atomic the game has
+// never drawn must be drawn by the game once before it can be decoded.
+bool geometry_instanced(const Guest& g, uint32_t geometry);
+
 // Decodes every mesh of the native geometry at `geometry`.
 bool decode_geometry(const Guest& g, uint32_t geometry, float position_scale, std::vector<GeometryMesh>& out,
                      std::string& error);

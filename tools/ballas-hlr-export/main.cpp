@@ -24,6 +24,7 @@
 #include "hlr/vulkan/hlr_vulkan.h"
 #include "hlr/guest.h"
 #include "hlr/ps2_geometry.h"
+#include "hlr/skin.h"
 #include "hlr/ps2_texture.h"
 
 using namespace ballas;
@@ -132,6 +133,9 @@ int main(int argc, char** argv) {
       ++failed;
       continue;
     }
+    // A skinned atomic: put its vertices where its bones are.
+    std::vector<hlr::BoneMatrix> bones;
+    const bool skinned = info.pipeline == game::sa::pipe::kSkinPed && hlr::read_skin_bones(g, a, bones, err);
     // Check the decoded positions against the atomic's bounding sphere.
     float worst = 0;
     for (const auto& m : meshes)
@@ -169,10 +173,24 @@ int main(int argc, char** argv) {
       }
       obj += "usemtl " + name + "\n";
       for (const auto& v : m.mesh.vertices) {
-        float w[3];
-        for (int c = 0; c < 3; ++c)
-          w[c] = v.pos[0] * info.world[0][c] + v.pos[1] * info.world[1][c] + v.pos[2] * info.world[2][c] +
-                 info.world[3][c];
+        float w[3] = {0, 0, 0};
+        if (skinned) {
+          // Relative to the atomic's position, and with the weights made to
+          // sum to one (see the high-level renderer).
+          float total = 0;
+          for (int k = 0; k < 4; ++k) {
+            if (v.weights[k] == 0 || v.bones[k] >= bones.size()) continue;
+            float q[3];
+            hlr::transform_point(bones[v.bones[k]], v.pos, q);
+            for (int c = 0; c < 3; ++c) w[c] += v.weights[k] * (q[c] - info.world[3][c]);
+            total += v.weights[k];
+          }
+          for (int c = 0; c < 3; ++c) w[c] = (total > 0 ? w[c] / total : 0) + info.world[3][c];
+        } else {
+          for (int c = 0; c < 3; ++c)
+            w[c] = v.pos[0] * info.world[0][c] + v.pos[1] * info.world[1][c] + v.pos[2] * info.world[2][c] +
+                   info.world[3][c];
+        }
         std::snprintf(line, sizeof line, "v %.4f %.4f %.4f\nvt %.5f %.5f\n", w[0], w[1], w[2], v.uv[0],
                       1.0f - v.uv[1]);
         obj += line;
@@ -213,7 +231,7 @@ int main(int argc, char** argv) {
     frame.has_camera = hlr::read_camera(g, 0, frame.camera, err);
     for (uint32_t a : atomics) {
       hlr::DrawItem item;
-      if (hlr::read_atomic(g, a, item.atomic, err)) frame.items.push_back(item);
+      if (hlr::read_draw_item(g, a, game::sa::var::kGp, item)) frame.items.push_back(std::move(item));
     }
     hlr::VulkanRenderer::Options opts;
     opts.width = render_w;

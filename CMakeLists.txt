@@ -35,6 +35,7 @@ add_library(ballas_core STATIC
   src/hlr/frame.cpp
   src/hlr/ps2_geometry.cpp
   src/hlr/ps2_texture.cpp
+  src/hlr/skin.cpp
   src/vu/vif.cpp
   src/gs/gs_memory.cpp
   src/gs/gs.cpp
@@ -125,6 +126,18 @@ foreach(shader hlr.vert hlr.frag)
     VERBATIM)
   list(APPEND BALLAS_HLR_SPV ${out})
 endforeach()
+# The vertex shader again for skinned atomics.
+set(out ${CMAKE_BINARY_DIR}/shaders/hlr_skin.vert.spv.inc)
+add_custom_command(
+  OUTPUT ${out}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/shaders
+  COMMAND ${GLSLC} --target-env=vulkan1.1 -O -mfmt=c -DSKINNED -MD -MF ${out}.d -o ${out}
+          ${CMAKE_SOURCE_DIR}/src/hlr/vulkan/shaders/hlr.vert
+  DEPENDS ${CMAKE_SOURCE_DIR}/src/hlr/vulkan/shaders/hlr.vert
+  DEPFILE ${out}.d
+  COMMENT "Compiling hlr.vert (skinned)"
+  VERBATIM)
+list(APPEND BALLAS_HLR_SPV ${out})
 add_library(ballas_hlr_vulkan STATIC src/hlr/vulkan/hlr_vulkan.cpp ${BALLAS_HLR_SPV})
 target_include_directories(ballas_hlr_vulkan PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/shaders)
 target_link_libraries(ballas_hlr_vulkan PUBLIC ballas_core ballas_gpu)

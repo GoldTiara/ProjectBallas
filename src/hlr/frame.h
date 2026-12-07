@@ -25,6 +25,7 @@
 #include "hlr/guest.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
+#include "hlr/skin.h"
 
 namespace ballas {
 struct Context;
@@ -40,9 +41,22 @@ struct MaterialState {
   uint32_t raster = 0;            // the texture's raster, or 0
 };
 
+// The lights an atomic is drawn with, as the game set them for it.
+struct Lighting {
+  bool lit = false;  // false: the atomic is drawn with its prelight only
+  float ambient[3] = {};
+  float colour[3] = {};     // the directional light's colour
+  float direction[3] = {};  // where the directional light shines, in world space
+};
+
 struct DrawItem {
   AtomicInfo atomic;
+  Lighting lighting;
   std::vector<MaterialState> materials;  // one per mesh, in the geometry's mesh order
+  // A skinned atomic's bones as posed for this draw (read_skin_bones); its
+  // vertices are then in world space.
+  std::vector<BoneMatrix> bones;
+  bool drawn = true;  // the high-level renderer draws it (draws_pipeline, and the bones were read)
 };
 
 // The materials of a geometry's meshes as they are now.
@@ -53,6 +67,10 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
 // drawn, as the vehicle pipeline does: four indices into the game's colour
 // table, read at gp + kVehicleColoursGp.
 void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials);
+
+// The game's current ambient and directional light (gp + kAmbientLightGp,
+// kDirectionalLightGp). False, with `out` unlit, when they cannot be read.
+bool read_lighting(const Guest& g, uint32_t gp, Lighting& out);
 
 struct Frame {
   uint64_t number = 0;
@@ -108,8 +126,16 @@ class FrameCollector {
   std::vector<Marker> pending_, resolved_;
 };
 
-// True for the atomic pipelines the high-level renderer draws itself.
+// True for the atomic pipelines the high-level renderer draws itself
+// (skinned ones when their bones can be read).
 bool draws_pipeline(uint32_t pipeline);
+
+// Reads what the high-level renderer needs to draw the atomic at `addr` as
+// the game is about to: its materials (with the vehicle's paint, given the
+// game's gp), a skinned atomic's bones and, for the pipelines the
+// high-level renderer lights (skinned peds so far), the lights the game set
+// for it (given gp). False when it is not an atomic.
+bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item);
 
 // One decoded geometry. `id` changes whenever the data behind the address
 // changed, so a GPU copy keyed by id is never stale.

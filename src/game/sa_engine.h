@@ -13,6 +13,7 @@ namespace ballas::game::sa {
 
 // Globals.
 namespace var {
+constexpr uint32_t kGp = 0x0066B870;  // the gp register the game's code runs with (the *Gp offsets below)
 constexpr uint32_t kSceneWorld = 0x0066CA78;   // RpWorld* of the game's Scene
 constexpr uint32_t kSceneCamera = 0x0066CA7C;  // RwCamera* the 3D scene is drawn with
 // The DMA packet RenderWare builds: write pointer at gp + kPacketWriteGp. It
@@ -25,6 +26,11 @@ constexpr uint32_t kPacketWriteGp = 0x1080;
 // callback (0x500310) puts them in place of the materials' marker colours.
 constexpr uint32_t kVehicleColourTable = 0x007B7EB0;
 constexpr uint32_t kVehicleColoursGp = 0x09E4;
+// The lights atomics are lit with (RpLight*, at gp + these): one ambient and
+// one directional. The game sets their colours for each entity before it
+// draws it; the skin pipeline's light setup (0x3A98C0) reads them.
+constexpr uint32_t kAmbientLightGp = 0x00CC;
+constexpr uint32_t kDirectionalLightGp = 0x00D0;
 }  // namespace var
 
 // Functions.
@@ -74,6 +80,11 @@ constexpr uint32_t kAtomicWorldSphere = 0x2C;
 constexpr uint32_t kAtomicClump = 0x3C;
 constexpr uint32_t kAtomicRenderCallBack = 0x48;
 constexpr uint32_t kAtomicPipeline = 0x6C;         // RxPipeline*
+constexpr uint32_t kAtomicHierarchy = 0x7C;        // RpHAnimHierarchy* of a skinned atomic (RpSkin plugin)
+// RpHAnimHierarchy: flags, node count, then the nodes' matrices (RwMatrix,
+// 64 bytes each). With flags 0x3000 and no 0x4000 they are world matrices.
+constexpr uint32_t kHierarchyNumNodes = 0x04;
+constexpr uint32_t kHierarchyMatrices = 0x08;
 // RwCamera (object type 4).
 constexpr uint32_t kCameraFrame = 0x04;            // its frame's LTM: right (points left on screen), up, at, position
 constexpr uint32_t kCameraProjection = 0x14;       // 1 perspective, 2 parallel
@@ -84,11 +95,15 @@ constexpr uint32_t kCameraFar = 0x84;
 constexpr uint32_t kCameraFog = 0x88;              // distance where fog starts
 constexpr uint32_t kCameraZScale = 0x8C;           // GS depth = zScale / view distance + zShift
 constexpr uint32_t kCameraZShift = 0x90;
+// RpLight: object type 3 in byte 0, its kind in byte 1 (1 directional,
+// 2 ambient) and flags in byte 2 (1: lights atomics).
+constexpr uint32_t kLightFrame = 0x04;             // RwFrame*: a directional light shines along its LTM's at
+constexpr uint32_t kLightColour = 0x18;            // RGB floats (1.0 is full)
 // RwFrame.
 constexpr uint32_t kFrameModelling = 0x10;         // RwMatrix (right, up, at, pos; 4 floats each)
 constexpr uint32_t kFrameLTM = 0x50;               // world matrix
 // RpGeometry.
-constexpr uint32_t kGeometryFlags = 0x08;          // bit 24 (0x01000000): native PS2 data
+constexpr uint32_t kGeometryFlags = 0x08;          // bit 24 (0x01000000): native PS2 data; 0x20: lit
 constexpr uint32_t kGeometryNumTriangles = 0x10;
 constexpr uint32_t kGeometryNumVertices = 0x14;
 constexpr uint32_t kGeometryNumMorphTargets = 0x18;
@@ -98,6 +113,13 @@ constexpr uint32_t kGeometryNumMaterials = 0x24;
 constexpr uint32_t kGeometryMeshHeader = 0x54;
 constexpr uint32_t kGeometryMorphTargets = 0x5C;
 constexpr uint32_t kGeometryNativeData = 0x60;     // count, then one RwResEntry* per mesh
+constexpr uint32_t kGeometrySkin = 0x64;           // RpSkin* (skin plugin)
+// RpSkin: bone count, used bone count, used bone ids, then the inverse bind
+// matrices (one RwMatrix per bone, geometry space to bone space).
+constexpr uint32_t kSkinNumBones = 0x00;
+constexpr uint32_t kSkinNumUsedBones = 0x04;
+constexpr uint32_t kSkinUsedBones = 0x08;
+constexpr uint32_t kSkinInverseBind = 0x0C;
 // RpMeshHeader: flags (bit 0: triangle strips), mesh count (low 16 bits),
 // total indices, then the meshes (indices, index count, material).
 constexpr uint32_t kMeshHeaderCount = 0x04;

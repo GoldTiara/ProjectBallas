@@ -935,9 +935,21 @@ void test_collector() {
   CHECK(f && f->camera.view_window[0] == 0.7f && f->camera.far_plane == 450.0f);
   CHECK(!fc.atomic(atomic));  // replace off: the game still draws it
 
-  // Replace on: the game skips the world's atomics (not skinned peds), and
-  // the world point is followed from the scratchpad into main memory.
+  // Replace on: the game skips the atomics the high-level renderer draws
+  // once it has instanced their geometry, and the world point is followed
+  // from the scratchpad into main memory.
   fc.set_replace(true);
+  CHECK(!fc.atomic(atomic));  // never drawn by the game: no instance data yet
+  auto instance = [&](uint32_t geo, uint32_t header, uint32_t native) {
+    r.w32(geo + sa::off::kGeometryFlags, 0x01000000);
+    r.w32(geo + sa::off::kGeometryMeshHeader, header);
+    r.w32(header + sa::off::kMeshHeaderCount, 1);
+    r.w32(geo + sa::off::kGeometryNativeData, native);
+    r.w32(native, 1);
+    r.w32(native + 4, native + 0x100);
+    r.w32(native + 0x100 + sa::off::kResEntryTemplate, 0x6000);
+  };
+  instance(0x4000, 0x4800, 0x5000);
   CHECK(fc.atomic(atomic));
   fc.world_marker(0x70002040);           // 0x40 into the second scratchpad half
   fc.scratch_copied(0x2000, 0x300000, 2);  // a copy that ends before it
@@ -946,7 +958,7 @@ void test_collector() {
   CHECK(fc.vif1_tag(0x310030) == nullptr);  // a tag before the point
   fc.begin_frame();  // frame 2 completes; the GS reaches its world point during frame 3
   const hlr::Frame* reached = fc.vif1_tag(0x310050);
-  CHECK(reached && reached->number == 2 && reached->items.size() == 2);
+  CHECK(reached && reached->number == 2 && reached->items.size() == 3 && !reached->items[1].drawn && reached->items[2].drawn);
   CHECK(fc.vif1_tag(0x310050) == nullptr);  // once
 
   // Vehicle paint: marker colours become the table entries the vehicle's
@@ -965,11 +977,66 @@ void test_collector() {
   CHECK(mats[0].colour == 0xFF1020C0u && mats[1].colour == 0x80336699u && mats[2].colour == 0xFF808080u &&
         mats[3].colour == 0xFFFFFFFFu);
 
+  // A skinned atomic: each bone's matrix is its inverse bind matrix, then
+  // its node's world matrix. Without its bones the game keeps drawing it.
+  {
+    const uint32_t ped = 0x8000, geo = 0x8100, skin = 0x8200, hier = 0x8300, inv = 0x8400, ltm = 0x8600;
+    r.w32(ped, 1);
+    r.w32(ped + sa::off::kAtomicFrame, frame);
+    r.w32(ped + sa::off::kAtomicSync, sa::fn::kAtomicSyncFrame);
+    r.w32(ped + sa::off::kAtomicGeometry, geo);
+    r.w32(ped + sa::off::kAtomicPipeline, sa::pipe::kSkinPed);
+    hlr::DrawItem item;
+    CHECK(hlr::read_draw_item(r.guest(), ped, 0, item) && !item.drawn);
+    r.w32(geo + sa::off::kGeometrySkin, skin);
+    r.w32(skin + sa::off::kSkinNumBones, 2);
+    r.w32(skin + sa::off::kSkinInverseBind, inv);
+    r.w32(ped + sa::off::kAtomicHierarchy, hier);
+    r.w32(hier + sa::off::kHierarchyNumNodes, 2);
+    r.w32(hier + sa::off::kHierarchyMatrices, ltm);
+    auto matrix = [&](uint32_t at, const float (&m)[4][3]) {
+      for (int row = 0; row < 4; ++row)
+        for (int c = 0; c < 3; ++c) std::memcpy(&r.bytes[at + 16 * row + 4 * c], &m[row][c], 4);
+    };
+    const float identity[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 0}};
+    const float unbind[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {-1, 0, 0}};
+    const float posed[4][3] = {{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}, {5, 0, 0}};  // a quarter turn about z, moved
+    matrix(inv, identity);
+    matrix(inv + 64, unbind);
+    matrix(ltm, identity);
+    matrix(ltm + 64, posed);
+    CHECK(hlr::read_draw_item(r.guest(), ped, 0, item) && !item.drawn && item.bones.size() == 2);
+    instance(geo, 0x8800, 0x8A00);
+    CHECK(hlr::read_draw_item(r.guest(), ped, 0, item) && item.drawn && item.bones.size() == 2);
+    const float p1[3] = {1, 0, 0}, p2[3] = {2, 0, 0};
+    float q1[3] = {}, q2[3] = {};
+    if (item.bones.size() == 2) {
+      hlr::transform_point(item.bones[1], p1, q1);
+      hlr::transform_point(item.bones[1], p2, q2);
+    }
+    CHECK(q1[0] == 5 && q1[1] == 0 && q2[0] == 5 && q2[1] == 1);
+    // Lit with the game's current lights when its geometry asks for lighting.
+    CHECK(!item.lighting.lit);
+    const uint32_t amb = 0x9000, dir = 0x9100, dir_frame = 0x9200;
+    r.w32(gp + sa::var::kAmbientLightGp, amb);
+    r.w32(gp + sa::var::kDirectionalLightGp, dir);
+    r.w32(amb, 0x00010203u);  // light, ambient, lights atomics
+    r.w32(dir, 0x00010103u);  // light, directional, lights atomics
+    r.w32(dir + sa::off::kLightFrame, dir_frame);
+    const float grey = 0.25f, white = 1.0f, down = -1.0f;
+    for (int k = 0; k < 3; ++k) {
+      std::memcpy(&r.bytes[amb + sa::off::kLightColour + 4 * k], &grey, 4);
+      std::memcpy(&r.bytes[dir + sa::off::kLightColour + 4 * k], &white, 4);
+    }
+    std::memcpy(&r.bytes[dir_frame + sa::off::kFrameLTM + 32 + 8], &down, 4);  // at = (0, 0, -1)
+    r.w32(geo + sa::off::kGeometryFlags, 0x01000020);
+    CHECK(hlr::read_draw_item(r.guest(), ped, gp, item) && item.lighting.lit && item.lighting.ambient[1] == 0.25f &&
+          item.lighting.colour[2] == 1.0f && item.lighting.direction[2] == -1.0f);
+    r.w32(skin + sa::off::kSkinNumBones, 3);  // more bones than the hierarchy has nodes
+    CHECK(hlr::read_draw_item(r.guest(), ped, 0, item) && !item.drawn);
+  }
+
   // The geometry fingerprint follows the instance data's DMA tags.
-  r.w32(0x4000 + sa::off::kGeometryNativeData, 0x5000);
-  r.w32(0x5000, 1);
-  r.w32(0x5004, 0x5100);
-  r.w32(0x5100 + sa::off::kResEntryTemplate, 0x6000);
   tag(r, 0x6000, 3, 2, 0x7000, 0, 0);
   tag(r, 0x6010, 6, 0, 0, 0, 0);
   const uint64_t a = hlr::geometry_fingerprint(r.guest(), 0x4000);

@@ -147,7 +147,7 @@ non-zero w (the ADC flag, 0x8000) closes no triangle.
 | 2 | V4-16 unsigned | day and night colours: the low byte of each component is day, the high byte night |
 | 2 or 3 | V4-8 unsigned | RGBA colour |
 | 2 or 3 | V4-8 signed | normal in 1/127 |
-| 3 | V4-32 | skin: four weights whose low 10 bits carry the bone index |
+| 3 | V4-32 | skin: four weights whose low 10 bits hold (bone + 1) * 4 |
 
 These match librwgta's description of the game's pipelines (`rsps2.cpp`) and
 were checked on the capture: every drawn atomic decodes, and its vertices fall
@@ -179,6 +179,42 @@ entries), and only RGB is replaced. Near them, gp + 0x9CC/0x9D0/0x9E8/0x9F0
 drive the light textures (on or off per light) and paint jobs, not yet
 mapped in detail.
 
+## Skinned peds
+
+A ped atomic (pipeline `0xC7A504`) has its `RpHAnimHierarchy` at atomic +
+0x7C: flags (0x3000: update the matrices and LTMs; 0x4000, local-space
+matrices, is clear), the node count at +0x04 and at +0x08 the nodes' world
+matrices (`RwMatrix`, 64 bytes each). Its geometry has the `RpSkin` at
++0x64: bone count, used-bone count, the used bones' ids (bytes), then at
++0x0C the inverse bind matrices, one `RwMatrix` per bone. CJ in the capture
+has 32 nodes and bones; bone 23 is not used by any vertex and is the one
+missing from the used list.
+
+Each vertex has up to four weights, stored as floats whose low 10 bits hold
+the bone as (bone + 1) * 4, so a zero weight reads as bone -1. The bone is a
+hierarchy node index: a vertex goes to the world as the weighted sum of
+vertex * inverse bind[b] * world matrix[b]. With the 10 bits cleared the
+weights sum to slightly less than one (0.99993 is common): in world
+coordinates (in the thousands) that is up to 20 cm, so the high-level
+renderer skins relative to the atomic's position and divides by the sum of
+the weights. Checked on the capture: CJ's skinned mesh in the HLR matches
+the frame the game drew.
+
+## Lights
+
+Atomics are lit with two `RpLight`s whose pointers are at gp + 0xCC
+(ambient) and gp + 0xD0 (directional), gp being `0x66B870`. A light is
+object type 3 with its kind in byte 1 (1 directional, 2 ambient) and flags
+in byte 2 (1: lights atomics); its RGB colour is three floats at +0x18 and
+its frame at +0x04, whose LTM's at vector is the direction a directional
+light shines in. The game sets their colours for each entity before it
+draws it (at sunset in the capture: ambient 0.04, directional 1.0), so they
+are read when the atomic is drawn. The skin pipeline's light setup
+(`0x3A98C0`) only lights geometry with flag 0x20 and writes the lights into
+a block at the pointer in gp + 0x11F0 for the microprogram. RenderWare's
+lighting (ambient plus directional times the clamped cosine) reproduces the
+player's shading at the reference frame.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`
@@ -204,7 +240,8 @@ colour filter.
 - Which of the unnamed entity-list and effect functions is which (roads,
   water, shadows, particles, HUD). The next captures should cover a frame
   with water, peds close up, night lighting and the HUD on screen.
-- Skinned peds (RpSkin) and the vehicle environment map.
+- Where the light colours come from (the time cycle and each entity's
+  brightness), the extra point lights, and the vehicle environment map.
 - The colour filter and the distant-scene blur, which the PC port does in
   shaders. The colour filter runs between `0x246ED0` and `0x246FC0` (see the
   frame's DMA packet above).

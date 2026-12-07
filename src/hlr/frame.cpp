@@ -130,13 +130,46 @@ const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
 bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   if (!frames_) return false;  // before the first frame function call
   DrawItem item;
+  if (!read_draw_item(g_, addr, gp, item)) return false;
   std::string err;
-  if (!read_atomic(g_, addr, item.atomic, err)) return false;
-  read_materials(g_, item.atomic.geometry, item.materials);
-  if (item.atomic.pipeline == sa::pipe::kVehicle && gp) apply_vehicle_paint(g_, gp, item.materials);
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
-  building_.items.push_back(item);
-  return replace_ && draws_pipeline(item.atomic.pipeline);
+  const bool skip = replace_ && item.drawn;
+  building_.items.push_back(std::move(item));
+  return skip;
+}
+
+bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) {
+  item = DrawItem();
+  std::string err;
+  if (!read_atomic(g, addr, item.atomic, err)) return false;
+  read_materials(g, item.atomic.geometry, item.materials);
+  const uint32_t pipeline = item.atomic.pipeline;
+  if (pipeline == sa::pipe::kVehicle && gp) apply_vehicle_paint(g, gp, item.materials);
+  item.drawn = draws_pipeline(pipeline) && geometry_instanced(g, item.atomic.geometry);
+  if (pipeline == sa::pipe::kSkinPed) {
+    if (!read_skin_bones(g, addr, item.bones, err)) item.drawn = false;
+    if (gp && (g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20)) read_lighting(g, gp, item.lighting);
+  }
+  return true;
+}
+
+bool read_lighting(const Guest& g, uint32_t gp, Lighting& out) {
+  out = Lighting();
+  const uint32_t ambient = g.u32(gp + sa::var::kAmbientLightGp);
+  const uint32_t direct = g.u32(gp + sa::var::kDirectionalLightGp);
+  auto is_light = [&](uint32_t l, uint32_t kind) {
+    return g.valid(l, off::kLightColour + 12) && (g.u32(l) & 0xFFFF) == (3u | (kind << 8));
+  };
+  if (!is_light(ambient, 2) || !is_light(direct, 1)) return false;
+  for (int k = 0; k < 3; ++k) out.ambient[k] = g.f32(ambient + off::kLightColour + 4 * k);
+  const uint32_t frame = g.u32(direct + off::kLightFrame);
+  if (((g.u32(direct) >> 16) & 1) && g.valid(frame, off::kFrameLTM + 48))
+    for (int k = 0; k < 3; ++k) {
+      out.colour[k] = g.f32(direct + off::kLightColour + 4 * k);
+      out.direction[k] = g.f32(frame + off::kFrameLTM + 32 + 4 * k);
+    }
+  out.lit = true;
+  return true;
 }
 
 void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState>& out) {
@@ -166,7 +199,7 @@ void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>
     }
 }
 
-bool draws_pipeline(uint32_t pipeline) { return pipeline != sa::pipe::kSkinPed; }
+bool draws_pipeline(uint32_t) { return true; }
 
 uint64_t geometry_fingerprint(const Guest& g, uint32_t geo) {
   Hash h;

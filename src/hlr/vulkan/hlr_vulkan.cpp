@@ -20,6 +20,9 @@ namespace {
 const uint32_t kVertSpv[] =
 #include "hlr.vert.spv.inc"
     ;
+const uint32_t kSkinVertSpv[] =
+#include "hlr_skin.vert.spv.inc"
+    ;
 const uint32_t kFragSpv[] =
 #include "hlr.frag.spv.inc"
     ;
@@ -29,14 +32,24 @@ constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 constexpr VkFormat kGsDepthFormat = VK_FORMAT_R32_UINT;
 constexpr uint64_t kKeepFrames = 300;  // GPU copies unused this long are freed
 
-// The GPU vertex: position, texture coordinates, day and night prelight.
+// The GPU vertex: position, texture coordinates, day and night prelight,
+// normal.
 struct GpuVertex {
   float pos[3];
   float uv[2];
   uint8_t colour[4];
   uint8_t night[4];
+  int8_t normal[4];  // snorm
 };
-static_assert(sizeof(GpuVertex) == 28);
+static_assert(sizeof(GpuVertex) == 32);
+
+// The second vertex stream of a skinned geometry: four weights and the
+// bones they belong to.
+struct GpuSkin {
+  uint16_t weights[4];  // unorm
+  uint8_t bones[4];
+};
+static_assert(sizeof(GpuSkin) == 12);
 
 struct PushConstants {
   float mvp[16];  // column-major
@@ -61,6 +74,8 @@ struct GpuMesh {
 
 struct GpuGeometry {
   Buffer vertices, indices;
+  VkDeviceSize skin_offset = 0;  // where the GpuSkin stream starts in `vertices`, if skinned
+  bool skinned = false;
   std::vector<GpuMesh> meshes;
   uint64_t last_used = 0;
 };
@@ -192,6 +207,13 @@ struct VulkanRenderer::Impl {
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipeline skin_pipeline = VK_NULL_HANDLE;
+  // The frame's per-draw data (vec4s): each item's lights, then a skinned
+  // item's bone matrices (three columns each).
+  VkDescriptorSetLayout item_layout = VK_NULL_HANDLE;
+  VkDescriptorSet item_set = VK_NULL_HANDLE;
+  Buffer items;
+  VkDeviceSize items_capacity = 0;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkSampler sampler = VK_NULL_HANDLE;
   GpuTexture white;
@@ -211,11 +233,14 @@ struct VulkanRenderer::Impl {
       free_buffer(readback);
       free_buffer(gs_depth_readback);
       free_buffer(layer);
+      free_buffer(items);
       vkDestroySampler(device, sampler, nullptr);
       vkDestroyDescriptorPool(device, desc_pool, nullptr);
       vkDestroyPipeline(device, pipeline, nullptr);
+      vkDestroyPipeline(device, skin_pipeline, nullptr);
       vkDestroyPipelineLayout(device, layout, nullptr);
       vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+      vkDestroyDescriptorSetLayout(device, item_layout, nullptr);
       vkDestroyFramebuffer(device, framebuffer, nullptr);
       vkDestroyRenderPass(device, render_pass, nullptr);
       for (VkImageView v : {colour_view, depth_view, resolve_view, gs_depth_view}) vkDestroyImageView(device, v, nullptr);
@@ -387,7 +412,10 @@ struct VulkanRenderer::Impl {
   // Records the upload of a decoded geometry into device-local buffers.
   bool upload_geometry(const GeometryEntry& e, GpuGeometry& out) {
     std::vector<GpuVertex> verts;
+    std::vector<GpuSkin> skin;
     std::vector<uint32_t> indices;
+    bool skinned = false;
+    for (const auto& gm : e.meshes) skinned |= (gm.mesh.attrs & kAttrWeights) != 0;
     for (size_t k = 0; k < e.meshes.size(); ++k) {
       const Mesh& m = e.meshes[k].mesh;
       GpuMesh gm;
@@ -404,15 +432,30 @@ struct VulkanRenderer::Impl {
         std::memcpy(g.uv, v.uv, sizeof g.uv);
         std::memcpy(g.colour, v.colour, 4);
         std::memcpy(g.night, v.night, 4);
+        for (int i = 0; i < 3; ++i) g.normal[i] = int8_t(std::lround(std::clamp(v.normal[i], -1.0f, 1.0f) * 127.0f));
+        g.normal[3] = 0;
         verts.push_back(g);
+        if (skinned) {
+          GpuSkin sk;
+          for (int i = 0; i < 4; ++i) {
+            sk.weights[i] = uint16_t(std::lround(std::clamp(v.weights[i], 0.0f, 1.0f) * 65535.0f));
+            sk.bones[i] = v.bones[i];
+          }
+          skin.push_back(sk);
+        }
       }
       indices.insert(indices.end(), m.indices.begin(), m.indices.end());
     }
     if (verts.empty() || indices.empty()) return false;
-    const VkDeviceSize vb = verts.size() * sizeof(GpuVertex), ib = indices.size() * 4;
+    // Vertices, then the skin stream (4-byte aligned), in one buffer.
+    const VkDeviceSize vv = verts.size() * sizeof(GpuVertex), vs = skin.size() * sizeof(GpuSkin);
+    const VkDeviceSize vb = vv + vs, ib = indices.size() * 4;
+    out.skinned = skinned;
+    out.skin_offset = vv;
     Buffer stage;
     if (!make_buffer(vb + ib, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, stage)) return false;
-    std::memcpy(stage.mapped, verts.data(), vb);
+    std::memcpy(stage.mapped, verts.data(), vv);
+    if (vs) std::memcpy(static_cast<uint8_t*>(stage.mapped) + vv, skin.data(), vs);
     std::memcpy(static_cast<uint8_t*>(stage.mapped) + vb, indices.data(), ib);
     staging.push_back(stage);
     if (!make_buffer(vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, out.vertices) ||
@@ -566,10 +609,14 @@ struct VulkanRenderer::Impl {
     dslci.bindingCount = 1;
     dslci.pBindings = &bind;
     vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout);
+    VkDescriptorSetLayoutBinding item_bind{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    dslci.pBindings = &item_bind;
+    vkCreateDescriptorSetLayout(device, &dslci, nullptr, &item_layout);
+    const VkDescriptorSetLayout set_layouts[2] = {set_layout, item_layout};
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &set_layout;
+    plci.setLayoutCount = 2;
+    plci.pSetLayouts = set_layouts;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     vkCreatePipelineLayout(device, &plci, nullptr, &layout);
@@ -582,7 +629,8 @@ struct VulkanRenderer::Impl {
       vkCreateShaderModule(device, &smci, nullptr, &m);
       return m;
     };
-    VkShaderModule vs = module(kVertSpv, sizeof kVertSpv), fs = module(kFragSpv, sizeof kFragSpv);
+    VkShaderModule vs = module(kVertSpv, sizeof kVertSpv), fs = module(kFragSpv, sizeof kFragSpv),
+                   skin_vs = module(kSkinVertSpv, sizeof kSkinVertSpv);
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -595,17 +643,22 @@ struct VulkanRenderer::Impl {
     VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
     VkSpecializationInfo spec{1, &sme, sizeof gs_depth_on, &gs_depth_on};
     stages[1].pSpecializationInfo = &spec;
-    VkVertexInputBindingDescription vib{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription via[4] = {
+    // Skinned atomics have a second stream: weights and bones.
+    VkVertexInputBindingDescription vib[2] = {{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX},
+                                              {1, sizeof(GpuSkin), VK_VERTEX_INPUT_RATE_VERTEX}};
+    VkVertexInputAttributeDescription via[7] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, pos)},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(GpuVertex, uv)},
         {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, colour)},
         {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(GpuVertex, night)},
+        {6, 0, VK_FORMAT_R8G8B8A8_SNORM, offsetof(GpuVertex, normal)},
+        {4, 1, VK_FORMAT_R16G16B16A16_UNORM, offsetof(GpuSkin, weights)},
+        {5, 1, VK_FORMAT_R8G8B8A8_UINT, offsetof(GpuSkin, bones)},
     };
     VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vis.vertexBindingDescriptionCount = 1;
-    vis.pVertexBindingDescriptions = &vib;
-    vis.vertexAttributeDescriptionCount = 4;
+    vis.pVertexBindingDescriptions = vib;
+    vis.vertexAttributeDescriptionCount = 5;
     vis.pVertexAttributeDescriptions = via;
     VkPipelineInputAssemblyStateCreateInfo ias{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -646,18 +699,32 @@ struct VulkanRenderer::Impl {
     gpci.pDynamicState = &ds;
     gpci.layout = layout;
     gpci.renderPass = render_pass;
-    const VkResult pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline);
+    VkResult pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline);
+    if (pr == VK_SUCCESS) {
+      stages[0].module = skin_vs;
+      vis.vertexBindingDescriptionCount = 2;
+      vis.vertexAttributeDescriptionCount = 7;
+      pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &skin_pipeline);
+    }
     vkDestroyShaderModule(device, vs, nullptr);
+    vkDestroyShaderModule(device, skin_vs, nullptr);
     vkDestroyShaderModule(device, fs, nullptr);
     if (pr != VK_SUCCESS) return fail("vkCreateGraphicsPipelines failed");
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192};
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpci.maxSets = 8192;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &dps;
+    dpci.maxSets = 8193;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = dps;
     vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool);
+    VkDescriptorSetAllocateInfo bdai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    bdai.descriptorPool = desc_pool;
+    bdai.descriptorSetCount = 1;
+    bdai.pSetLayouts = &item_layout;
+    if (vkAllocateDescriptorSets(device, &bdai, &item_set) != VK_SUCCESS || !reserve_items(1024))
+      return fail("cannot create the per-draw buffer");
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -675,6 +742,27 @@ struct VulkanRenderer::Impl {
     w.rgba = {0xFFFFFFFFu};
     if (!upload_texture(w, white)) return fail("cannot create the default texture");
     return submit_and_wait();
+  }
+
+  // Makes the per-draw buffer hold at least `count` vec4s. Only between
+  // frames: the last frame must be done with it (finish_last).
+  bool reserve_items(size_t count) {
+    const VkDeviceSize need = VkDeviceSize(count) * 16;
+    if (need <= items_capacity) return true;
+    VkDeviceSize cap = std::max<VkDeviceSize>(items_capacity, 16 * 1024);
+    while (cap < need) cap *= 2;
+    free_buffer(items);
+    items_capacity = 0;
+    if (!make_buffer(cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, items)) return false;
+    items_capacity = cap;
+    VkDescriptorBufferInfo dbi{items.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    wds.dstSet = item_set;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wds.pBufferInfo = &dbi;
+    vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+    return true;
   }
 
   // The last frame submitted without waiting (render_layer) is done:
@@ -771,11 +859,15 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     bool alpha, textured;
     uint32_t colour;
     Mat4 world;
+    uint32_t block;  // the item's data in the per-draw buffer (vec4 index)
   };
   std::vector<Draw> draws;
+  // Per item: ambient (w: lit), directional colour, direction in the
+  // normals' space, then a skinned item's bones (three columns each).
+  std::vector<float> item_data;
   for (const DrawItem& item : frame.items) {
     const AtomicInfo& a = item.atomic;
-    if (!draws_pipeline(a.pipeline)) {  // skinned peds need their bones (a later stage)
+    if (!item.drawn) {  // left to the game
       ++stats_.skipped;
       continue;
     }
@@ -795,7 +887,38 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       it = d.geometries.emplace(e.id, std::move(gg)).first;
     }
     it->second.last_used = d.frame;
-    const Mat4 world = world_matrix(a.world);
+    // A skinned geometry's bones put its vertices in world space.
+    const bool skinned = it->second.skinned;
+    if (skinned != !item.bones.empty()) {
+      ++stats_.skipped;
+      continue;
+    }
+    const uint32_t block = uint32_t(item_data.size() / 4);
+    const Lighting& l = item.lighting;
+    // Skinned normals end up in world space; others stay in the object's,
+    // so the light goes there (the world matrix is a rotation).
+    float dir[3];
+    for (int k = 0; k < 3; ++k)
+      dir[k] = skinned ? l.direction[k]
+                       : l.direction[0] * a.world[k][0] + l.direction[1] * a.world[k][1] + l.direction[2] * a.world[k][2];
+    const float light[12] = {l.ambient[0], l.ambient[1], l.ambient[2], l.lit ? 1.0f : 0.0f,
+                             l.colour[0],  l.colour[1],  l.colour[2],  0,
+                             dir[0],       dir[1],       dir[2],       0};
+    item_data.insert(item_data.end(), light, light + 12);
+    // The bones are kept relative to the atomic's position and the draw
+    // moves them there: world coordinates are in the thousands, where a
+    // float has millimetres to spare, and the weights (stored with ten bits
+    // fewer by the game, and quantised again here) do not sum to exactly one.
+    for (const BoneMatrix& b : item.bones)
+      for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 4; ++r) item_data.push_back(r == 3 ? b.m[3][c] - a.world[3][c] : b.m[r][c]);
+    Mat4 world;
+    if (skinned) {
+      for (int k = 0; k < 4; ++k) world.at(k, k) = 1;
+      for (int k = 0; k < 3; ++k) world.at(k, 3) = a.world[3][k];
+    } else {
+      world = world_matrix(a.world);
+    }
     const auto& meshes = it->second.meshes;
     for (size_t k = 0; k < meshes.size(); ++k) {
       const GpuMesh& m = meshes[k];
@@ -825,7 +948,16 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
           }
         }
       }
-      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world});
+      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block});
+    }
+  }
+  // The per-draw data: the frame before is done with the buffer (begin waited).
+  if (!item_data.empty()) {
+    if (!d.reserve_items(item_data.size() / 4)) {
+      stats_.skipped += uint32_t(draws.size());
+      draws.clear();
+    } else {
+      std::memcpy(d.items.mapped, item_data.data(), item_data.size() * 4);
     }
   }
   // Uploads before drawing.
@@ -849,7 +981,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
   rpbi.clearValueCount = 4;
   rpbi.pClearValues = clears;
   vkCmdBeginRenderPass(d.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-  vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+  vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 1, 1, &d.item_set, 0, nullptr);
   VkViewport vp{0, 0, float(d.opts.width), float(d.opts.height), 0, 1};
   VkRect2D sc{{0, 0}, {d.opts.width, d.opts.height}};
   vkCmdSetViewport(d.cmd, 0, 1, &vp);
@@ -858,10 +990,17 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const Mat4 vp_m = view_projection(frame.camera);
     const GpuGeometry* bound = nullptr;
     VkDescriptorSet bound_set = VK_NULL_HANDLE;
+    VkPipeline bound_pipeline = VK_NULL_HANDLE;
     for (const Draw& dr : draws) {
+      const VkPipeline want = dr.geo->skinned ? d.skin_pipeline : d.pipeline;
+      if (want != bound_pipeline) {
+        vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
+        bound_pipeline = want;
+      }
       if (dr.geo != bound) {
-        const VkDeviceSize zero = 0;
-        vkCmdBindVertexBuffers(d.cmd, 0, 1, &dr.geo->vertices.buffer, &zero);
+        const VkBuffer bufs[2] = {dr.geo->vertices.buffer, dr.geo->vertices.buffer};
+        const VkDeviceSize offs[2] = {0, dr.geo->skin_offset};
+        vkCmdBindVertexBuffers(d.cmd, 0, dr.geo->skinned ? 2 : 1, bufs, offs);
         vkCmdBindIndexBuffer(d.cmd, dr.geo->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         bound = dr.geo;
       }
@@ -876,7 +1015,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.flags[0] = dr.mesh->vertex_colours ? 1.0f : 0.0f;
       pc.flags[1] = dr.textured ? 1.0f : 0.0f;
       pc.flags[2] = dr.alpha ? 0.5f : 0.0f;
-      pc.flags[3] = 0;
+      pc.flags[3] = float(dr.block);
       pc.depth[0] = frame.camera.z_scale;
       pc.depth[1] = frame.camera.z_shift;
       pc.depth[2] = pc.depth[3] = 0;
