@@ -1199,6 +1199,22 @@ void test_immediate() {
   r.bytes[batch + off::kBatchType] = 9;
   r.w32(batch + off::kBatchCount, 0);  // empty
   CHECK(!hlr::read_batch(r.guest(), batch, cam, b));
+
+  // What the high-level renderer takes: all before the world point; after
+  // it, the game batch's sprites and triangles but not Im3D; nothing after
+  // the frame function.
+  hlr::ImmediateBatch t;
+  t.phase = hlr::ImmediateBatch::kBackground;
+  CHECK(hlr::immediate_taken(t));
+  t.phase = hlr::ImmediateBatch::kWorld;
+  CHECK(!hlr::immediate_taken(t));
+  t.source = 9;
+  CHECK(hlr::immediate_taken(t));
+  t.source = 3;
+  CHECK(!hlr::immediate_taken(t));
+  t.phase = hlr::ImmediateBatch::kPost;
+  t.source = 1;
+  CHECK(!hlr::immediate_taken(t));
 }
 
 }  // namespace hlr_test

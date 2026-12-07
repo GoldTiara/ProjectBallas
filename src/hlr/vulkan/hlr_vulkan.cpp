@@ -835,12 +835,23 @@ struct VulkanRenderer::Impl {
     }
   }
 
-  // The pipeline for immediate-mode batches drawn before the world: no
-  // depth test or writes (the world is drawn over them), the GS depth
-  // written so the merge takes their pixels, and the batch's blend when on.
-  VkPipeline immediate_pipeline(bool lines, bool blend, uint8_t src, uint8_t dst) {
-    if (blend && opts.gs_depth && !dev->independent_blend()) blend = false;
-    const uint32_t key = (lines ? 1u : 0u) | (blend ? 2u : 0u) | (blend ? (uint32_t(src) << 4 | uint32_t(dst) << 8) : 0u);
+  // The pipelines of immediate-mode batches. Before the world (sky,
+  // clouds): no depth test or writes (the world is drawn over them), the GS
+  // depth written so the merge takes their pixels. After it (shadows,
+  // particles): depth tested against the world, nudged towards the camera,
+  // no depth writes, the GS depth left as the world wrote it. Both with the
+  // batch's blend when on.
+  struct ImmKey {
+    bool lines = false, blend = false, after_world = false;
+    uint8_t src = 0, dst = 0;
+  };
+  VkPipeline immediate_pipeline(ImmKey k) {
+    if (k.blend && opts.gs_depth && !dev->independent_blend()) k.blend = false;
+    if (!k.blend) k.src = k.dst = 0;
+    const bool lines = k.lines, blend = k.blend;
+    const uint8_t src = k.src, dst = k.dst;
+    const uint32_t key = (lines ? 1u : 0u) | (blend ? 2u : 0u) | (k.after_world ? 4u : 0u) |
+                         uint32_t(src) << 4 | uint32_t(dst) << 8;
     auto it = imm_pipelines.find(key);
     if (it != imm_pipelines.end()) return it->second;
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -878,12 +889,20 @@ struct VulkanRenderer::Impl {
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo mss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     mss.rasterizationSamples = samples;
+    if (k.after_world) {
+      rs.depthBiasEnable = VK_TRUE;
+      rs.depthBiasConstantFactor = -4.0f;
+      rs.depthBiasSlopeFactor = -1.0f;
+    }
     VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    dss.depthTestEnable = VK_FALSE;
+    dss.depthTestEnable = k.after_world ? VK_TRUE : VK_FALSE;
     dss.depthWriteEnable = VK_FALSE;
+    dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     VkPipelineColorBlendAttachmentState cba[2] = {};
     cba[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-    cba[1].colorWriteMask = cba[0].colorWriteMask;
+    // After the world, an integer target cannot blend and keeps its value:
+    // without independentBlend those batches are not drawn (see draw()).
+    cba[1].colorWriteMask = k.after_world ? 0 : cba[0].colorWriteMask;
     if (blend) {
       cba[0].blendEnable = VK_TRUE;
       cba[0].srcColorBlendFactor = blend_factor(src);
@@ -1048,19 +1067,24 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     ti->second.last_used = d.frame;
     return &ti->second;
   };
-  // Immediate-mode batches drawn before the world (sky, clouds), in the
-  // game's order, unlit (the first item block), ahead of the atomics.
+  // Immediate-mode batches, in the game's order, unlit (the first item
+  // block): those before the world (sky, clouds) ahead of the atomics,
+  // those after it (shadows, particles) after the opaque atomics.
   struct ImmDraw {
     VkPipeline pipeline;
     VkDescriptorSet set;
     bool textured;
     uint32_t first_index, index_count;
+    bool after_world;
   };
   std::vector<ImmDraw> imm_draws;
   std::vector<GpuVertex> imm_vertices;
   std::vector<uint32_t> imm_indices;
   for (const ImmediateBatch& b : frame.immediates) {
-    if (b.phase != ImmediateBatch::kBackground && b.phase != ImmediateBatch::kScene) continue;
+    const bool after_world = b.phase == ImmediateBatch::kWorld;
+    // Drawn here: what the collector has the game skip with replace on.
+    if (!immediate_taken(b)) continue;
+    if (after_world && d.opts.gs_depth && !d.dev->independent_blend()) continue;
     VkDescriptorSet set = d.white.set;
     bool tex_alpha = false;
     const GpuTexture* t = b.states.raster ? texture(b.states.raster) : nullptr;
@@ -1069,8 +1093,13 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       tex_alpha = t->alpha;
     }
     const bool blend = b.states.vertex_alpha || tex_alpha;
-    const VkPipeline p = d.immediate_pipeline(b.primitive == ImmediateBatch::kLines, blend, b.states.src_blend,
-                                              b.states.dest_blend);
+    Impl::ImmKey key;
+    key.lines = b.primitive == ImmediateBatch::kLines;
+    key.blend = blend;
+    key.after_world = after_world;
+    key.src = b.states.src_blend;
+    key.dst = b.states.dest_blend;
+    const VkPipeline p = d.immediate_pipeline(key);
     if (!p) continue;
     const uint32_t base = uint32_t(imm_vertices.size());
     for (const ImmediateVertex& v : b.vertices) {
@@ -1084,7 +1113,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     }
     const uint32_t first = uint32_t(imm_indices.size());
     for (uint32_t i : b.indices) imm_indices.push_back(base + i);
-    imm_draws.push_back({p, set, t != nullptr, first, uint32_t(b.indices.size())});
+    imm_draws.push_back({p, set, t != nullptr, first, uint32_t(b.indices.size()), after_world});
   }
   if (!imm_draws.empty()) {
     const float unlit[16] = {};  // ambient w = 0: unlit
@@ -1237,11 +1266,17 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     VkDescriptorSet bound_env = d.white.set;
     vkCmdBindDescriptorSets(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.layout, 2, 1, &bound_env, 0, nullptr);
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
-    if (!imm_draws.empty()) {
+    // Immediate-mode batches before (false) or after (true) the world.
+    auto draw_immediates = [&](bool after_world) {
+      bool any = false;
+      for (const ImmDraw& dr : imm_draws) any |= dr.after_world == after_world;
+      if (!any) return;
       const VkDeviceSize zero = 0;
       vkCmdBindVertexBuffers(d.cmd, 0, 1, &d.imm.buffer, &zero);
       vkCmdBindIndexBuffer(d.cmd, d.imm.buffer, imm_vbytes, VK_INDEX_TYPE_UINT32);
+      bound = nullptr;
       for (const ImmDraw& dr : imm_draws) {
+        if (dr.after_world != after_world) continue;
         if (dr.pipeline != bound_pipeline) {
           vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dr.pipeline);
           bound_pipeline = dr.pipeline;
@@ -1264,9 +1299,17 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         vkCmdDrawIndexed(d.cmd, dr.index_count, 1, dr.first_index, 0, 0);
         ++stats_.draws;
       }
-    }
+    };
+    draw_immediates(false);
     bound = nullptr;
+    bool after_drawn = false;  // the batches after the world go before translucent atomics
     for (const Draw& dr : draws) {
+      if (dr.translucent && !after_drawn) {
+        draw_immediates(true);
+        after_drawn = true;
+        bound = nullptr;
+        bound_pipeline = VK_NULL_HANDLE;
+      }
       const VkPipeline want = dr.translucent ? (dr.geo->skinned ? d.blend_skin_pipeline : d.blend_pipeline)
                                              : (dr.geo->skinned ? d.skin_pipeline : d.pipeline);
       if (want != bound_pipeline) {
@@ -1305,6 +1348,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       ++stats_.draws;
       stats_.triangles += dr.mesh->index_count / 3;
     }
+    if (!after_drawn) draw_immediates(true);
   }
   vkCmdEndRenderPass(d.cmd);
   VkBufferImageCopy copy{};

@@ -75,6 +75,12 @@ struct ImmediateBatch {
   bool replaced = false;          // the game skipped drawing it
 };
 
+// True for the batches the high-level renderer draws itself (and, with
+// replace on, has the game skip): everything before the world point, and
+// after it the game batch's sprites and triangles (shadows, particles),
+// until the frame function returns.
+bool immediate_taken(const ImmediateBatch& batch);
+
 // The vertices of an RwIm3DTransform call (36-byte RwIm3DVertex), moved to
 // world space by `matrix` (an RwMatrix*, or 0 when they already are).
 bool read_im3d_vertices(const Guest& g, uint32_t vertices, uint32_t count, uint32_t matrix,

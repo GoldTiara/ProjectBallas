@@ -66,6 +66,15 @@ bool read_im3d_primitive(const Guest& g, uint32_t type, uint32_t indices, uint32
   return true;
 }
 
+bool immediate_taken(const ImmediateBatch& b) {
+  switch (b.phase) {
+    case ImmediateBatch::kBackground:
+    case ImmediateBatch::kScene: return true;
+    case ImmediateBatch::kWorld: return b.source != 0 && batch_type_known(b.source);
+    default: return false;
+  }
+}
+
 bool batch_type_known(uint32_t type) { return type == 1 || type == 2 || type == 8 || type == 9; }
 
 namespace {

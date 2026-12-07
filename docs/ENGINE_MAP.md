@@ -296,10 +296,24 @@ test); after the world point, shadows and other triangles (type 9, with
 depth test and no depth writes); after the frame function, sprites for
 the sun and coronas.
 
+The flush's jump table (`0x651160`, indexed by type) sends types 0 and 1
+to `0x3C43A0` (sprites), 2 to `0x58E8B0`, 3 and 4 to `0x4ADBF0`, 5 and 7 to
+`0x58DCD0`, 6 to `0x4ACFF0`, 8 to `0x4B1A30` and 9 to `0x5A27B0`; each runs
+a pipeline with the current RenderWare render states (the shadows' type 9
+draws with whatever blend is set when the batch is flushed). Of the GS
+ALPHA settings a walk uses, none subtracts: shadows darken through their
+blend (source alpha, inverse source alpha on a dark colour) and lights
+add.
+
 Everything the GS draws before the world point (sky, clouds, the line
 lists) moves to the high-level renderer together, since the merge there
 would cover it: those batches are drawn first, without depth, writing a GS
-depth so the merge takes their pixels.
+depth so the merge takes their pixels. After the world point the game
+batch's sprites and triangles (shadows, particles) are taken too: drawn
+after the opaque atomics and before translucent ones, depth tested against
+the world with a small bias towards the camera, without depth writes, and
+leaving the GS depth as the world wrote it. Im3D after the world point
+and everything after the frame function stays with the game for now.
 
 ## Camera
 

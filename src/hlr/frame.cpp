@@ -220,8 +220,7 @@ bool FrameCollector::add_immediate(ImmediateBatch&& batch) {
   if (!frames_) return false;
   batch.phase = phase_;
   batch.states = states_;
-  batch.replaced =
-      replace_ && (phase_ == ImmediateBatch::kBackground || phase_ == ImmediateBatch::kScene);
+  batch.replaced = replace_ && immediate_taken(batch);
   const bool skip = batch.replaced;
   if (phase_ == ImmediateBatch::kBackground)
     background_.push_back(std::move(batch));
