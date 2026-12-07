@@ -41,6 +41,8 @@ struct MaterialState {
   uint32_t raster = 0;            // the texture's raster, or 0
   uint32_t env_raster = 0;        // a MatFX environment map's raster, or 0
   float env_coefficient = 0;      // how much of the environment map is added
+  float ambient = 1;              // how much of the ambient light the surface takes
+  uint32_t material = 0;          // the RpMaterial it was read from
 };
 
 // The lights an atomic is drawn with, as the game set them for it.
@@ -74,6 +76,10 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
 // drawn, as the vehicle pipeline does: four indices into the game's colour
 // table, read at gp + kVehicleColoursGp.
 void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials);
+
+// Scales a vehicle material's environment map by the shininess in the
+// vehicle pipeline's plugin data, as its mesh callback does.
+void apply_vehicle_env(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials);
 
 // The game's current ambient and directional light (gp + kAmbientLightGp,
 // kDirectionalLightGp), which the skin pipeline lights peds with. False,

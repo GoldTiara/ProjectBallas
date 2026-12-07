@@ -55,7 +55,9 @@ struct PushConstants {
   float mvp[16];  // column-major
   float material[4];
   float flags[4];
-  float depth[4];  // GS depth = depth[0] / view distance + depth[1]; [2]: environment map coefficient
+  // GS depth = depth[0] / view distance + depth[1]; [2]: environment map
+  // coefficient; [3]: the material's ambient coefficient.
+  float depth[4];
 };
 static_assert(sizeof(PushConstants) == 112);
 
@@ -889,6 +891,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     VkDescriptorSet env;  // the environment map, if env_coefficient > 0
     float env_coefficient;
     bool translucent;  // blended (material alpha below 255)
+    float ambient;     // the material's ambient coefficient
   };
   std::vector<Draw> draws;
   // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
@@ -1009,8 +1012,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
           env_coefficient = item.materials[k].env_coefficient;
         }
       const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
-      draws.push_back(
-          {&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient, translucent});
+      draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient,
+                       translucent, live ? item.materials[k].ambient : 1.0f});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).
@@ -1091,7 +1094,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.depth[0] = frame.camera.z_scale;
       pc.depth[1] = frame.camera.z_shift;
       pc.depth[2] = dr.env_coefficient;
-      pc.depth[3] = 0;
+      pc.depth[3] = dr.ambient;
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;

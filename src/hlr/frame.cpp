@@ -160,7 +160,10 @@ bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) 
   if (!read_atomic(g, addr, item.atomic, err)) return false;
   read_materials(g, item.atomic.geometry, item.materials);
   const uint32_t pipeline = item.atomic.pipeline;
-  if (pipeline == sa::pipe::kVehicle && gp) apply_vehicle_paint(g, gp, item.materials);
+  if (pipeline == sa::pipe::kVehicle && gp) {
+    apply_vehicle_paint(g, gp, item.materials);
+    apply_vehicle_env(g, gp, item.materials);
+  }
   item.drawn = draws_pipeline(pipeline) && geometry_instanced(g, item.atomic.geometry);
   const bool lit = g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20;
   if (pipeline == sa::pipe::kSkinPed) {
@@ -216,7 +219,12 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
   for (uint32_t k = 0; k < n; ++k) {
     const uint32_t mat = g.u32(header + off::kMeshHeaderMeshes + k * off::kMeshSize + off::kMeshMaterial);
     if (!g.valid(mat, off::kMaterialColour + 4)) continue;
+    out[k].material = mat;
     out[k].colour = g.u32(mat + off::kMaterialColour);
+    if (g.valid(mat, off::kMaterialAmbient + 4)) {
+      const float ka = g.f32(mat + off::kMaterialAmbient);
+      if (ka >= 0.0f && ka <= 4.0f) out[k].ambient = ka;
+    }
     const uint32_t tex = g.u32(mat + off::kMaterialTexture);
     out[k].raster = tex && g.valid(tex, 4) ? g.u32(tex + off::kTextureRaster) : 0;
     const uint32_t fx = g.valid(mat, off::kMaterialMatFX + 4) ? g.u32(mat + off::kMaterialMatFX) : 0;
@@ -225,6 +233,18 @@ void read_materials(const Guest& g, uint32_t geometry, std::vector<MaterialState
       out[k].env_raster = env && g.valid(env, 4) ? g.u32(env + off::kTextureRaster) : 0;
       out[k].env_coefficient = g.f32(fx + off::kMatFXEnvCoefficient);
     }
+  }
+}
+
+void apply_vehicle_env(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials) {
+  const uint32_t offset = g.u32(gp + sa::var::kEnvMapPluginGp);
+  if (offset > 0x1000) return;
+  for (MaterialState& m : materials) {
+    if (!m.env_raster || !g.valid(m.material, offset + 4)) continue;
+    uint32_t data = g.u32(m.material + offset);
+    if (!data) data = sa::var::kEnvMapDefaults;
+    if (!g.valid(data, off::kEnvMapShininess + 1)) continue;
+    m.env_coefficient *= float(g.u8(data + off::kEnvMapShininess)) / 255.0f;
   }
 }
 

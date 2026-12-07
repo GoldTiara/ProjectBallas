@@ -31,6 +31,11 @@ constexpr uint32_t kVehicleColoursGp = 0x09E4;
 // draws it; the skin pipeline's light setup (0x3A98C0) reads them.
 constexpr uint32_t kAmbientLightGp = 0x00CC;
 constexpr uint32_t kDirectionalLightGp = 0x00D0;
+// gp - 0x2C4C: the offset in an RpMaterial of the vehicle pipeline's
+// environment map plugin data (a pointer; 0 means the defaults at
+// kEnvMapDefaults). The vehicle mesh callback (0x5073C0) reads it.
+constexpr uint32_t kEnvMapPluginGp = 0xFFFFD3B4u;
+constexpr uint32_t kEnvMapDefaults = 0x00865150;
 }  // namespace var
 
 // Functions.
@@ -138,12 +143,20 @@ constexpr uint32_t kResEntryTemplate = 0x20;       // the mesh's DMA template
 constexpr uint32_t kMaterialTexture = 0x00;
 constexpr uint32_t kMaterialColour = 0x04;         // RGBA8
 constexpr uint32_t kMaterialPipeline = 0x08;
-constexpr uint32_t kMaterialMatFX = 0x20;          // the MatFX plugin's data, or 0
+constexpr uint32_t kMaterialAmbient = 0x0C;        // surface properties: ambient, specular, diffuse
+constexpr uint32_t kMaterialDiffuse = 0x14;
+constexpr uint32_t kMaterialMatFX = 0x1C;          // the MatFX plugin's data, or 0
 // MatFX data: the first effect's data, then its kind at +0x20 (2: an
 // environment map: frame, texture, coefficient).
 constexpr uint32_t kMatFXEnvTexture = 0x04;        // RwTexture*
 constexpr uint32_t kMatFXEnvCoefficient = 0x08;    // float: how much of the map is added
 constexpr uint32_t kMatFXType = 0x20;
+// The vehicle pipeline's environment map data (see var::kEnvMapPluginGp):
+// int8 scale x, y (1/8), int8 scroll x, y (1/8), uint8 shininess (1/255:
+// how much of the reflection the car shows).
+constexpr uint32_t kEnvMapScaleX = 0x00;
+constexpr uint32_t kEnvMapScaleY = 0x01;
+constexpr uint32_t kEnvMapShininess = 0x04;
 // RwTexture.
 constexpr uint32_t kTextureRaster = 0x00;
 constexpr uint32_t kTextureName = 0x10;            // char[32]

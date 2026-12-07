@@ -977,6 +977,50 @@ void test_collector() {
   CHECK(mats[0].colour == 0xFF1020C0u && mats[1].colour == 0x80336699u && mats[2].colour == 0xFF808080u &&
         mats[3].colour == 0xFFFFFFFFu);
 
+  // Vehicle reflections: the environment map coefficient is scaled by the
+  // shininess in the vehicle pipeline's plugin data, at the offset in
+  // gp + kEnvMapPluginGp of each material.
+  {
+    const uint32_t vgp = 0xF000, mat = 0xE000, data = 0xE100;
+    r.w32(vgp + sa::var::kEnvMapPluginGp, 0x48);
+    r.w32(mat + 0x48, data);
+    r.bytes[data + sa::off::kEnvMapShininess] = 51;
+    std::vector<hlr::MaterialState> env(2);
+    env[0].material = mat;
+    env[0].env_raster = 0x1234;
+    env[0].env_coefficient = 1.0f;
+    env[1].material = mat;  // no environment map: left alone
+    env[1].env_coefficient = 1.0f;
+    hlr::apply_vehicle_env(r.guest(), vgp, env);
+    CHECK(env[0].env_coefficient > 0.199f && env[0].env_coefficient < 0.201f && env[1].env_coefficient == 1.0f);
+  }
+
+  // Materials: colour, ambient coefficient and a MatFX environment map.
+  {
+    const uint32_t geo = 0xD000, header = 0xD100, m0 = 0xD200, m1 = 0xD300, fx = 0xD400, tex = 0xD500;
+    r.w32(geo + sa::off::kGeometryMeshHeader, header);
+    r.w32(header + sa::off::kMeshHeaderCount, 2);
+    r.w32(header + sa::off::kMeshHeaderMeshes + sa::off::kMeshMaterial, m0);
+    r.w32(header + sa::off::kMeshHeaderMeshes + sa::off::kMeshSize + sa::off::kMeshMaterial, m1);
+    r.w32(m0 + sa::off::kMaterialColour, 0xFF102030u);
+    float half = 0.5f, coef = 0.75f;
+    uint32_t bits;
+    std::memcpy(&bits, &half, 4);
+    r.w32(m0 + sa::off::kMaterialAmbient, bits);
+    r.w32(m0 + sa::off::kMaterialMatFX, fx);
+    r.w32(fx + sa::off::kMatFXEnvTexture, tex);
+    std::memcpy(&bits, &coef, 4);
+    r.w32(fx + sa::off::kMatFXEnvCoefficient, bits);
+    r.w32(fx + sa::off::kMatFXType, 2);
+    r.w32(tex + sa::off::kTextureRaster, 0xD600);
+    r.w32(m1 + sa::off::kMaterialColour, 0xFFFFFFFFu);
+    std::vector<hlr::MaterialState> ms;
+    hlr::read_materials(r.guest(), geo, ms);
+    CHECK(ms.size() == 2 && ms[0].colour == 0xFF102030u && ms[0].ambient == 0.5f && ms[0].env_raster == 0xD600 &&
+          ms[0].env_coefficient == 0.75f && ms[0].material == m0);
+    CHECK(ms[1].env_raster == 0 && ms[1].env_coefficient == 0.0f && ms[1].ambient == 0.0f);
+  }
+
   // A skinned atomic: each bone's matrix is its inverse bind matrix, then
   // its node's world matrix. Without its bones the game keeps drawing it.
   {

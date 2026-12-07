@@ -44,6 +44,11 @@ class Guest {
     read(addr, v);
     return v;
   }
+  uint8_t u8(uint32_t addr) const {
+    uint8_t v = 0;
+    read(addr, v);
+    return v;
+  }
   float f32(uint32_t addr) const {
     float v = 0;
     read(addr, v);

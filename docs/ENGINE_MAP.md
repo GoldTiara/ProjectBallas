@@ -222,19 +222,29 @@ generic light setup (`0x392098`), which walks the world's light list
 the two above and up to six extra directional lights (`0xCA1FD0` onwards in
 the capture) that the game switches on for some entities and off again, so
 the list is read when the atomic is drawn. Their materials' surface
-properties (`RpMaterial` + 0x0C: ambient, specular, diffuse) are all 1.
+properties are at `RpMaterial` + 0x0C (ambient, specular, diffuse); car
+bodies have an ambient coefficient of 0.5 (0.2 on some dark parts), which
+scales the ambient light.
 
 ## Environment maps
 
-A material's MatFX data is at `RpMaterial` + 0x20 (0 without effects; +0x14
-is 1 then, and its pipeline is `0xC7A0F4` instead of `0xC7A190`). The first
-effect's kind is at +0x20 of that data (2: environment map), with the map's
-frame at +0x00 (0: the camera's), its `RwTexture` at +0x04
-(`vehicleenvmap128` on the bike's frame) and the coefficient at +0x08
-(1.0). How the vehicle microprogram computes the map's coordinates is not
-mapped; the high-level renderer uses a camera-space sphere map. Cars'
-body materials have no MatFX data: their reflections are the vehicle
-pipeline's own (mesh callback `0x507340`), not mapped yet.
+A material's MatFX data is at `RpMaterial` + 0x1C (0 without effects). The
+first effect's kind is at +0x20 of that data (2: environment map), with the
+map's frame at +0x00 (0: the camera's), its `RwTexture` at +0x04
+(`xvehicleenv128` on cars, `vehicleenvmap128` on the bike) and the
+coefficient at +0x08 (1.0 on car bodies, 0.0 on parts that do not reflect).
+
+Vehicles also carry the vehicle pipeline's own plugin data: gp - 0x2C4C
+holds its offset in `RpMaterial` (0x48), where each material has a pointer
+to five bytes (or 0 for the defaults at `0x865150`): scale x and y, scroll
+x and y (signed, in eighths) and the shininess (unsigned, in 1/255). The
+vehicle mesh callback (`0x5073C0`) turns the shininess into the reflection's
+strength; car bodies have 20 to 38 (about 0.08 to 0.15), so the reflection
+is faint. The scroll terms are taken modulo 50 units of the vehicle's
+position (`0x507924` on), which moves the map as the car drives. The
+high-level renderer multiplies the MatFX coefficient by the shininess and
+uses a camera-space sphere map; the exact coordinates the microprogram
+computes are not mapped.
 
 Translucent atomics (vehicle bodies with windows among them) are drawn from
 an alpha-sorted list (`0x292340` from `0x2701D8`, walking the list at

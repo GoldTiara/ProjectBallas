@@ -8,7 +8,7 @@ layout(push_constant) uniform Params {
   mat4 mvp;
   vec4 material;
   vec4 flags;
-  vec4 depth;
+  vec4 depth;  // z: environment map coefficient
 } p;
 
 // With the GS depth output on, a second target gets the depth the PS2 would

@@ -14,7 +14,8 @@ layout(push_constant) uniform Params {
   mat4 mvp;
   vec4 material;  // material colour
   vec4 flags;     // x: vertex colours present, y: texture present, z: alpha reference, w: the item's data
-  vec4 depth;     // x, y: the GS depth of view distance w is x / w + y; z: environment map coefficient
+  vec4 depth;     // x, y: the GS depth of view distance w is x / w + y; z: environment map coefficient;
+                  // w: the material's ambient coefficient
 } p;
 
 // Every item's data for the frame, from index flags.w: the ambient light
@@ -72,7 +73,7 @@ void main() {
     // normal, clamped, in place of the prelight.
     const float n = length(normal);
     const vec3 unit = n > 0.0 ? normal / n : vec3(0.0);
-    vec3 light = ambient.rgb;
+    vec3 light = ambient.rgb * p.depth.w;
     const uint count = uint(ambient.w) - 1u;
     for (uint i = 0u; i < count; ++i)
       light += items.data[item + 4u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 5u + 2u * i].xyz));
