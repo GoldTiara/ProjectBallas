@@ -3,6 +3,9 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_vulkan.h>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -95,6 +98,16 @@ struct Display::Impl {
   int src_w = 0, src_h = 0;
 
   bool closed = false;
+
+  // Developer overlay (Dear ImGui), drawn in a render pass over the blitted
+  // game picture. Set up the first time it opens.
+  std::function<void()> overlay_draw;
+  bool overlay_open = false;
+  bool imgui_ready = false;
+  VkRenderPass overlay_pass = VK_NULL_HANDLE;
+  std::vector<VkImageView> swap_views;
+  std::vector<VkFramebuffer> swap_framebuffers;
+  bool can_draw_overlay = false;  // the swapchain images can be colour attachments
 
   ~Impl() { destroy(); }
 
@@ -252,7 +265,8 @@ struct Display::Impl {
     sci.imageColorSpace = chosen.colorSpace;
     sci.imageExtent = swap_extent;
     sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    can_draw_overlay = caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (can_draw_overlay ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -261,11 +275,13 @@ struct Display::Impl {
     sci.oldSwapchain = swapchain;
     VkSwapchainKHR next = VK_NULL_HANDLE;
     if (vkCreateSwapchainKHR(device, &sci, nullptr, &next) != VK_SUCCESS) return false;
+    destroy_framebuffers();  // they view the old swapchain's images
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = next;
     vkGetSwapchainImagesKHR(device, swapchain, &n, nullptr);
     swap_images.resize(n);
     vkGetSwapchainImagesKHR(device, swapchain, &n, swap_images.data());
+    if (can_draw_overlay && !create_framebuffers()) can_draw_overlay = false;
     for (VkSemaphore s : rendered) vkDestroySemaphore(device, s, nullptr);
     rendered.assign(n, VK_NULL_HANDLE);
     for (VkSemaphore& s : rendered) {
@@ -274,6 +290,114 @@ struct Display::Impl {
     }
     swap_dirty = false;
     return true;
+  }
+
+  // The overlay's render pass: draws over what the blit left (load), then
+  // hands the image to the presentation engine.
+  bool create_overlay_pass() {
+    if (overlay_pass) return true;
+    VkAttachmentDescription a{};
+    a.format = swap_format;
+    a.samples = VK_SAMPLE_COUNT_1_BIT;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    ci.attachmentCount = 1;
+    ci.pAttachments = &a;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sub;
+    return vkCreateRenderPass(device, &ci, nullptr, &overlay_pass) == VK_SUCCESS;
+  }
+
+  bool create_framebuffers() {
+    if (!create_overlay_pass()) return false;
+    for (VkImage image : swap_images) {
+      VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      vi.image = image;
+      vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      vi.format = swap_format;
+      vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      VkImageView view = VK_NULL_HANDLE;
+      if (vkCreateImageView(device, &vi, nullptr, &view) != VK_SUCCESS) return false;
+      swap_views.push_back(view);
+      VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+      fi.renderPass = overlay_pass;
+      fi.attachmentCount = 1;
+      fi.pAttachments = &view;
+      fi.width = swap_extent.width;
+      fi.height = swap_extent.height;
+      fi.layers = 1;
+      VkFramebuffer fb = VK_NULL_HANDLE;
+      if (vkCreateFramebuffer(device, &fi, nullptr, &fb) != VK_SUCCESS) return false;
+      swap_framebuffers.push_back(fb);
+    }
+    return true;
+  }
+
+  void destroy_framebuffers() {
+    for (VkFramebuffer fb : swap_framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+    for (VkImageView v : swap_views) vkDestroyImageView(device, v, nullptr);
+    swap_framebuffers.clear();
+    swap_views.clear();
+  }
+
+  bool init_imgui() {
+    if (imgui_ready) return true;
+    if (!can_draw_overlay || !overlay_pass) return false;
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;  // no imgui.ini next to the game
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float scale = std::max(1.0f, SDL_GetWindowDisplayScale(window));
+    style.FontSizeBase = 15.0f;
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.GrabRounding = 4.0f;
+    style.TabRounding = 4.0f;
+    style.Colors[ImGuiCol_WindowBg].w = 0.92f;
+    style.ScaleAllSizes(scale);
+    style.FontScaleDpi = scale;
+    if (!ImGui_ImplSDL3_InitForVulkan(window)) return false;
+    ImGui_ImplVulkan_InitInfo ii{};
+    ii.ApiVersion = VK_API_VERSION_1_1;
+    ii.Instance = instance;
+    ii.PhysicalDevice = gpu;
+    ii.Device = device;
+    ii.QueueFamily = queue_family;
+    ii.Queue = queue;
+    ii.DescriptorPoolSize = 16;  // the backend makes its own pool
+    ii.MinImageCount = 2;
+    ii.ImageCount = std::max<uint32_t>(2, uint32_t(swap_images.size()));
+    ii.PipelineInfoMain.RenderPass = overlay_pass;
+    ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    if (!ImGui_ImplVulkan_Init(&ii)) {
+      ImGui_ImplSDL3_Shutdown();
+      ImGui::DestroyContext();
+      return false;
+    }
+    imgui_ready = true;
+    return true;
+  }
+
+  void set_overlay_open(bool open) {
+    if (open && !overlay_draw) return;
+    if (open && !init_imgui()) {
+      std::fprintf(stderr, "[display] the overlay cannot be drawn on this swapchain\n");
+      return;
+    }
+    overlay_open = open;
   }
 
   bool ensure_staging(Frame& f, VkDeviceSize size) {
@@ -410,11 +534,31 @@ struct Display::Impl {
     blit.dstOffsets[1] = {x0 + int32_t(dw), y0 + int32_t(dh), 1};
     vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                    &blit, VK_FILTER_LINEAR);
-    barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    if (overlay_open && imgui_ready && image < swap_framebuffers.size()) {
+      // The overlay on top: an ImGui frame drawn in a render pass that
+      // leaves the image ready to present.
+      ImGui_ImplVulkan_NewFrame();
+      ImGui_ImplSDL3_NewFrame();
+      ImGui::NewFrame();
+      overlay_draw();
+      ImGui::Render();
+      barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+      VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+      rp.renderPass = overlay_pass;
+      rp.framebuffer = swap_framebuffers[image];
+      rp.renderArea.extent = swap_extent;
+      vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+      ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+      vkCmdEndRenderPass(cmd);
+    } else {
+      barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+              VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
     vkEndCommandBuffer(cmd);
 
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &f.acquired;
@@ -440,6 +584,10 @@ struct Display::Impl {
   bool pump() {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+      if (imgui_ready) ImGui_ImplSDL3_ProcessEvent(&e);
+      const bool overlay_key = (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F1) ||
+                               (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE);
+      if (overlay_key) set_overlay_open(!overlay_open);
       if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closed = true;
       if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swap_dirty = true;
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
@@ -461,6 +609,7 @@ struct Display::Impl {
   void read_input() {
     input = PadInput{};
     if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) return;
+    if (overlay_open) return;  // the overlay has the keyboard and gamepad
     const bool* keys = SDL_GetKeyboardState(nullptr);
     for (const KeyBind& k : kKeyButtons)
       if (keys[k.key]) input.buttons |= k.button;
@@ -487,6 +636,14 @@ struct Display::Impl {
   void destroy() {
     if (device) {
       vkDeviceWaitIdle(device);
+      if (imgui_ready) {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        imgui_ready = false;
+      }
+      destroy_framebuffers();
+      if (overlay_pass) vkDestroyRenderPass(device, overlay_pass, nullptr);
       for (Frame& f : frames) {
         if (f.staging) vkDestroyBuffer(device, f.staging, nullptr);
         if (f.staging_mem) vkFreeMemory(device, f.staging_mem, nullptr);
@@ -540,5 +697,11 @@ bool Display::take_function_key(int n) {
 }
 
 PadInput Display::pad() const { return impl_->input; }
+
+void Display::set_overlay(std::function<void()> draw) { impl_->overlay_draw = std::move(draw); }
+
+bool Display::overlay_open() const { return impl_->overlay_open; }
+
+void Display::set_overlay_open(bool open) { impl_->set_overlay_open(open); }
 
 }  // namespace ballas::host

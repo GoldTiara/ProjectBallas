@@ -5,6 +5,7 @@
 // frame is uploaded as an image and blitted (scaled) to the swapchain.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -36,6 +37,15 @@ class Display {
 
   // True once per press of function key Fn (1-12) since the last call.
   bool take_function_key(int n);
+
+  // Developer overlay: Dear ImGui drawn over the game picture. `draw` makes
+  // the ImGui calls for one frame; it runs inside present() on the caller's
+  // thread while the overlay is open. F1 (or the gamepad's guide button)
+  // opens and closes it; while it is open the game gets a neutral pad, and
+  // keyboard, mouse and gamepad go to the overlay.
+  void set_overlay(std::function<void()> draw);
+  bool overlay_open() const;
+  void set_overlay_open(bool open);
 
  private:
   struct Impl;

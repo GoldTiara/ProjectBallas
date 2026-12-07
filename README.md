@@ -37,6 +37,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
 | Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
+| In-game developer menu (F1): time, weather, vehicles, teleport, missions, cutscenes, weapons, cheats, console | `src/devmenu/`, `src/game/dev_tools.*`, `src/game/script_bridge.*`, `docs/GAMEPLAY_MAP.md` | done; runs its actions as scripts in the game's own script engine |
 | Video playback (IPU) | | not started (intro movies are skipped) |
 | Saves (memory cards) | | not started |
 
@@ -121,6 +122,31 @@ Controls (a connected gamepad also works, with the usual PlayStation layout):
 
 `--pad-script "<first>-<last>:<inputs>,..."` plays scripted input by vblank
 number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cross"`.
+
+**Developer menu.** F1 (or the gamepad's guide button) opens a menu over the
+game; while it is open the game gets no input. Its tabs:
+
+- Player: health, armour, vehicle repair, god mode, money, wanted level,
+  never wanted, weapon packs, single weapons, jetpack, parachute.
+- World: time of day (and freezing the clock), weather, game speed.
+- Vehicles: every vehicle on the disc, with the game's names; double-click
+  (or Enter) spawns one in front of the player.
+- Teleport: places around the map, coordinates (landing on the ground), and
+  spots you save (kept in `~/.config/projectballas/teleports.txt`).
+- Missions: every mission in MAIN.SCM with its title; starts one directly
+  (out of story order, so keep a save) or fails the current one.
+- Cutscenes: every cutscene on the disc, played where the player stands.
+- Debug: renderer switches (full colour, radiosity glow, the high-level
+  renderer) and runner statistics.
+- Console: the commands behind every button (`help` lists them), e.g.
+  `time 22 0`, `weather 8`, `car infernus`, `tp 2495 -1687`, `mission 13`.
+
+The menu acts through the game's own script engine: each action is a short
+script in MAIN.SCM's bytecode that the runner starts in the game (see
+[docs/GAMEPLAY_MAP.md](docs/GAMEPLAY_MAP.md)), so models stream in and
+missions start just as the game does it. `--dev <vblank>:<command>` runs the
+same commands from the command line (repeatable; for headless tests), e.g.
+`--dev "7000:time 22 0" --dev "7100:car 411"`.
 
 Other options:
 

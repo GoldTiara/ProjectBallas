@@ -28,8 +28,12 @@ add_library(ballas_core STATIC
   src/elf/mwo3.cpp
   src/r5900/disasm.cpp
   src/game/disc.cpp
+  src/game/dev_tools.cpp
   src/game/frame_trace.cpp
+  src/game/game_catalog.cpp
   src/game/patches.cpp
+  src/game/scm.cpp
+  src/game/script_bridge.cpp
   src/hlr/atomic.cpp
   src/hlr/camera.cpp
   src/hlr/frame.cpp
@@ -159,9 +163,14 @@ target_compile_options(imgui PRIVATE -w)
 add_library(ballas_launcher STATIC src/launcher/ui.cpp)
 target_link_libraries(ballas_launcher PUBLIC ballas_core imgui)
 target_compile_options(ballas_launcher PRIVATE -Wno-missing-field-initializers)
+# The in-game developer menu (F1), drawn by the display's ImGui overlay.
+target_link_libraries(ballas_display PRIVATE imgui)
+add_library(ballas_devmenu STATIC src/devmenu/dev_menu.cpp)
+target_link_libraries(ballas_devmenu PUBLIC ballas_core imgui)
 
 add_executable(ballas tools/ballas/main.cpp)
-target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan ballas_hlr_vulkan ballas_launcher)
+target_link_libraries(ballas PRIVATE ballas_core ballas_display ballas_gs_vulkan ballas_hlr_vulkan ballas_launcher
+                                     ballas_devmenu)
 target_link_libraries(ballas-hlr-export PRIVATE ballas_core ballas_hlr_vulkan)
 if(BALLAS_GENERATED_DIR)
   file(GLOB BALLAS_GENERATED_SOURCES CONFIGURE_DEPENDS ${BALLAS_GENERATED_DIR}/ballas_recomp_*.cpp)
@@ -188,6 +197,10 @@ if(BALLAS_TESTS)
   add_executable(ballas_tests tests/test_main.cpp)
   target_link_libraries(ballas_tests PRIVATE ballas_core ballas_gs_vulkan)
   add_test(NAME ballas_tests COMMAND ballas_tests)
+  # The developer menu's command layer and disc parsers (no game data).
+  add_executable(ballas_dev_tests tests/test_dev_tools.cpp)
+  target_link_libraries(ballas_dev_tests PRIVATE ballas_core)
+  add_test(NAME ballas_dev_tests COMMAND ballas_dev_tests)
 
   # Differential test: synthetic program -> ballas-recomp -> C++ compiled here,
   # checked against the interpreter. Uses no game data.

@@ -27,13 +27,17 @@
 #include "common/versions.h"
 #include "config/fixes.h"
 #include "config/settings.h"
+#include "devmenu/dev_menu.h"
 #include "ee/kernel.h"
 #include "gs/vulkan/gs_vulkan.h"
 #include "host/audio_out.h"
 #include "host/display.h"
 #include "iop/audio_driver.h"
 #include "game/disc.h"
+#include "game/dev_tools.h"
 #include "game/frame_trace.h"
+#include "game/game_catalog.h"
+#include "game/script_bridge.h"
 #include "gpu/vulkan_device.h"
 #include "hlr/frame.h"
 #include "hlr/vulkan/hlr_vulkan.h"
@@ -89,7 +93,8 @@ constexpr const char* kUsage =
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
-    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n";
+    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
+    "              [--dev <vblank>:<command>]...\n";
 
 namespace {
 
@@ -150,6 +155,9 @@ int main(int argc, char** argv) {
   bool hlr_ab = false;  // --hlr-ab: the world alternates between the renderers every --dump-every vblanks
   bool no_audio = false;
   std::string audio_wav;
+  // --dev <vblank>:<command>: developer menu commands run at a given vblank
+  // (the menu's console language; see game/dev_tools.h).
+  std::vector<std::pair<uint64_t, std::string>> dev_commands;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace-syscalls") trace = true;
@@ -192,6 +200,15 @@ int main(int argc, char** argv) {
       trace_dir = argv[++i];
     }
     else if (a == "--pad-script" && i + 1 < argc) pad_script_text = argv[++i];
+    else if (a == "--dev" && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      const size_t colon = spec.find(':');
+      if (colon == std::string::npos || colon == 0) {
+        std::fprintf(stderr, "error: --dev %s: expected <vblank>:<command>\n", spec.c_str());
+        return 2;
+      }
+      dev_commands.emplace_back(std::strtoull(spec.c_str(), nullptr, 10), spec.substr(colon + 1));
+    }
     else if (a == "--vu-capture" && i + 1 < argc) vu_capture = argv[++i];
     else if (a == "--vu-check") vu_check = true;
     else if (a == "--vu-interp") vu_interp = true;
@@ -409,6 +426,49 @@ int main(int argc, char** argv) {
           return true;
         },
         2);
+  // Developer menu (F1 in the window): its lists come from the disc, its
+  // actions run as scripts in the game's own script engine.
+  game::GameCatalog dev_catalog;
+  dev_catalog.load(disc.image);
+  game::ScriptBridge dev_bridge(c);
+  game::DevTools dev_tools(c, dev_bridge, dev_catalog);
+  bool full_colour = settings.fix(config::fix_id::kFullColour);
+  bool radiosity = !settings.fix(config::fix_id::kRemoveRadiosityHalo);
+  std::unique_ptr<devmenu::DevMenu> dev_menu;
+  if (display_open) {
+    devmenu::Host host;
+    host.bookmarks_path = (std::filesystem::path(settings_path).parent_path() / "teleports.txt").string();
+    host.toggles.push_back({"Full colour output", "Show the game's 16-bit output in 24-bit colour (fix full_colour).",
+                            [&] { return full_colour; },
+                            [&](bool on) { kernel.gs().set_full_colour(full_colour = on); }});
+    host.toggles.push_back({"PS2 radiosity glow", "The game's bloom-like radiosity pass (fix remove_radiosity_halo off).",
+                            [&] { return radiosity; }, [&](bool on) { kernel.gs().set_radiosity(radiosity = on); }});
+    if (hlr_frames)
+      host.toggles.push_back({"High-level renderer draws the world", "Same as F2.", [&] { return hlr_replace; },
+                              [&](bool on) { hlr_frames->set_replace(hlr_replace = on); }});
+    host.stats = [&] {
+      const auto& gs = kernel.gs().stats();
+      char buf[512];
+      std::snprintf(buf, sizeof buf,
+                    "vblank %llu   frames shown %llu\nGS: %llu prims, %llu transfers\nVU1: %llu pairs run\n"
+                    "menu scripts: %llu started, %llu dropped",
+                    (unsigned long long)kernel.stats().vblanks, (unsigned long long)gs.flips,
+                    (unsigned long long)gs.prims, (unsigned long long)gs.transfers,
+                    (unsigned long long)vu::pairs_run(1), (unsigned long long)dev_bridge.started(),
+                    (unsigned long long)dev_bridge.dropped());
+      std::string s = buf;
+      if (hlr_renderer) {
+        const auto& hs = hlr_renderer->stats();
+        std::snprintf(buf, sizeof buf, "\nHLR: %u draws, %u triangles, %.1f ms CPU + %.1f ms GPU", hs.draws,
+                      hs.triangles, hs.cpu_ms, hs.gpu_wait_ms);
+        s += buf;
+      }
+      return s;
+    };
+    dev_menu = std::make_unique<devmenu::DevMenu>(dev_tools, dev_catalog, std::move(host));
+    display.set_overlay([&] { dev_menu->draw(); });
+  }
+
   // Controller: the window's keyboard and gamepad, plus any scripted input,
   // copied into the game's pad buffers at every vblank.
   const bool have_window = !headless && display_open;
@@ -466,6 +526,16 @@ int main(int argc, char** argv) {
   kernel.set_vblank_hook([&] {
     // The recompiled code registers its functions at boot: hook them after.
     if (hlr_frames && !hlr_hooked) hlr_hooked = hlr_frames->install();
+    if (!dev_bridge.installed()) dev_bridge.install();
+    dev_tools.tick();
+    for (auto& [when, command] : dev_commands)
+      if (!command.empty() && kernel.stats().vblanks >= when) {
+        std::string message;
+        const bool ok = dev_tools.execute(command, &message);
+        std::fprintf(stderr, "[dev] vblank %llu: %s: %s%s\n", (unsigned long long)kernel.stats().vblanks,
+                     command.c_str(), ok ? "" : "failed: ", message.c_str());
+        command.clear();
+      }
     // --hlr-ab: for comparing the renderers on (nearly) the same scene, the
     // world is drawn by the PS2 renderer for one --dump-every period and by
     // the high-level one for the next, so dumped frames alternate.
