@@ -128,6 +128,7 @@ User ISO ──► ballas-iso (ISO9660 reader + hash check)
 - DMAC, INTC, timers and VSYNC driven by a simple event scheduler. The guest clock follows the host clock (the game idles in real time between frames, except on loading screens, recognised by their near-zero VU1 work, where idle time is skipped); `--deterministic` makes guest time independent of the host so runs repeat exactly.
 - SIF: RPC between EE and IOP.
 - Game patches (`src/game/patches.*`) override a few functions of the known version, such as skipping the intro movies.
+- Entry hooks (`rt::set_entry_hook` in `src/runtime/dispatch.h`): every recompiled function checks its own slot in a per-module table on entry, so host code can observe any function (with its arguments) or replace it, including functions the generated code calls directly, which the override table never sees. An empty slot costs one load and a predicted branch (no measurable slowdown). This is the base for the high-level renderer's hooks and for call tracing.
 
 ### 4.4 Graphics (Vulkan)
 
@@ -172,7 +173,7 @@ Stack: SDL3 for window, input and audio, and plain Vulkan (volk and VMA were con
 | 8. Windows | clang-cl/MSVC build | Parity with Linux | not started |
 | 9. Mods and fixes | Hook API, optional fixes, launcher | First documented mods and fixes | in progress: settings file, fix registry, mod manifests with load order, and the launcher done; no file overrides or native mod API yet |
 
-Next steps: rendering quality through a high-level renderer (hook RenderWare's rendering and draw the world natively at any resolution, with widescreen and anti-aliasing; plan in progress; guest RAM still drifts between the two renderers after about 3 minutes of play while the frames agree, most likely a GS readback that sees their small rounding differences), then memory cards and video playback. In parallel: file overrides for mods, then the native mod API and an in-game menu.
+Next steps: rendering quality through a high-level renderer (hook RenderWare's rendering and draw the world natively at any resolution, with widescreen and anti-aliasing). Stage 1 is mapping the engine: entry hooks are done; next, a one-frame capture of the VIF1 DMA chains and the call sequence with arguments, to find RenderWare's objects (geometry, atomics) from the DMA references and the functions that receive them. Also open: guest RAM still drifts between the two renderers after about 3 minutes of play while the frames agree, most likely a GS readback that sees their small rounding differences. Then memory cards and video playback. In parallel: file overrides for mods, then the native mod API and an in-game menu.
 
 ## 6. Decisions
 

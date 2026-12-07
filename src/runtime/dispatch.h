@@ -17,6 +17,13 @@ namespace ballas::rt {
 
 using RecompFn = void (*)(Context&);
 
+// Entry hook: every recompiled function checks its own slot on entry and,
+// when one is set, calls it with the function's address before running.
+// Returning true skips the function (the hook did its work and set the
+// results); false runs it as usual. An empty slot costs one load and a
+// predicted branch.
+using EntryHook = bool (*)(Context& c, uint32_t addr);
+
 struct FuncEntry {
   uint32_t addr;
   RecompFn fn;
@@ -29,6 +36,7 @@ struct ModuleTable {
   uint32_t code_start, code_end;
   const FuncEntry* funcs;
   size_t count;
+  EntryHook* hooks;  // one slot per function, parallel to funcs
 };
 
 constexpr uint32_t kOverlayBase = 0x0088E400u;
@@ -54,6 +62,15 @@ void dump_recent_calls();
 // current function runs in the interpreter until it returns to return_to
 // (the ra the function was entered with).
 void jump(Context& c, uint32_t addr, uint32_t return_to);
+
+// Sets the entry hook of the recompiled function at addr (nullptr clears
+// it). Returns false when no recompiled function starts there.
+bool set_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook);
+// Sets the same hook on every recompiled function (tracing).
+void set_all_entry_hooks(EntryHook hook);
+// Runs the recompiled function at addr with its entry hook skipped, for a
+// hook that wraps the original (ra must hold the return address).
+void call_unhooked(Context& c, uint32_t addr);
 
 // Native replacements for game functions (high-level emulation of a whole
 // function, or a skip). An override wins over recompiled code and over the

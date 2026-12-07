@@ -50,6 +50,50 @@ RecompFn lookup(Context& c, uint32_t addr) {
   return nullptr;
 }
 
+namespace {
+// The module and index of the function starting at addr in module overlay_id.
+const ModuleTable* find_slot(uint32_t overlay_id, uint32_t addr, size_t& index) {
+  addr &= 0x1FFFFFFFu;
+  for (const ModuleTable& m : g_modules) {
+    if (m.overlay_id != overlay_id || addr < m.code_start || addr >= m.code_end) continue;
+    const FuncEntry* end = m.funcs + m.count;
+    const FuncEntry* it =
+        std::lower_bound(m.funcs, end, addr, [](const FuncEntry& e, uint32_t a) { return e.addr < a; });
+    if (it == end || it->addr != addr) return nullptr;
+    index = size_t(it - m.funcs);
+    return &m;
+  }
+  return nullptr;
+}
+}  // namespace
+
+bool set_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook) {
+  size_t i = 0;
+  const ModuleTable* m = find_slot(overlay_id, addr, i);
+  if (!m) return false;
+  m->hooks[i] = hook;
+  return true;
+}
+
+void set_all_entry_hooks(EntryHook hook) {
+  for (const ModuleTable& m : g_modules)
+    for (size_t i = 0; i < m.count; ++i) m.hooks[i] = hook;
+}
+
+void call_unhooked(Context& c, uint32_t addr) {
+  const uint32_t overlay = (addr & 0x1FFFFFFFu) >= kOverlayBase ? loaded_overlay(c) : 0;
+  size_t i = 0;
+  const ModuleTable* m = find_slot(overlay, addr, i);
+  if (!m) {
+    call(c, addr);
+    return;
+  }
+  const EntryHook saved = m->hooks[i];
+  m->hooks[i] = nullptr;
+  m->funcs[i].fn(c);
+  m->hooks[i] = saved;
+}
+
 void add_override(uint32_t overlay_id, uint32_t addr, Override fn) {
   g_overrides.push_back({overlay_id, addr & 0x1FFFFFFFu, std::move(fn)});
 }

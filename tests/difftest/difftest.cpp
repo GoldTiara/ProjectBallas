@@ -139,6 +139,23 @@ int main() {
       ++passed;
     }
   }
+  // Entry hooks: one that observes sees the call and lets the function run;
+  // one that returns true replaces it (gpr v0 stays as the hook left it).
+  {
+    static uint32_t seen = 0;
+    const uint32_t addr = prog.functions.front();
+    const rt::RecompFn fn = rt::lookup(gen.c, addr);
+    rt::set_all_entry_hooks([](Context&, uint32_t a) { seen = a; return false; });
+    gen.c.gpr[31].sd[0] = int32_t(kReturnSentinel);
+    if (fn) fn(gen.c);
+    if (seen != addr) { std::printf("FAILED entry hook: saw 0x%08x, expected 0x%08x\n", seen, addr); ++failed; }
+    rt::set_all_entry_hooks(nullptr);
+    rt::set_entry_hook(0, addr, [](Context& c, uint32_t) { c.gpr[2].sd[0] = 0x1234; return true; });
+    gen.c.gpr[2].sd[0] = 0;
+    if (fn) fn(gen.c);
+    if (gen.c.gpr[2].sd[0] != 0x1234) { std::printf("FAILED entry hook did not replace the function\n"); ++failed; }
+    rt::set_entry_hook(0, addr, nullptr);
+  }
   std::printf("%zu functions, %zu ops covered: %d runs passed, %d failed, %d missing, %d unimplemented\n",
               prog.functions.size(), prog.covered_ops.size(), passed, failed, missing, hooks.failures);
   return failed || missing || hooks.failures ? 1 : 0;

@@ -39,13 +39,21 @@ struct Known {
 
 class Generator {
  public:
-  Generator(const std::vector<Input>& inputs, Summary& sum) : inputs_(inputs), sum_(sum) {
+  Generator(const std::vector<Input>& inputs, Summary& sum, std::string prefix)
+      : inputs_(inputs), sum_(sum), prefix_(std::move(prefix)) {
     for (const Input& in : inputs_) {
       auto& set = starts_[in.module];
-      for (const auto& f : in.result->functions) set.insert(f.start);
+      auto& index = index_[in.module];
+      for (const auto& f : in.result->functions) {
+        set.insert(f.start);
+        index.emplace(f.start, uint32_t(index.size()));
+      }
       if (in.module->overlay_id == 0) main_ = in.module;
     }
   }
+
+  // Name of the entry-hook slot array of module m (see rt::EntryHook).
+  std::string hooks_name(const game::Module& m) const { return prefix_ + "_hooks_" + module_tag(m); }
 
   // C++ statement that calls target as a subroutine from code in module m.
   std::string call_expr(const game::Module& m, uint32_t target) {
@@ -93,6 +101,9 @@ class Generator {
     // The return address on entry: where a computed jump that leaves
     // recompiled code must stop interpreting (see rt::jump).
     out += "  [[maybe_unused]] const uint32_t entry_ra = c.gpr[31].uw[0];\n";
+    // Entry hook: a host function may observe or replace this one.
+    out += "  if (const auto h = " + hooks_name(m) + "[" + std::to_string(index_.at(&m).at(f.start)) +
+           "]) [[unlikely]] {\n    if (h(c, " + hex32(f.start) + ")) return;\n  }\n";
     for (uint32_t pc = f.start; pc < f.end && m.contains(pc);) {
       if (labels.count(pc)) out += label(pc) + ":;\n";
       const uint32_t w = word(pc);
@@ -193,6 +204,8 @@ class Generator {
   Summary& sum_;
   std::map<const game::Module*, std::set<uint32_t>> starts_;
   const game::Module* main_ = nullptr;
+  std::string prefix_;
+  std::unordered_map<const game::Module*, std::unordered_map<uint32_t, uint32_t>> index_;
 };
 
 constexpr const char* kHeader =
@@ -210,16 +223,18 @@ std::string function_name(const game::Module& m, uint32_t addr) {
 std::vector<OutputFile> emit(const std::vector<Input>& inputs, const Options& opt, Summary* summary) {
   Summary local;
   Summary& sum = summary ? *summary : local;
-  Generator gen(inputs, sum);
+  Generator gen(inputs, sum, opt.prefix);
   std::vector<OutputFile> files;
   const std::string decls_name = opt.prefix + "_decls.h";
 
   // Declarations.
   std::string decls = kHeader;
-  decls += "#pragma once\n#include \"runtime/context.h\"\n\n";
-  for (const Input& in : inputs)
+  decls += "#pragma once\n#include \"runtime/context.h\"\n#include \"runtime/dispatch.h\"\n\n";
+  for (const Input& in : inputs) {
+    decls += "extern ballas::rt::EntryHook " + gen.hooks_name(*in.module) + "[];\n";
     for (const auto& f : in.result->functions)
       decls += "void " + function_name(*in.module, f.start) + "(ballas::Context&);\n";
+  }
   files.push_back({decls_name, std::move(decls)});
 
   // Bodies.
@@ -257,10 +272,12 @@ std::vector<OutputFile> emit(const std::vector<Input>& inputs, const Options& op
     for (const auto& f : in.result->functions)
       table += "  {" + hex32(f.start) + ", " + function_name(*in.module, f.start) + "},\n";
     if (in.result->functions.empty()) table += "  {0, nullptr},\n";
-    table += "};\n\n";
+    table += "};\n";
+    table += "ballas::rt::EntryHook " + gen.hooks_name(*in.module) + "[" +
+             std::to_string(std::max<size_t>(1, in.result->functions.size())) + "] = {};\n\n";
     modules += "  {" + std::to_string(in.module->overlay_id) + ", " + hex32(in.module->code_start) + ", " +
                hex32(in.module->code_end) + ", kFuncs_" + tag + ", " +
-               std::to_string(in.result->functions.size()) + "},\n";
+               std::to_string(in.result->functions.size()) + ", " + gen.hooks_name(*in.module) + "},\n";
   }
   modules += "};\n\n";
   table += modules;
