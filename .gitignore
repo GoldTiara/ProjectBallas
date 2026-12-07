@@ -47,6 +47,10 @@ SCES_*
 *.ide
 *.IDE
 
+# A PC copy of the game kept beside the project (HD textures, reference)
+/GTA San Andreas/
+/gta-pc/
+
 # Extraction and recompiler output (generated from the ISO)
 /game/
 /extracted/
