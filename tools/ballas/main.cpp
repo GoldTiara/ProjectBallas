@@ -42,8 +42,10 @@
 #include "hlr/frame.h"
 #include "hlr/vulkan/hlr_vulkan.h"
 #include "game/patches.h"
+#include "game/player_view.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
+#include "input/pc_controls.h"
 #include "launcher/model.h"
 #include "launcher/ui.h"
 #include "mods/mods.h"
@@ -93,7 +95,7 @@ constexpr const char* kUsage =
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
-    "              [--trace-frame <vblank>[+<count>] <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
+    "              [--trace-frame <vblank>[+<count>] <dir>] [--dump-ram <vblank>,... <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
     "              [--dev <vblank>:<command>]...\n";
 
 namespace {
@@ -148,6 +150,8 @@ int main(int argc, char** argv) {
   uint64_t trace_first = 0, trace_count = 2;
   int frame_every = 30;
   std::string pad_script_text;
+  std::vector<uint64_t> ram_dump_at;  // --dump-ram: vblanks to write main memory at
+  std::string ram_dump_dir;
   std::string vu_capture;
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
@@ -208,6 +212,14 @@ int main(int argc, char** argv) {
         return 2;
       }
       dev_commands.emplace_back(std::strtoull(spec.c_str(), nullptr, 10), spec.substr(colon + 1));
+    }
+    else if (a == "--dump-ram" && i + 2 < argc) {
+      for (const char* p = argv[++i]; *p;) {
+        char* end = nullptr;
+        ram_dump_at.push_back(std::strtoull(p, &end, 10));
+        p = *end == ',' ? end + 1 : end + std::strlen(end);
+      }
+      ram_dump_dir = argv[++i];
     }
     else if (a == "--vu-capture" && i + 1 < argc) vu_capture = argv[++i];
     else if (a == "--vu-check") vu_check = true;
@@ -472,6 +484,18 @@ int main(int argc, char** argv) {
   // Controller: the window's keyboard and gamepad, plus any scripted input,
   // copied into the game's pad buffers at every vblank.
   const bool have_window = !headless && display_open;
+  // PC control scheme (input/pc_controls.h): keys follow what the player is
+  // doing, read from the game (known executable only), and the mouse turns
+  // the camera.
+  std::unique_ptr<input::PcControls> pc_controls;
+  if (have_window && settings.control_scheme == "pc") {
+    if (ver) {
+      pc_controls = std::make_unique<input::PcControls>(input::PcControlsOptions{
+          settings.mouse_sensitivity / 100.0f, settings.invert_mouse_y});
+    } else {
+      std::fprintf(stderr, "[ballas] PC controls need a known executable: using the PS2 scheme\n");
+    }
+  }
   // Sound: the game's voices are mixed on the host and played through SDL
   // when there is a window.
   audio::Mixer mixer(iop::AudioDriver::kVoices);
@@ -544,8 +568,27 @@ int main(int argc, char** argv) {
       if (on != hlr_replace) hlr_frames->set_replace(hlr_replace = on);
     }
     if (frame_trace) frame_trace->vblank(c, kernel.stats().vblanks);
+    // --dump-ram: main memory as a raw 32 MB file (ram_<vblank>.bin), for
+    // finding game variables by comparing runs with different input.
+    if (std::find(ram_dump_at.begin(), ram_dump_at.end(), kernel.stats().vblanks) != ram_dump_at.end()) {
+      char name[64];
+      std::snprintf(name, sizeof name, "/ram_%06llu.bin", (unsigned long long)kernel.stats().vblanks);
+      if (FILE* f = std::fopen((ram_dump_dir + name).c_str(), "wb")) {
+        std::fwrite(rdram.data(), 1, rdram.size(), f);
+        std::fclose(f);
+      }
+    }
     PadInput in = pad_script.at(kernel.stats().vblanks);
-    if (have_window) in = merge(in, display.pad());
+    if (pc_controls) {
+      const game::PlayerView view = game::read_player_view(c);
+      const input::PcControls::Output out =
+          pc_controls->update(display.take_host_input(), view.activity, view.camera_turnable);
+      if (view.camera_turnable) game::turn_camera(c, out.yaw);
+      in = merge(in, merge(out.pad, display.gamepad_pad()));
+      display.set_mouse_captured(view.activity != input::Activity::Menu);
+    } else if (have_window) {
+      in = merge(in, display.pad());
+    }
     iop::pads().update(c, in);
     if (wav || audio_open) {
       // Sound is mixed as guest time passes: 48000 / 59.94 frames per vblank.

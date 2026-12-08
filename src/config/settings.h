@@ -25,6 +25,10 @@ struct Settings {
   bool fullscreen = false;
   // [audio]
   bool audio = true;
+  // [controls]
+  std::string control_scheme = "pc";  // pc (keys per job, mouse look) | ps2 (fixed keys for pad buttons)
+  int mouse_sensitivity = 100;        // percent of the PC version's default speed (10-400)
+  bool invert_mouse_y = false;
   // [fixes]: only fixes the user changed; the rest take their default.
   std::map<std::string, bool, std::less<>> fixes;
   // [mods] order: enabled mods, in load order (later ones win on conflicts).

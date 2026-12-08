@@ -10,6 +10,7 @@
 #include <string>
 
 #include "common/pad_input.h"
+#include "input/pc_controls.h"
 
 namespace ballas::host {
 
@@ -37,6 +38,15 @@ class Display {
 
   // True once per press of function key Fn (1-12) since the last call.
   bool take_function_key(int n);
+
+  // For the PC control scheme (input/pc_controls.h): the keyboard and mouse
+  // since the last call (motion and wheel are consumed), and the first
+  // gamepad alone. Both neutral when the window is not focused.
+  input::HostInput take_host_input();
+  PadInput gamepad_pad() const;
+  // Mouse look: hides the pointer and reports relative motion while the
+  // window has focus.
+  void set_mouse_captured(bool captured);
 
   // Developer overlay: Dear ImGui drawn over the game picture. `draw` makes
   // the ImGui calls for one frame; it runs inside present() on the caller's

@@ -33,6 +33,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
 | High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-4 of 7 done; `--hlr` draws the world natively and merges it into the game's frame, under the player, effects, colour filter and HUD (no lighting yet) |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
+| PC controls: keys per job and context, mouse camera | `src/input/`, `src/game/player_view.*`, `docs/CONTROLS.md` | done; the mouse turns the camera sideways directly, up / down through the right stick |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
@@ -105,23 +106,20 @@ interpreter, which is slow. For full speed, generate the C++ and link it in
 cmake -S . -B build -DBALLAS_GENERATED_DIR=$PWD/build/generated && cmake --build build
 ```
 
-Controls (a connected gamepad also works, with the usual PlayStation layout):
-
-| Keys | Pad |
-| --- | --- |
-| W A S D | left stick |
-| I J K L | right stick (camera) |
-| Arrow keys | d-pad |
-| Space | Cross |
-| Left Shift | Square |
-| F | Triangle |
-| E | Circle |
-| Q / R | L1 / R1 |
-| Z / C | L2 / R2 |
-| Return / Backspace | Start / Select |
+Controls: by default the keyboard and mouse play like the PC version (the
+launcher's Controls tab sets the scheme, mouse sensitivity and Y inversion; a
+connected gamepad also works, with the usual PlayStation layout). Keys follow
+what CJ is doing, read from the game: on foot W A S D move, the mouse turns the
+camera, Space sprints, Left Shift jumps, F / Enter gets in, the left mouse
+button fires, the right one aims and the wheel changes weapon; in a vehicle W
+accelerates, S brakes, Space is the handbrake and Q / E look sideways; Esc
+pauses. The full table, and the older one-key-per-button PS2 scheme, are in
+[docs/CONTROLS.md](docs/CONTROLS.md).
 
 `--pad-script "<first>-<last>:<inputs>,..."` plays scripted input by vblank
 number (for headless runs), e.g. `--pad-script "3000-3005:start,3600-4200:lup+cross"`.
+`--dump-ram <vblank>,... <dir>` writes main memory (32 MB, `ram_<vblank>.bin`)
+at those vblanks, for finding game variables by comparing runs.
 
 **Developer menu.** F1 (or the gamepad's guide button) opens a menu over the
 game; while it is open the game gets no input. Its tabs:

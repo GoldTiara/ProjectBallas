@@ -49,6 +49,10 @@ void Settings::read(const Ini& ini) {
   window_height = ini.get_int("video", "height", window_height);
   fullscreen = ini.get_bool("video", "fullscreen", fullscreen);
   audio = ini.get_bool("audio", "enabled", audio);
+  control_scheme = ini.get_or("controls", "scheme", control_scheme);
+  if (control_scheme != "pc" && control_scheme != "ps2") control_scheme = "pc";
+  mouse_sensitivity = std::clamp(ini.get_int("controls", "mouse_sensitivity", mouse_sensitivity), 10, 400);
+  invert_mouse_y = ini.get_bool("controls", "invert_mouse_y", invert_mouse_y);
   if (const Ini::Section* s = ini.section("fixes"))
     for (const auto& e : s->entries) set_fix(e.key, ini.get_bool("fixes", e.key, fix(e.key)));
   if (auto order = ini.get("mods", "order")) mods = split_list(*order);
@@ -63,6 +67,9 @@ void Settings::write(Ini& ini) const {
   ini.set_int("video", "height", window_height);
   ini.set_bool("video", "fullscreen", fullscreen);
   ini.set_bool("audio", "enabled", audio);
+  ini.set("controls", "scheme", control_scheme);
+  ini.set_int("controls", "mouse_sensitivity", mouse_sensitivity);
+  ini.set_bool("controls", "invert_mouse_y", invert_mouse_y);
   // Every known fix is written, so the file shows what can be changed.
   for (const FixInfo& f : config::fixes()) ini.set_bool("fixes", f.id, fix(f.id));
   for (const auto& [id, on] : fixes)

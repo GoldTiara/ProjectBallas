@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -64,6 +65,11 @@ struct Display::Impl {
   SDL_Window* window = nullptr;
   SDL_Gamepad* gamepad = nullptr;
   PadInput input;
+  // PC control scheme: the gamepad on its own, and keyboard and mouse
+  // gathered between take_host_input() calls.
+  PadInput gamepad_input;
+  input::HostInput host;
+  bool want_mouse_captured = false;
   VkInstance instance = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
@@ -593,6 +599,12 @@ struct Display::Impl {
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
           e.key.scancode <= SDL_SCANCODE_F12)
         function_keys |= 1u << (e.key.scancode - SDL_SCANCODE_F1 + 1);
+      if (e.type == SDL_EVENT_MOUSE_MOTION) {
+        host.mouse_dx += e.motion.xrel;
+        host.mouse_dy += e.motion.yrel;
+      }
+      if (e.type == SDL_EVENT_MOUSE_WHEEL)
+        host.wheel += int(std::lround(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y));
       if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gamepad) {
         gamepad = SDL_OpenGamepad(e.gdevice.which);
         if (gamepad) std::fprintf(stderr, "[input] gamepad: %s\n", SDL_GetGamepadName(gamepad));
@@ -603,7 +615,47 @@ struct Display::Impl {
       }
     }
     read_input();
+    read_gamepad();
+    update_mouse_capture();
     return !closed;
+  }
+
+  // The first gamepad on its own (the PC scheme merges it with its own
+  // keyboard mapping).
+  void read_gamepad() {
+    PadInput& g = gamepad_input;
+    g = PadInput{};
+    if (!gamepad || !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) return;
+    for (const auto& b : kPadButtons)
+      if (SDL_GetGamepadButton(gamepad, b.pad)) g.buttons |= b.button;
+    constexpr Sint16 kTrigger = 8000;
+    if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > kTrigger) g.buttons |= PadInput::kL2;
+    if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > kTrigger) g.buttons |= PadInput::kR2;
+    g.lx = stick(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX));
+    g.ly = stick(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY));
+    g.rx = stick(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTX));
+    g.ry = stick(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY));
+  }
+
+  void update_mouse_capture() {
+    const bool focused = SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS;
+    const bool on = want_mouse_captured && focused && !overlay_open;
+    if (SDL_GetWindowRelativeMouseMode(window) != on) SDL_SetWindowRelativeMouseMode(window, on);
+  }
+
+  input::HostInput take_host_input() {
+    input::HostInput in = host;
+    host = {};
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) || overlay_open) return {};
+    int n = 0;
+    const bool* keys = SDL_GetKeyboardState(&n);
+    for (int k = 0; k < std::min(n, int(in.keys.size())); ++k)
+      if (keys[k]) in.keys.set(size_t(k));
+    const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+    if (mb & SDL_BUTTON_LMASK) in.mouse_buttons |= input::HostInput::kMouseLeft;
+    if (mb & SDL_BUTTON_MMASK) in.mouse_buttons |= input::HostInput::kMouseMiddle;
+    if (mb & SDL_BUTTON_RMASK) in.mouse_buttons |= input::HostInput::kMouseRight;
+    return in;
   }
 
   void read_input() {
@@ -697,6 +749,15 @@ bool Display::take_function_key(int n) {
 }
 
 PadInput Display::pad() const { return impl_->input; }
+
+input::HostInput Display::take_host_input() { return impl_->take_host_input(); }
+
+PadInput Display::gamepad_pad() const { return impl_->gamepad_input; }
+
+void Display::set_mouse_captured(bool captured) {
+  impl_->want_mouse_captured = captured;
+  impl_->update_mouse_capture();
+}
 
 void Display::set_overlay(std::function<void()> draw) { impl_->overlay_draw = std::move(draw); }
 

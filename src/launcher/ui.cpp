@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "config/fixes.h"
+#include "input/pc_controls.h"
 
 namespace ballas::launcher {
 
@@ -391,6 +392,43 @@ struct Ui {
     ImGui::Checkbox("Sound", &s.audio);
   }
 
+  void controls_tab() {
+    config::Settings& s = model.settings();
+    ImGui::SeparatorText("Keyboard and mouse");
+    const char* schemes[] = {"PC (as the PC version)", "PS2 (one key per pad button)"};
+    int sc = s.control_scheme == "ps2" ? 1 : 0;
+    ImGui::SetNextItemWidth(260);
+    if (ImGui::Combo("Control scheme", &sc, schemes, 2)) s.control_scheme = sc == 1 ? "ps2" : "pc";
+    ImGui::BeginDisabled(sc != 0);
+    ImGui::SetNextItemWidth(260);
+    ImGui::SliderInt("Mouse sensitivity", &s.mouse_sensitivity, 10, 400, "%d%%");
+    ImGui::Checkbox("Invert mouse Y", &s.invert_mouse_y);
+    ImGui::EndDisabled();
+    ImGui::TextColored(kDim, "A gamepad always works too, with the PS2 layout.");
+    if (sc != 0) {
+      ImGui::TextWrapped(
+          "PS2 scheme: W A S D left stick, I J K L right stick, arrows d-pad, Space cross, Left Shift square, "
+          "F triangle, E circle, Q L1, R R1, Z L2, C R2, Enter start, Backspace select.");
+      return;
+    }
+    if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+      ImGui::TableSetupColumn("When", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn("Does", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableHeadersRow();
+      for (const input::HelpRow& r : input::help()) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextColored(kDim, "%.*s", int(r.when.size()), r.when.data());
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(r.keys.data(), r.keys.data() + r.keys.size());
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(r.action.data(), r.action.data() + r.action.size());
+      }
+      ImGui::EndTable();
+    }
+  }
+
   // Returns the result once the user has chosen.
   std::optional<Result> frame() {
     poll_dialog();
@@ -425,6 +463,10 @@ struct Ui {
       }
       if (ImGui::BeginTabItem("Video and audio")) {
         video_audio_tab();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem("Controls")) {
+        controls_tab();
         ImGui::EndTabItem();
       }
       ImGui::EndTabBar();

@@ -32,6 +32,7 @@ add_library(ballas_core STATIC
   src/game/frame_trace.cpp
   src/game/game_catalog.cpp
   src/game/patches.cpp
+  src/game/player_view.cpp
   src/game/scm.cpp
   src/game/script_bridge.cpp
   src/hlr/atomic.cpp
@@ -58,6 +59,7 @@ add_library(ballas_core STATIC
   src/iop/audio_driver.cpp
   src/audio/mixer.cpp
   src/iop/pad.cpp
+  src/input/pc_controls.cpp
   src/host/fiber_posix.cpp
   src/config/ini.cpp
   src/config/settings.cpp
@@ -197,6 +199,10 @@ if(BALLAS_TESTS)
   add_executable(ballas_tests tests/test_main.cpp)
   target_link_libraries(ballas_tests PRIVATE ballas_core ballas_gs_vulkan)
   add_test(NAME ballas_tests COMMAND ballas_tests)
+  # The PC control scheme: key mapping and player state (synthetic memory).
+  add_executable(ballas_input_tests tests/test_input.cpp)
+  target_link_libraries(ballas_input_tests PRIVATE ballas_core)
+  add_test(NAME ballas_input_tests COMMAND ballas_input_tests)
   # The developer menu's command layer and disc parsers (no game data).
   add_executable(ballas_dev_tests tests/test_dev_tools.cpp)
   target_link_libraries(ballas_dev_tests PRIVATE ballas_core)
