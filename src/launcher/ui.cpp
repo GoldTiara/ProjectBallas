@@ -380,6 +380,10 @@ struct Ui {
     ImGui::TextColored(kDim, "draws at twice the resolution and averages it down (slower)");
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(200);
+    ImGui::SliderInt("Draw distance", &s.draw_distance, 100, 300, "%d%%");
+    ImGui::SameLine();
+    ImGui::TextColored(kDim, "of the game's own; farther costs the GS more unless --hlr draws the world");
+    ImGui::SetNextItemWidth(200);
     ImGui::InputInt("Window width", &s.window_width, 64, 256);
     ImGui::SetNextItemWidth(200);
     ImGui::InputInt("Window height", &s.window_height, 48, 192);

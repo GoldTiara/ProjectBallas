@@ -45,6 +45,7 @@ void Settings::read(const Ini& ini) {
   renderer = ini.get_or("video", "renderer", renderer);
   scale = std::clamp(ini.get_int("video", "scale", scale), 1, 4);
   anti_aliasing = ini.get_bool("video", "anti_aliasing", anti_aliasing);
+  draw_distance = std::clamp(ini.get_int("video", "draw_distance", draw_distance), 100, 300);
   window_width = ini.get_int("video", "width", window_width);
   window_height = ini.get_int("video", "height", window_height);
   fullscreen = ini.get_bool("video", "fullscreen", fullscreen);
@@ -63,6 +64,7 @@ void Settings::write(Ini& ini) const {
   ini.set("video", "renderer", renderer);
   ini.set_int("video", "scale", scale);
   ini.set_bool("video", "anti_aliasing", anti_aliasing);
+  ini.set_int("video", "draw_distance", draw_distance);
   ini.set_int("video", "width", window_width);
   ini.set_int("video", "height", window_height);
   ini.set_bool("video", "fullscreen", fullscreen);

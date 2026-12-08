@@ -21,6 +21,7 @@ struct Settings {
   std::string renderer = "vulkan";  // vulkan | software
   int scale = 1;                    // resolution as a multiple of the PS2's (1-4, Vulkan only)
   bool anti_aliasing = false;       // draw at twice the resolution and average down (Vulkan only)
+  int draw_distance = 100;          // percent of the game's own (100-300)
   int window_width = 1280, window_height = 960;
   bool fullscreen = false;
   // [audio]

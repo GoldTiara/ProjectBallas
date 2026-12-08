@@ -406,6 +406,19 @@ both from its time cycle every frame: (191, 145, 103) with the fog from 40
 units at dawn, (5, 5, 16) from about 100 units at night; the far plane
 stays near 450.
 
+The frame code (`0x2467B0` on) sets the scene camera's far plane each
+frame with `RwCameraSetFarClipPlane` (`0x33DD98`) from the time cycle's
+current far distance (float at `0x707390`), then its fog plane (+0x88)
+from the time cycle's fog distance (`0x707394`), capped at a tenth of an
+integer far distance at gp - 0x2B70 when the flag at gp + 0x1670 is set.
+What is drawn and streamed is found by scanning the view frustum over the
+world's grid of sectors (`0x5941C0` area, one callback per cell, `0x272C00`
+for the 30 x 30 grid of 200-unit cells at `0x727300`): the frustum is
+rasterised cell by cell, so a far plane far beyond the map makes the scan
+visit millions of cells. The loading screens' camera has such a plane;
+doubling it froze the game in a fade with a million callback calls a
+frame.
+
 `ballas-hlr-export` writes this camera next to the scene, and
 `tools/frame-trace/render_blender.py` renders the scene through it in Blender.
 The result lines up with the frame the PS2 renderer drew at the same vblank:

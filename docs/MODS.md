@@ -20,6 +20,7 @@ iso = /home/me/games/gta-sa.iso   # used when no ISO is given on the command lin
 renderer = vulkan                 # vulkan | software
 scale = 1                         # resolution as a multiple of the PS2's: 1-4 (vulkan only)
 anti_aliasing = false             # draw at twice the resolution and average down (vulkan only)
+draw_distance = 100               # how far the camera sees, in percent of the game's own: 100-300
 width = 1280                      # window size
 height = 960
 fullscreen = false                # not applied yet

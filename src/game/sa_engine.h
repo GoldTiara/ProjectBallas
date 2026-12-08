@@ -57,6 +57,10 @@ constexpr uint32_t kBatch = 0x00836CF0;
 constexpr uint32_t kWidescreenFlag = 0x007004EF;
 constexpr uint32_t kNarrowAspectFlag = 0x006FF0CD;
 constexpr uint32_t kAspectRatioGp = 0x00FC;
+// The time cycle's current values for the scene camera, recomputed every
+// frame: the far plane and the distance where the fog starts (floats).
+constexpr uint32_t kTimeCycleFarClip = 0x00707390;
+constexpr uint32_t kTimeCycleFogStart = 0x00707394;
 }  // namespace var
 
 // Functions.
@@ -85,6 +89,7 @@ constexpr uint32_t kSceneEnd = 0x00246ED0;             // called right after kRe
 constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the game's primitive batch, empties it
 // Camera.
 constexpr uint32_t kRwCameraSetViewWindow = 0x0033DB50;  // (camera, RwV2d*)
+constexpr uint32_t kRwCameraSetFarClipPlane = 0x0033DD98;  // (camera, f12 distance)
 constexpr uint32_t kCameraSize = 0x00111F50;  // (camera, rect, f12 tan of half the x view, f13 aspect)
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)

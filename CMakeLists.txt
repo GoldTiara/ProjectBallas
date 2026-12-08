@@ -29,6 +29,7 @@ add_library(ballas_core STATIC
   src/r5900/disasm.cpp
   src/game/disc.cpp
   src/game/dev_tools.cpp
+  src/game/draw_distance.cpp
   src/game/frame_trace.cpp
   src/game/game_catalog.cpp
   src/game/patches.cpp
