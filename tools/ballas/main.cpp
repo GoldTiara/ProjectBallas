@@ -347,7 +347,12 @@ int main(int argc, char** argv) {
   // come out right on top. F2 switches back to the game's own world.
   // --hlr-view instead shows the high-level renderer's own image (a debug
   // view: world only); F2 switches between it and the PS2 renderer's.
-  if (settings.high_level_renderer) hlr_on = true;  // the launcher's switch, same as --hlr
+  // The launcher's switch ([video] high_level_renderer) or --hlr decides
+  // whether it starts drawing the world. A window on the Vulkan GS always
+  // sets it up, so F2 and the developer menu can switch it live; until then
+  // it only watches (nothing is skipped or drawn).
+  const bool hlr_start = hlr_on || settings.high_level_renderer;
+  if (hlr_start || (!headless && settings.renderer == "vulkan")) hlr_on = true;
   const bool hlr_merge = hlr_on && !hlr_view;
   // One Vulkan device for the GS backend and the high-level renderer, so the
   // merged world never leaves the GPU.
@@ -358,7 +363,7 @@ int main(int argc, char** argv) {
     vk_device = gpu::VulkanDevice::create(&verr);
     if (!vk_device) std::fprintf(stderr, "[ballas] no Vulkan device (%s)\n", verr.c_str());
   }
-  bool hlr_replace = hlr_merge;
+  bool hlr_replace = hlr_merge && hlr_start;
   const hlr::Guest guest(c.rdram, kRdramSize);
   // Widescreen (fix widescreen): the game's 16:9 mode, shown at the shape it draws for.
   game::Widescreen widescreen(c);

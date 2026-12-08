@@ -140,8 +140,9 @@ game; while it is open the game gets no input. Its tabs:
   albedo, texture, lighting, day and night prelight, normals, matcap, UV,
   depth, fog, reflection (environment map), mip level, a colour per draw,
   the pipeline a draw belongs to, and alpha. They need the high-level
-  renderer drawing the world (`--hlr`, or "High-level renderer" in the
-  launcher's video tab; F2 switches it); the HUD and the colour filter
+  renderer drawing the world: F2 switches it at any time in the window, and
+  "High-level renderer" in the launcher's video tab (or `--hlr`) starts the
+  game with it on; the HUD and the colour filter
   stay on top. `--hlr-debug <view>` and `--hlr-wireframe` set them from the
   command line (`--hlr-debug matcap`; an unknown name lists the others).
 - Console: the commands behind every button (`help` lists them), e.g.
