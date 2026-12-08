@@ -59,6 +59,7 @@ constexpr uint32_t kNarrowAspectFlag = 0x006FF0CD;
 constexpr uint32_t kAspectRatioGp = 0x00FC;
 // The time cycle's current values for the scene camera, recomputed every
 // frame: the far plane and the distance where the fog starts (floats).
+constexpr uint32_t kTxdPoolGp = 0x0F64;  // CTxdStore::ms_pTxdPool (CPool<TxdDef>*)
 constexpr uint32_t kTimeCycleFarClip = 0x00707390;
 constexpr uint32_t kTimeCycleFogStart = 0x00707394;
 }  // namespace var
@@ -196,6 +197,16 @@ constexpr uint32_t kMatFXType = 0x20;
 constexpr uint32_t kEnvMapScaleX = 0x00;
 constexpr uint32_t kEnvMapScaleY = 0x01;
 constexpr uint32_t kEnvMapShininess = 0x04;
+// CTxdStore's pool (var::kTxdPoolGp): objects, flags (0x80: free), size;
+// each entry is a dictionary, its reference count and parent, and the key
+// of its name (CKeyGen, ENGINE_MAP.md "Textures").
+constexpr uint32_t kPoolObjects = 0x00;
+constexpr uint32_t kPoolFlags = 0x04;
+constexpr uint32_t kPoolSize = 0x08;
+constexpr uint8_t kPoolFree = 0x80;
+constexpr uint32_t kTxdDefSize = 12;
+constexpr uint32_t kTxdDefDictionary = 0x00;
+constexpr uint32_t kTxdDefKey = 0x08;
 // The game's primitive batch (var::kBatch): a count, elements from +0x10
 // (at most 256, their size depending on the type) and the type.
 constexpr uint32_t kBatchCount = 0x00;
@@ -215,6 +226,7 @@ constexpr uint32_t kIm3DVertexU = 0x1C;
 constexpr uint32_t kIm3DVertexV = 0x20;
 // RwTexture.
 constexpr uint32_t kTextureRaster = 0x00;
+constexpr uint32_t kTextureDictionary = 0x04;       // RwTexDictionary* it was loaded into
 constexpr uint32_t kTextureName = 0x10;            // char[32]
 constexpr uint32_t kTextureMask = 0x30;            // char[32]
 constexpr uint32_t kTextureFilterAddressing = 0x50;

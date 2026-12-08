@@ -15,6 +15,7 @@
 #include <optional>
 #include <vector>
 
+#include "assets/pc_textures.h"
 #include "config/fixes.h"
 #include "input/pc_controls.h"
 
@@ -198,6 +199,7 @@ struct Ui {
   Model& model;
   SDL_Window* window;
   DialogResult dialog;
+  DialogResult pc_dialog;  // the PC game folder
   char iso_buf[4096] = {};
   std::string status;  // last action, shown in the bottom bar
   bool status_bad = false;
@@ -213,6 +215,16 @@ struct Ui {
       sync_iso_buf();
       dialog.path.reset();
     }
+    std::lock_guard pc_lock(pc_dialog.mutex);
+    if (pc_dialog.path) {
+      model.settings().pc_game_dir = *pc_dialog.path;
+      pc_dialog.path.reset();
+    }
+  }
+
+  void browse_pc_game() {
+    const std::string& start = model.settings().pc_game_dir;
+    SDL_ShowOpenFolderDialog(on_file_chosen, &pc_dialog, window, start.empty() ? nullptr : start.c_str(), false);
   }
 
   void browse() {
@@ -386,6 +398,22 @@ struct Ui {
     ImGui::Checkbox("High-level renderer (experimental)", &s.high_level_renderer);
     ImGui::SameLine();
     ImGui::TextColored(kDim, "draws the world natively, as --hlr; needed for the debug views in the F1 menu");
+    ImGui::BeginDisabled(!s.high_level_renderer);
+    // Off by default; turning it on asks for the user's PC copy of the game.
+    if (ImGui::Checkbox("PC textures", &s.pc_textures) && s.pc_textures && !assets::is_pc_game_dir(s.pc_game_dir))
+      browse_pc_game();
+    ImGui::SameLine();
+    ImGui::TextColored(kDim, "the PC release's textures, read from your own copy (needs the high-level renderer)");
+    if (s.pc_textures) {
+      ImGui::Indent();
+      ImGui::TextUnformatted(s.pc_game_dir.empty() ? "No folder chosen" : s.pc_game_dir.c_str());
+      ImGui::SameLine();
+      if (ImGui::Button("Choose folder...")) browse_pc_game();
+      if (!s.pc_game_dir.empty() && !assets::is_pc_game_dir(s.pc_game_dir))
+        ImGui::TextColored(kBad, "This folder has no models/gta3.img: choose the folder of GTA San Andreas for PC.");
+      ImGui::Unindent();
+    }
+    ImGui::EndDisabled();
     ImGui::SetNextItemWidth(200);
     ImGui::InputInt("Window width", &s.window_width, 64, 256);
     ImGui::SetNextItemWidth(200);

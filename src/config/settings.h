@@ -23,6 +23,8 @@ struct Settings {
   bool anti_aliasing = false;       // draw at twice the resolution and average down (Vulkan only)
   int draw_distance = 100;          // percent of the game's own (100-300)
   bool high_level_renderer = false; // draw the world natively (--hlr; experimental)
+  bool pc_textures = false;         // the PC release's textures, with the high-level renderer
+  std::string pc_game_dir;          // the user's PC copy of the game (the folder holding models/)
   int window_width = 1280, window_height = 960;
   bool fullscreen = false;
   // [audio]

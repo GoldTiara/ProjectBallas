@@ -24,6 +24,9 @@
 #include "iso/iso9660.h"
 #include "r5900/disasm.h"
 #include "r5900/semantics.h"
+#include "assets/img_archive.h"
+#include "assets/pc_textures.h"
+#include "assets/rw_txd.h"
 #include "runtime/dispatch.h"
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
@@ -1695,6 +1698,9 @@ static void test_settings() {
   s.draw_distance = 180;
   CHECK(!s.high_level_renderer);  // default: the GS draws the world
   s.high_level_renderer = true;
+  CHECK(!s.pc_textures && s.pc_game_dir.empty());  // default: the PS2's textures
+  s.pc_textures = true;
+  s.pc_game_dir = "/games/GTA San Andreas";
   s.write(ini);
   Ini back;
   CHECK(back.parse(ini.str(), &err));
@@ -1702,6 +1708,7 @@ static void test_settings() {
   t.read(back);
   CHECK(t.iso_path == s.iso_path && t.fix(fix_id::kRemoveRadiosityHalo) && t.fix(fix_id::kSkipMovies));
   CHECK(t.mods == s.mods && t.draw_distance == 180 && t.high_level_renderer);
+  CHECK(t.pc_textures && t.pc_game_dir == "/games/GTA San Andreas");
   CHECK(back.get_or("video", "mystery", "") == "keep");  // unknown keys survive
   for (const FixInfo& f : fixes()) CHECK(find_fix(f.id) == &f);
 
@@ -1842,6 +1849,82 @@ static void test_entry_hook_chain() {
   rt::register_modules(nullptr, 0);
 }
 
+// The PC release's archives and texture dictionaries, built by hand.
+static void test_pc_assets() {
+  using namespace ballas::assets;
+  CHECK(name_key("vehicle") == 0xDB3AE563u);  // the key the PS2 game keeps for vehicle.txd
+  CHECK(name_key("VEHICLE") == name_key("vehicle"));
+
+  std::vector<uint8_t> img(8 + 2 * 32, 0);
+  std::memcpy(img.data(), "VER2", 4);
+  img[4] = 2;
+  auto put32 = [](std::vector<uint8_t>& v, size_t at, uint32_t x) {
+    for (int k = 0; k < 4; ++k) v[at + k] = uint8_t(x >> (8 * k));
+  };
+  put32(img, 8, 1), img[12] = 3, std::memcpy(img.data() + 16, "a.txd", 5);
+  put32(img, 40, 4), img[46] = 2, std::memcpy(img.data() + 48, "b.dff", 5);
+  std::vector<ImgArchive::Entry> entries;
+  CHECK(ImgArchive::parse_directory(img, entries) && entries.size() == 2);
+  CHECK(entries[0].offset == 1 && entries[0].size == 3 && entries[0].name == "a.txd");
+  CHECK(entries[1].size == 2 && entries[1].name == "b.dff");
+
+  // A dictionary with a 4x4 DXT1 texture (D3D9) and a 2x1 8888 one (D3D8).
+  std::vector<uint8_t> txd;
+  auto u32 = [&](uint32_t x) { for (int k = 0; k < 4; ++k) txd.push_back(uint8_t(x >> (8 * k))); };
+  auto chunk = [&](uint32_t type, size_t size) { u32(type), u32(uint32_t(size)), u32(0x1803FFFF); };
+  auto native = [&](uint32_t platform, const char* name, uint32_t format, uint32_t field, uint16_t w, uint16_t h,
+                    uint8_t flags, const std::vector<uint8_t>& pixels) {
+    const size_t body = 88 + 4 + pixels.size();
+    chunk(0x15, 12 + body + 12);
+    chunk(0x01, body);
+    u32(platform), u32(0x1102);
+    char n[32] = {}, m[32] = {};
+    std::strncpy(n, name, 31);
+    txd.insert(txd.end(), n, n + 32), txd.insert(txd.end(), m, m + 32);
+    u32(format), u32(field);
+    txd.push_back(uint8_t(w)), txd.push_back(uint8_t(w >> 8)), txd.push_back(uint8_t(h)), txd.push_back(uint8_t(h >> 8));
+    txd.push_back(32), txd.push_back(1), txd.push_back(4), txd.push_back(flags);
+    u32(uint32_t(pixels.size()));
+    txd.insert(txd.end(), pixels.begin(), pixels.end());
+    chunk(0x03, 0);
+  };
+  // DXT1: colour 0 pure red, colour 1 pure blue, indices 0, 1, 2, 3 on the first row, 0 elsewhere.
+  const std::vector<uint8_t> dxt = {0x00, 0xF8, 0x1F, 0x00, 0xE4, 0x00, 0x00, 0x00};
+  const std::vector<uint8_t> bgra = {0x10, 0x20, 0x30, 0x40, 0x01, 0x02, 0x03, 0xFF};
+  std::vector<uint8_t> body;
+  txd.clear();
+  chunk(0x01, 4), u32(0x00060002);
+  native(9, "Red_Blue", 0x0200, 0x31545844, 4, 4, 0x08, dxt);
+  native(8, "plain", 0x0500, 1, 2, 1, 0, bgra);
+  body.swap(txd);
+  chunk(0x16, body.size());
+  txd.insert(txd.end(), body.begin(), body.end());
+
+  std::vector<NativeTexture> textures;
+  std::string err;
+  CHECK(parse_txd(txd, textures, err));
+  CHECK(textures.size() == 2);
+  if (textures.size() == 2) {
+    CHECK(textures[0].name == "Red_Blue" && textures[0].compression == 1 && textures[0].width == 4);
+    CHECK(textures[1].name == "plain" && textures[1].alpha && textures[1].compression == 0);
+    RgbaImage a, b;
+    CHECK(decode_texture(textures[0], a, err) && a.rgba.size() == 16);
+    if (a.rgba.size() == 16) {
+      CHECK(a.rgba[0] == 0xFF0000FFu);  // red
+      CHECK(a.rgba[1] == 0xFFFF0000u);  // blue
+      CHECK(a.rgba[2] == 0xFF550000u + 0xAAu);  // two thirds red
+      CHECK(a.rgba[4] == 0xFF0000FFu);
+    }
+    CHECK(decode_texture(textures[1], b, err) && b.rgba.size() == 2);
+    if (b.rgba.size() == 2) {
+      CHECK(b.rgba[0] == 0x40102030u);  // B, G, R, A stored: R 0x30, G 0x20, B 0x10, A 0x40
+      CHECK(b.rgba[1] == 0xFF010203u);
+    }
+  }
+  std::vector<uint8_t> cut(txd.begin(), txd.end() - 20);
+  CHECK(!parse_txd(cut, textures, err));
+}
+
 int main() {
   test_sha1();
   test_disasm();
@@ -1868,6 +1951,7 @@ int main() {
   test_semantics_fpu();
   test_interpreter();
   test_entry_hook_chain();
+  test_pc_assets();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);
   return g_fail ? 1 : 0;
 }

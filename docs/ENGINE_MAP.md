@@ -168,6 +168,17 @@ the raster, and are stale or zero when the game has not drawn with it (as
 when the high-level renderer draws the world instead). In the reference capture, 566 rasters are
 4-bit, 62 8-bit, 11 16-bit and 2 32-bit; all decode.
 
+An `RwTexture` keeps its raster at +0, the dictionary it was loaded into at
++4 and its name at +0x10. The game's texture store, `CTxdStore`, keeps its
+dictionaries in a `CPool` whose pointer is at gp+0xF64 (`0x66C7D4`): the
+pool holds the objects (+0), one flag byte per slot (+4, 0x80 when the slot
+is free) and the slot count (+8, 3610). Each slot is 12 bytes: the
+`RwTexDictionary`, a 16-bit reference count, the 16-bit index of the parent
+dictionary (-1 for none) and the key of the dictionary's name. The key is
+`CKeyGen`'s: the CRC-32 of the upper-case name without its final inversion
+(`vehicle.txd` is `0xDB3AE563`). From a texture's dictionary, the store gives
+its name's key, which also names the PC release's `.txd` files.
+
 ## Vehicle paint
 
 Vehicle materials carry marker colours (RGB 3CFF00 primary, FF00AF

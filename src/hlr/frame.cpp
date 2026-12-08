@@ -427,11 +427,28 @@ const GeometryEntry& SceneCache::geometry(const Guest& g, uint32_t addr, uint32_
     for (const GeometryMesh& m : e.meshes) {
       const uint32_t tex = g.u32(m.material + off::kMaterialTexture);
       e.rasters.push_back(tex ? g.u32(tex + off::kTextureRaster) : 0);
+      if (tex && e.rasters.back()) raster_textures_[e.rasters.back()] = tex;
       e.colours.push_back(g.u32(m.material + off::kMaterialColour));
     }
   }
   e.last_used = frame;
   return e;
+}
+
+uint32_t texture_dictionary_key(const Guest& g, uint32_t texture) {
+  if (!g.valid(texture, off::kTextureDictionary + 4)) return 0;
+  const uint32_t dict = g.u32(texture + off::kTextureDictionary);
+  const uint32_t pool = g.u32(sa::var::kGp + sa::var::kTxdPoolGp);
+  if (!dict || !g.valid(pool, off::kPoolSize + 4)) return 0;
+  const uint32_t objects = g.u32(pool + off::kPoolObjects), flags = g.u32(pool + off::kPoolFlags);
+  const uint32_t size = std::min<uint32_t>(g.u32(pool + off::kPoolSize), 1u << 16);
+  if (!g.valid(objects, size * off::kTxdDefSize) || !g.valid(flags, size)) return 0;
+  for (uint32_t i = 0; i < size; ++i) {
+    const uint32_t def = objects + i * off::kTxdDefSize;
+    if (!(g.u8(flags + i) & off::kPoolFree) && g.u32(def + off::kTxdDefDictionary) == dict)
+      return g.u32(def + off::kTxdDefKey);
+  }
+  return 0;
 }
 
 const TextureEntry& SceneCache::texture(const Guest& g, uint32_t raster, uint64_t frame) {
@@ -441,7 +458,18 @@ const TextureEntry& SceneCache::texture(const Guest& g, uint32_t raster, uint64_
     e = TextureEntry();
     e.id = next_id_++;
     e.fingerprint = fp;
-    e.ok = decoder_.decode(g, raster, e.image, e.error);
+    const auto tex = raster_textures_.find(raster);
+    if (source_ && tex != raster_textures_.end() && g.valid(tex->second, off::kTextureName + 32) &&
+        g.u32(tex->second + off::kTextureRaster) == raster) {
+      const uint32_t key = texture_dictionary_key(g, tex->second);
+      char name[33] = {};
+      for (uint32_t k = 0; k < 32; ++k) name[k] = char(g.u8(tex->second + off::kTextureName + k));
+      if (key && source_->find(key, name, e.image)) {
+        e.ok = true;
+        e.replaced = true;
+      }
+    }
+    if (!e.ok) e.ok = decoder_.decode(g, raster, e.image, e.error);
   }
   e.last_used = frame;
   return e;

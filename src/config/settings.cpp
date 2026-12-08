@@ -47,6 +47,8 @@ void Settings::read(const Ini& ini) {
   anti_aliasing = ini.get_bool("video", "anti_aliasing", anti_aliasing);
   draw_distance = std::clamp(ini.get_int("video", "draw_distance", draw_distance), 100, 300);
   high_level_renderer = ini.get_bool("video", "high_level_renderer", high_level_renderer);
+  pc_textures = ini.get_bool("video", "pc_textures", pc_textures);
+  pc_game_dir = ini.get_or("video", "pc_game_dir", pc_game_dir);
   window_width = ini.get_int("video", "width", window_width);
   window_height = ini.get_int("video", "height", window_height);
   fullscreen = ini.get_bool("video", "fullscreen", fullscreen);
@@ -67,6 +69,8 @@ void Settings::write(Ini& ini) const {
   ini.set_bool("video", "anti_aliasing", anti_aliasing);
   ini.set_int("video", "draw_distance", draw_distance);
   ini.set_bool("video", "high_level_renderer", high_level_renderer);
+  ini.set_bool("video", "pc_textures", pc_textures);
+  ini.set("video", "pc_game_dir", pc_game_dir);
   ini.set_int("video", "width", window_width);
   ini.set_int("video", "height", window_height);
   ini.set_bool("video", "fullscreen", fullscreen);

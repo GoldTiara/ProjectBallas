@@ -40,6 +40,7 @@
 #include "game/script_bridge.h"
 #include "gpu/vulkan_device.h"
 #include "hlr/frame.h"
+#include "hlr/pc_textures.h"
 #include "hlr/vulkan/hlr_vulkan.h"
 #include "game/patches.h"
 #include "game/widescreen.h"
@@ -94,7 +95,7 @@ void dump_state(int) {
 constexpr const char* kUsage =
     "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
-    "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--draw-distance 100-300] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--draw-distance 100-300] [--pc-textures <dir>] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
     "              [--trace-frame <vblank>[+<count>] <dir>] [--dump-ram <vblank>,... <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
@@ -144,6 +145,7 @@ int main(int argc, char** argv) {
   std::string renderer_override;
   int scale_override = 0;
   int draw_distance_override = 0;  // --draw-distance: percent of the game's own
+  std::string pc_textures_override;  // --pc-textures: the PC game folder
   int aa_override = -1;
 
   std::string iso;
@@ -185,6 +187,7 @@ int main(int argc, char** argv) {
     else if (a == "--gs" && i + 1 < argc) renderer_override = argv[++i];
     else if (a == "--scale" && i + 1 < argc) scale_override = std::clamp(std::atoi(argv[++i]), 1, 4);
     else if (a == "--draw-distance" && i + 1 < argc) draw_distance_override = std::clamp(std::atoi(argv[++i]), 100, 300);
+    else if (a == "--pc-textures" && i + 1 < argc) pc_textures_override = argv[++i];
     else if (a == "--aa") aa_override = 1;
     else if (a == "--no-aa") aa_override = 0;
     else if (a == "--no-launcher") no_launcher = true;
@@ -247,6 +250,7 @@ int main(int argc, char** argv) {
     if (scale_override) settings.scale = scale_override;
     if (draw_distance_override) settings.draw_distance = draw_distance_override;
     if (aa_override >= 0) settings.anti_aliasing = aa_override != 0;
+    if (!pc_textures_override.empty()) settings.pc_textures = true, settings.pc_game_dir = pc_textures_override;
   };
   if (iso.empty() && !headless && !no_launcher && !want_list_fixes && !want_list_mods) {
     launcher::Model model;
@@ -373,6 +377,9 @@ int main(int argc, char** argv) {
   draw_distance.set_scale(float(settings.draw_distance) / 100.0f);
   std::unique_ptr<hlr::FrameCollector> hlr_frames;
   std::unique_ptr<hlr::VulkanRenderer> hlr_renderer;
+  // PC textures ([video] pc_textures and pc_game_dir, --pc-textures): the
+  // user's PC copy of the game, read in place by the high-level renderer.
+  std::unique_ptr<hlr::PcTextureSource> pc_textures;
   hlr::SceneCache hlr_cache;
   std::vector<uint32_t> hlr_image, hlr_depth;
   if (hlr_on) {
@@ -408,6 +415,18 @@ int main(int argc, char** argv) {
     if (hlr_renderer) {
       hlr_frames = std::make_unique<hlr::FrameCollector>(guest);
       hlr_frames->set_replace(hlr_replace);
+      if (settings.pc_textures && !settings.pc_game_dir.empty()) {
+        pc_textures = std::make_unique<hlr::PcTextureSource>();
+        std::string perr;
+        if (pc_textures->open(settings.pc_game_dir, perr)) {
+          std::fprintf(stderr, "[hlr] PC textures: %zu dictionaries in %s\n", pc_textures->dictionaries(),
+                       settings.pc_game_dir.c_str());
+          hlr_cache.set_texture_source(pc_textures.get());
+        } else {
+          std::fprintf(stderr, "[hlr] no PC textures: %s\n", perr.c_str());
+          pc_textures.reset();
+        }
+      }
     } else {
       std::fprintf(stderr, "[ballas] no high-level renderer (%s)\n", herr.c_str());
     }

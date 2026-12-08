@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -210,11 +211,28 @@ struct TextureEntry {
   bool ok = false;
   std::string error;
   Image image;
+  bool replaced = false;  // the image came from the texture source
   uint64_t last_used = 0;
 };
 
+// Replacement textures (the PC release's, say), by the key of the name of
+// the dictionary the game loaded a texture from and the texture's own name.
+class TextureSource {
+ public:
+  virtual ~TextureSource() = default;
+  virtual bool find(uint32_t txd_key, std::string_view name, Image& out) = 0;
+};
+
+// The key of the dictionary a texture was loaded into, from the game's
+// texture store (0 when it is not there).
+uint32_t texture_dictionary_key(const Guest& g, uint32_t texture);
+
 class SceneCache {
  public:
+  // Textures are taken from `source` when it has them (nullptr: never).
+  // Rasters already decoded keep their image until they change.
+  void set_texture_source(TextureSource* source) { source_ = source; }
+
   // The geometry at `addr`, decoded with the pipeline's position scale;
   // re-decoded when its fingerprint changed. `frame` marks it as used.
   const GeometryEntry& geometry(const Guest& g, uint32_t addr, uint32_t pipeline, uint64_t frame);
@@ -229,6 +247,8 @@ class SceneCache {
  private:
   std::unordered_map<uint32_t, GeometryEntry> geometries_;
   std::unordered_map<uint32_t, TextureEntry> textures_;
+  std::unordered_map<uint32_t, uint32_t> raster_textures_;  // raster -> the RwTexture a geometry used it through
+  TextureSource* source_ = nullptr;
   TextureDecoder decoder_;
   uint64_t next_id_ = 1;
 };

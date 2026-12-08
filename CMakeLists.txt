@@ -37,6 +37,9 @@ add_library(ballas_core STATIC
   src/game/scm.cpp
   src/game/script_bridge.cpp
   src/game/widescreen.cpp
+  src/assets/img_archive.cpp
+  src/assets/rw_txd.cpp
+  src/assets/pc_textures.cpp
   src/hlr/atomic.cpp
   src/hlr/camera.cpp
   src/hlr/frame.cpp
