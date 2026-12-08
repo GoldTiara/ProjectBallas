@@ -53,7 +53,7 @@ each did in the reference capture:
 | `0x2EC370` | 1 (`0xC79DE8`) | sky or background, through `0x3C5000` |
 | `0x26F9B0` | 10 | first entity list (`0x26FFE0` per entity) |
 | `0x26FB60` | 118 | main entity list (`0x270050` per entity): most of the world |
-| `0x182850` | 3 | through `0x3C5000`/`0x3C58F0`; not identified |
+| `0x182850` | 3 | water (see "Water and plants"), through `0x3C58F0` |
 | `0x26FAA0` | 41 | entities drawn late (alpha, fading) through `0x2927A0` |
 | `0x117700`, `0x116180` | 3 | effects through `0x3C4DF0` and `0x3C5000` (probable shadows or particles) |
 | `0x2EF180` | 2 (Im2D, Im3D) | screen-space pass (probable post effects) |
@@ -401,11 +401,45 @@ The result lines up with the frame the PS2 renderer drew at the same vblank:
 the same walls, trees, bike and player, without the game's lighting and
 colour filter.
 
+## Water and plants
+
+A capture at Santa Maria Beach (the pier, noon) shows the water in
+`0x182850`: it walks the water blocks near the camera (`0x186740`, 26
+calls), subdivides each quad recursively by distance (`0x185890`) and
+emits the pieces through `0x185DD0`, which adds them with `0x3C5360` to a
+second primitive batch at `0x83D510` (count at +0x00, elements of 96
+bytes from +0x10, at most 24, element type at +0x910; `0x3C5AC0` changes
+the type and `0x3C59C0` reserves an element). An element holds four
+corner positions (two floats each, from +0x00), an RGBA8 colour at +0x20
+and two UV pairs at +0x30 and +0x38; the height and the waves are left to
+the vertex program. `0x3C58F0` flushes the batch through `0x3C6860`,
+which runs pipeline `0xC7A0C0` (object setup `0x3C6640`, mesh `0x3C6060`).
+The far sea plane is drawn the same way at the end of `0x182850`
+(`0x189080`).
+
+`0x489870`, called from `0x246C00` just before `0x2EF180`, is the plant
+manager (grass and small plants on the ground near the player): it adds
+84-byte triangle records (three corners, the model and plant count, scale,
+texture, RGBA8 colour, intensity and its variation, a seed, the scale
+variation and the wind bend) to a batch at `0x847600` with `0x48CC80`, and
+`0x48CE10` flushes it through `0x48CA90`, which runs a custom pipeline
+(gp + 0x1358) that places the plants on the vertex unit. `0x4895A0`
+updates it each frame from `0x243728`, with the camera position stored at
+`0x847590`.
+
+Both stay with the GS for now: the GS draws them after the merge, depth
+tested against the world the high-level renderer wrote, at the output
+resolution, and with `--hlr-ab` at the pier the sea matches between the
+two renderers. Porting them means decoding their vertex programs.
+
 ## Not yet mapped
 
 - Which of the unnamed entity-list and effect functions is which (roads,
-  water, shadows, particles, HUD). The next captures should cover a frame
-  with water, peds close up, night lighting and the HUD on screen.
+  particles, HUD). The next captures should cover peds close up and the
+  HUD on screen.
+- The water's vertex program (pipeline `0xC7A0C0`): how it turns the
+  96-byte quads into waves, and where the water's colour and texture
+  scroll come from.
 - Where the light colours come from (the time cycle and each entity's
   brightness), the extra point lights, and the vehicle environment map.
   The building pipeline's colour constants are mapped (see "Building
