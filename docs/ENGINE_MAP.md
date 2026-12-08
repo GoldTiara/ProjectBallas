@@ -74,6 +74,15 @@ a part of the frame drew, the packet write pointer at the function's start
 is followed through the scratchpad copy to its main-memory address, and GS
 memory is read when the VIF1 DMA reaches the first tag at or past it.
 
+In main memory the game keeps two packets (`0xAE7F00` and `0xBA5B00` in the
+opening) and alternates between them, so the same point comes back every
+other frame. When the game runs slower than the PS2 would, it can build two
+frames into the same packet before the GS gets to it (only the newer one is
+sent), and the GS can read the packet at the point while the CPU is building
+the next frame into the other one. A frame's point is only taken once the
+frame function has returned (`0x246ED0`), and then the newest frame with a
+point there.
+
 Snapshots of the 3D frame buffer (FBP 0x8C0, CT32; Z at 0x1A40, Z24) taken
 that way, with the world's atomics skipped, show the order:
 

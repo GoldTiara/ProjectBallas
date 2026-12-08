@@ -995,6 +995,24 @@ void test_collector() {
   const hlr::Frame* reached = fc.vif1_tag(0x310050);
   CHECK(reached && reached->number == 2 && reached->items.size() == 3 && !reached->items[1].drawn && reached->items[2].drawn);
   CHECK(fc.vif1_tag(0x310050) == nullptr);  // once
+  // The game keeps two packets. A frame still being built has not been
+  // sent, even when the GS reads the packet at its point (the frame before
+  // in the same memory); once its scene ends it can be. Two frames built
+  // into the same packet before it is sent: the packet holds the newer.
+  fc.world_marker(0x320000);  // frame 3
+  CHECK(fc.vif1_tag(0x320000) == nullptr);
+  fc.scene_end();
+  const hlr::Frame* sent = fc.vif1_tag(0x320000);
+  CHECK(sent && sent->number == 3);
+  fc.begin_frame();
+  fc.world_marker(0x330000);  // frame 4
+  fc.scene_end();
+  fc.begin_frame();
+  fc.world_marker(0x330000);  // frame 5, same packet
+  fc.scene_end();
+  sent = fc.vif1_tag(0x330010);
+  CHECK(sent && sent->number == 5);
+  CHECK(fc.vif1_tag(0x330010) == nullptr);  // frame 4's marker went with it
 
   // Vehicle paint: marker colours become the table entries the vehicle's
   // four colour indices pick.

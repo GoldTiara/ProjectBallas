@@ -159,7 +159,10 @@ class FrameCollector {
   // The plant pipeline drawing `count` ground triangle records (fn::kPlantRender)
   // with the gp register `gp`: as batch_flush.
   bool plants(uint32_t records, uint32_t count, uint32_t gp);
-  void scene_end() { phase_ = ImmediateBatch::kPost; }
+  void scene_end() {
+    phase_ = ImmediateBatch::kPost;
+    building_ended_ = true;
+  }
 
   // The last complete frame, or nullptr before the first one.
   const Frame* latest() const { return complete_.empty() ? nullptr : &complete_.back(); }
@@ -187,6 +190,7 @@ class FrameCollector {
   uint64_t frames_ = 0;
   bool replace_ = false;
   std::vector<Marker> pending_, resolved_;
+  bool building_ended_ = false;  // the frame being built has all its atomics (scene_end)
   // Immediate-mode state.
   RenderStates states_;
   ImmediateBatch::Phase phase_ = ImmediateBatch::kPost;

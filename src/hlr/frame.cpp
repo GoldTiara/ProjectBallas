@@ -149,6 +149,7 @@ void FrameCollector::begin_frame() {
   }
   building_ = Frame();
   building_.number = ++frames_;
+  building_ended_ = false;
   // Clamped to 0..1 (and NaN to 0): read from memory the game may be
   // writing.
   auto unit = [](float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; };
@@ -165,6 +166,7 @@ void FrameCollector::begin_frame() {
 }
 
 const Frame* FrameCollector::find(uint64_t number) const {
+  if (building_ended_ && building_.number == number) return &building_;
   for (const Frame& f : complete_)
     if (f.number == number) return &f;
   return nullptr;
@@ -197,15 +199,20 @@ void FrameCollector::scratch_copied(uint32_t spr_offset, uint32_t madr, uint32_t
 const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
   if (resolved_.empty()) return nullptr;
   tadr &= 0x1FFFFFF0u;
-  for (auto it = resolved_.begin(); it != resolved_.end(); ++it) {
-    // The packet is one run of memory: the first tag at or past the point is
-    // within a tag's reach of it.
-    if (tadr < it->addr || tadr - it->addr >= 0x4000) continue;
-    const uint64_t number = it->frame;
-    resolved_.erase(it);
-    return find(number);
-  }
-  return nullptr;
+  // The packet is one run of memory: the first tag at or past the point is
+  // within a tag's reach of it. The game keeps two packets and may build
+  // more than one frame into the same one before the GS gets to it, so a
+  // point can have several markers: the packet holds the newest frame that
+  // has all its atomics (a frame still being built has not been sent).
+  uint64_t number = 0;
+  for (const Marker& m : resolved_)
+    if (tadr >= m.addr && tadr - m.addr < 0x4000 && find(m.frame)) number = std::max(number, m.frame);
+  if (!number) return nullptr;
+  // Older markers at that point are frames the GS never got.
+  std::erase_if(resolved_, [&](const Marker& m) {
+    return m.frame <= number && tadr >= m.addr && tadr - m.addr < 0x4000;
+  });
+  return find(number);
 }
 
 // The light setup of RenderWare's lit pipelines and the skinned peds'
