@@ -55,10 +55,10 @@ layout(std430, set = 0, binding = 9) readonly buffer HiresSnap { uint hires_snap
 layout(push_constant) uniform Params {
   int origin_x, origin_y;  // pixel at the corner of workgroup (0, 0)
   uint first, count;
-  uint scale;              // sub-samples per pixel along each axis
+  uint sx, sy;             // sub-samples per pixel along x and y
   uint tile;               // pixels per workgroup along each axis
   uint zused;              // some primitive of the run tests or writes depth
-  uint per;                // invocations per pixel: scale * scale sub-samples + 1, or 1 without them
+  uint per;                // invocations per pixel: sx * sy sub-samples + 1, or 1 without them
 } pc;
 
 const uint kMaxPrims = 4096u;
@@ -112,7 +112,7 @@ uint texel(State st, uint tbp, uint tbw, int u, int v, int su, int sv) {
       // equal values) would show depth as colour.
       bool valid = stamp_valid(st0, st1, psm, raw, kKindColour);
       if (valid) {
-        uint i = s * pc.scale * pc.scale + uint(sv) * pc.scale + uint(su);
+        uint i = s * pc.sx * pc.sy + uint(sv) * pc.sx + uint(su);
         uint h = tex_snapshot ? hires_snap[i] : hires[i];
         if (psm_is32(psm)) raw = psm == PSMCT24 || psm == PSMZ24 ? h & 0xFFFFFFu : h;
         else { full = h; full16 = true; }
@@ -178,13 +178,14 @@ uint filtered(State st, int level, float uf, float vf, bool linear) {
   uint tbp, tbw;
   mip_base(st, level, tbp, tbw);
   uint psm = bits(st.tex0, 20, 6);
-  int n = tex_hires && level == 0 && (psm_is32(psm) || psm_is16(psm)) ? int(pc.scale) : 1;
+  bool sub = tex_hires && level == 0 && (psm_is32(psm) || psm_is16(psm));
+  int nx = sub ? int(pc.sx) : 1, ny = sub ? int(pc.sy) : 1;
   uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
   uint minu = bits(st.clamp_, 4, 10), maxu = bits(st.clamp_, 14, 10), minv = bits(st.clamp_, 24, 10), maxv = bits(st.clamp_, 34, 10);
   if (wms == 2u) { minu >>= uint(level); maxu >>= uint(level); }
   if (wmt == 2u) { minv >>= uint(level); maxv >>= uint(level); }
-  uf *= float(n);
-  vf *= float(n);
+  uf *= float(nx);
+  vf *= float(ny);
   // Nearest is bilinear with zero weights: one fetch path keeps the shader
   // small, which matters more than the arithmetic saved.
   int ui = linear ? int(floor(uf * 16.0)) - 8 : int(floor(uf)) << 4;
@@ -199,12 +200,12 @@ uint filtered(State st, int level, float uf, float vf, bool linear) {
     // Sub-sample coordinates split into texel and sub-sample; wrapping works
     // on texels, and a clamped texel takes its nearest sub-sample.
     int su = (ui >> 4) + (i & 1), sv = (vi >> 4) + ((i >> 1) & 1);
-    int tu = su >= 0 ? su / n : -((n - 1 - su) / n), tv = sv >= 0 ? sv / n : -((n - 1 - sv) / n);
-    su -= tu * n;
-    sv -= tv * n;
+    int tu = su >= 0 ? su / nx : -((nx - 1 - su) / nx), tv = sv >= 0 ? sv / ny : -((ny - 1 - sv) / ny);
+    su -= tu * nx;
+    sv -= tv * ny;
     int u = wrap(tu, w, wms, minu, maxu), v = wrap(tv, h, wmt, minv, maxv);
-    if ((wms == 1u || wms == 2u) && u != tu) su = tu < u ? 0 : n - 1;
-    if ((wmt == 1u || wmt == 2u) && v != tv) sv = tv < v ? 0 : n - 1;
+    if ((wms == 1u || wms == 2u) && u != tu) su = tu < u ? 0 : nx - 1;
+    if ((wmt == 1u || wmt == 2u) && v != tv) sv = tv < v ? 0 : ny - 1;
     acc += texc(texel(st, tbp, tbw, u & 2047, v & 2047, su, sv)) * wgt;
   }
   uvec4 o = uvec4(acc >> 8);
@@ -447,24 +448,27 @@ Frag vertex_frag(Vtx v) {
   return f;
 }
 
-int64_t edge(Vtx p0, Vtx p1, int64_t n, int64_t px, int64_t py) {
-  return int64_t(p1.x - p0.x) * n * (py - int64_t(p0.y) * n) - int64_t(p1.y - p0.y) * n * (px - int64_t(p0.x) * n);
+// The edge function of p0 -> p1 at (px, py) on a grid nx by ny times finer
+// than GS pixels, scaled by nx * ny.
+int64_t edge(Vtx p0, Vtx p1, int64_t nx, int64_t ny, int64_t px, int64_t py) {
+  return int64_t(p1.x - p0.x) * nx * (py - int64_t(p0.y) * ny) - int64_t(p1.y - p0.y) * ny * (px - int64_t(p0.x) * nx);
 }
 
 // Fragment of primitive p at the sample (px, py), given in 12.4 units of a
-// grid n times finer than GS pixels (n = 1: the pixel itself). Returns false
-// when the primitive does not cover the sample. Points cover their pixel.
-bool prim_frag(Prim p, int n, int px, int py, out Frag f) {
+// grid n.x by n.y times finer than GS pixels (1, 1: the pixel itself).
+// Returns false when the primitive does not cover the sample. Points cover
+// their pixel.
+bool prim_frag(Prim p, ivec2 n, int px, int py, out Frag f) {
   if (p.type == TYPE_POINT) {
     f = vertex_frag(p.v[0]);
     return true;
   }
   if (p.type == TYPE_SPRITE) {
     Vtx tl = p.v[0], br = p.v[1];
-    if (px < tl.x * n || px > br.x * n - 1 || py < tl.y * n || py > br.y * n - 1) return false;
-    float dx = float(br.x - tl.x) * float(n), dy = float(br.y - tl.y) * float(n);
-    float tx = dx > 0.0 ? float(px - tl.x * n) / dx : 0.0;
-    float ty = dy > 0.0 ? float(py - tl.y * n) / dy : 0.0;
+    if (px < tl.x * n.x || px > br.x * n.x - 1 || py < tl.y * n.y || py > br.y * n.y - 1) return false;
+    float dx = float(br.x - tl.x) * float(n.x), dy = float(br.y - tl.y) * float(n.y);
+    float tx = dx > 0.0 ? float(px - tl.x * n.x) / dx : 0.0;
+    float ty = dy > 0.0 ? float(py - tl.y * n.y) / dy : 0.0;
     f = vertex_frag(br);
     f.s = tl.s + (br.s - tl.s) * tx;
     f.t = tl.t + (br.t - tl.t) * ty;
@@ -474,11 +478,11 @@ bool prim_frag(Prim p, int n, int px, int py, out Frag f) {
   }
   // Triangle.
   Vtx a = p.v[0], b = p.v[1], d = p.v[2];
-  int64_t n64 = int64_t(n), x64 = int64_t(px), y64 = int64_t(py);
-  int64_t w0 = edge(b, d, n64, x64, y64), w1 = edge(d, a, n64, x64, y64), w2 = edge(a, b, n64, x64, y64);
+  int64_t nx = int64_t(n.x), ny = int64_t(n.y), x64 = int64_t(px), y64 = int64_t(py);
+  int64_t w0 = edge(b, d, nx, ny, x64, y64), w1 = edge(d, a, nx, ny, x64, y64), w2 = edge(a, b, nx, ny, x64, y64);
   if (w0 - int64_t(p.bias & 1u) < 0 || w1 - int64_t((p.bias >> 1) & 1u) < 0 || w2 - int64_t((p.bias >> 2) & 1u) < 0)
     return false;
-  double inv = 1.0 / (double(p.area) * double(n * n));
+  double inv = 1.0 / (double(p.area) * double(n.x * n.y));
   double l0 = double(w0) * inv, l1 = double(w1) * inv, l2 = double(w2) * inv;
   float f0 = float(l0), f1 = float(l1), f2 = float(l2);
   // Depth must come out exact where it is constant (the radar masks with
@@ -510,8 +514,8 @@ void main() {
   for (uint i = tid; i < kMaxPrims / 32u; i += 256u) covered[i] = 0u;
   barrier();
 
-  int n = int(pc.scale), tile = int(pc.tile), per = int(pc.per);
-  int grow = n > 1 ? 1 : 0;
+  int nx = int(pc.sx), ny = int(pc.sy), tile = int(pc.tile), per = int(pc.per);
+  int grow = nx * ny > 1 ? 1 : 0;
   ivec2 t0 = ivec2(pc.origin_x, pc.origin_y) + ivec2(gl_WorkGroupID.xy) * tile;
   ivec2 t1 = t0 + tile - 1;
   for (uint j = tid; j < pc.count; j += 256u) {
@@ -532,7 +536,7 @@ void main() {
   // `per` invocations a pixel: one per sub-sample, then the pixel itself.
   int pidx = int(tid) / per, k = int(tid) % per;
   bool native = k == per - 1;
-  ivec2 sub = ivec2(k % n, k / n);
+  ivec2 sub = ivec2(k % nx, k / nx);
   ivec2 pix = t0 + ivec2(pidx % tile, pidx / tile);
   bool used = pidx < tile * tile && pix.x >= 0 && pix.y >= 0 && pix.x < 2048 && pix.y < 2048;
   int g = native ? 0 : grow;
@@ -556,7 +560,7 @@ void main() {
   uint fbp = bits(s0.frame, 0, 9) * 32u, fbw = bits(s0.frame, 16, 6), fpsm = bits(s0.frame, 24, 6);
   uint zbp = bits(s0.zbuf, 0, 9) * 32u, zpsm = bits(s0.zbuf, 24, 4) | 0x30u;
   uint x = uint(pix.x), y = uint(pix.y);
-  uint nn = uint(n * n), si = uint(sub.y * n + sub.x);
+  uint nn = uint(nx * ny), si = uint(sub.y * nx + sub.x);
   uint fslot = kNoSlot, zslot = kNoSlot, hc = 0u, hz = 0u;
   if (touched && per > 1) {
     fslot = slot_of(fpsm, fbp, fbw, x, y);
@@ -575,10 +579,10 @@ void main() {
   barrier();
   if (!touched || (!native && fslot == kNoSlot)) return;
 
-  // The pixel samples at its own position; a sub-sample on a grid n times
-  // finer.
-  int sn = native ? 1 : n;
-  int hx = native ? pix.x * 16 : (pix.x * n + sub.x) * 16, hy = native ? pix.y * 16 : (pix.y * n + sub.y) * 16;
+  // The pixel samples at its own position; a sub-sample on a grid nx by ny
+  // times finer.
+  ivec2 sn = native ? ivec2(1) : ivec2(nx, ny);
+  int hx = native ? pix.x * 16 : (pix.x * nx + sub.x) * 16, hy = native ? pix.y * 16 : (pix.y * ny + sub.y) * 16;
   for (uint w = 0u; w < words; ++w) {
     uint m = covered[w];
     while (m != 0u) {

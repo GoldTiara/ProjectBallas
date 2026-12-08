@@ -372,6 +372,15 @@ int main(int argc, char** argv) {
   // Widescreen (fix widescreen): the game's 16:9 mode, shown at the shape it draws for.
   game::Widescreen widescreen(c);
   widescreen.set_enabled(settings.fix(config::fix_id::kWidescreen));
+  // The GS renderer's resolution. In widescreen the frame is stretched to
+  // 16:9, so it gets 4/3 as many sub-samples across as down.
+  auto gs_options = [&] {
+    gs::VulkanBackend::Options o;
+    o.scale = unsigned(settings.scale);
+    o.aa = settings.anti_aliasing ? 2 : 1;
+    o.horizontal = settings.fix(config::fix_id::kWidescreen) ? 4.0f / 3.0f : 1.0f;
+    return o;
+  };
   // Draw distance ([video] draw_distance, --draw-distance): the camera's far plane and fog scaled.
   game::DrawDistance draw_distance(c);
   draw_distance.set_scale(float(settings.draw_distance) / 100.0f);
@@ -388,11 +397,10 @@ int main(int argc, char** argv) {
     ho.device = vk_device;
     if (hlr_merge) {
       // A pixel for every sub-sample the GS renderer draws.
-      const unsigned sub = settings.renderer == "vulkan"
-                               ? unsigned(std::clamp(settings.scale, 1, 4)) * (settings.anti_aliasing ? 2u : 1u)
-                               : 1u;
-      ho.width = 640 * sub;
-      ho.height = 448 * sub;
+      uint32_t sx = 1, sy = 1;
+      if (settings.renderer == "vulkan") gs::VulkanBackend::samples(gs_options(), sx, sy);
+      ho.width = 640 * sx;
+      ho.height = 448 * sy;
       ho.gs_depth = true;
     }
     hlr_renderer = hlr::VulkanRenderer::create(ho, &herr);
@@ -741,9 +749,7 @@ int main(int argc, char** argv) {
   // GS renderer: compute shaders on the GPU, or the software reference.
   if (settings.renderer == "vulkan") {
     std::string gerr;
-    gs::VulkanBackend::Options gopts;
-    gopts.scale = unsigned(settings.scale);
-    gopts.aa = settings.anti_aliasing ? 2 : 1;
+    gs::VulkanBackend::Options gopts = gs_options();
     gopts.device = vk_device;
     gs_gpu = gs::VulkanBackend::create(gopts, &gerr);
     if (gs_gpu) kernel.gs().set_backend(gs_gpu.get());

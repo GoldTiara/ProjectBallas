@@ -17,21 +17,20 @@ layout(std430, set = 0, binding = 10) writeonly buffer Out { uint outpix[]; };
 layout(push_constant) uniform Params {
   uint fbp, fbw, psm, dbx, dby;
   uint width, height;    // frame size in GS pixels
-  uint scale;            // sub-samples per pixel along each axis
+  uint sx, sy;           // sub-samples per pixel along x and y
   uint out_w, out_h;     // output size
   uint k;                // samples per output pixel along each axis
   uint full;             // use the shadow (0: show local memory only)
 } pc;
 
 uvec3 colour_at(uint hx, uint hy) {
-  uint n = pc.scale;
-  uint x = pc.dbx + hx / n, y = pc.dby + hy / n;
+  uint x = pc.dbx + hx / pc.sx, y = pc.dby + hy / pc.sy;
   uint v = mem_read(pc.psm, pc.fbp, pc.fbw, x, y);
   bool is16 = psm_is16(pc.psm);
   if (pc.full != 0u) {
     uint s = slot_of(pc.psm, pc.fbp, pc.fbw, x, y);
     if (s != kNoSlot && stamp_valid(stamps[s], psm_is32(pc.psm) ? stamps[s + 1u] : 0u, pc.psm, v, kKindColour)) {
-      uint h = hires[s * n * n + (hy % n) * n + hx % n];
+      uint h = hires[s * pc.sx * pc.sy + (hy % pc.sy) * pc.sx + hx % pc.sx];
       return uvec3(h & 0xFFu, (h >> 8) & 0xFFu, (h >> 16) & 0xFFu);
     }
   }
@@ -42,12 +41,13 @@ uvec3 colour_at(uint hx, uint hy) {
 void main() {
   uint ox = gl_GlobalInvocationID.x, oy = gl_GlobalInvocationID.y;
   if (ox >= pc.out_w || oy >= pc.out_h) return;
-  float sx = float(pc.width * pc.scale) / float(pc.out_w), sy = float(pc.height * pc.scale) / float(pc.out_h);
+  uint gw = pc.width * pc.sx, gh = pc.height * pc.sy;
+  float fx = float(gw) / float(pc.out_w), fy = float(gh) / float(pc.out_h);
   uvec3 acc = uvec3(0u);
   for (uint j = 0u; j < pc.k; ++j) {
-    uint hy = min(uint((float(oy) + (float(j) + 0.5) / float(pc.k)) * sy), pc.height * pc.scale - 1u);
+    uint hy = min(uint((float(oy) + (float(j) + 0.5) / float(pc.k)) * fy), gh - 1u);
     for (uint i = 0u; i < pc.k; ++i) {
-      uint hx = min(uint((float(ox) + (float(i) + 0.5) / float(pc.k)) * sx), pc.width * pc.scale - 1u);
+      uint hx = min(uint((float(ox) + (float(i) + 0.5) / float(pc.k)) * fx), gw - 1u);
       acc += colour_at(hx, hy);
     }
   }

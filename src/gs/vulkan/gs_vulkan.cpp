@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,14 +44,14 @@ constexpr uint32_t kBindings = 12;
 constexpr uint32_t kClutSlots = 4096;  // CLUT copies (a batch flushes before it wraps)
 
 // Push constants of each pipeline (see the shaders).
-struct DrawParams { int32_t origin_x, origin_y; uint32_t first, count, scale, tile, zused, per; };
-struct DisplayParams { uint32_t fbp, fbw, psm, dbx, dby, width, height, scale, out_w, out_h, k, full; };
+struct DrawParams { int32_t origin_x, origin_y; uint32_t first, count, sx, sy, tile, zused, per; };
+struct DisplayParams { uint32_t fbp, fbw, psm, dbx, dby, width, height, sx, sy, out_w, out_h, k, full; };
 struct UploadParams { uint32_t dbp, dbw, dpsm, dsax, dsay, rrw, first, count, offset; };
 struct CopyParams {
   uint32_t sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, pass;
 };
 struct ClutParams { uint32_t tex0_lo, tex0_hi, texclut, from, to; };
-struct InjectParams { uint32_t fbp, fbw, fpsm, zbp, zpsm, width, height, lw, lh, offset, scale, zmax, source; };
+struct InjectParams { uint32_t fbp, fbw, fpsm, zbp, zpsm, width, height, lw, lh, offset, sx, sy, zmax, source; };
 
 struct Cmd {
   enum Kind { kDraw, kUpload, kCopy, kClut, kSnapshot, kInject } kind;
@@ -123,9 +124,9 @@ struct VulkanBackend::Impl {
   // displayed image, 11 a layer to merge that another renderer left on the
   // device (bound per flush).
   Buffer vram, clut, temp, stamps, hires, stamps_snap, hires_snap, disp;
-  uint32_t scale = 1;  // sub-samples per pixel along each axis
-  uint32_t aa = 1;     // of which this many per output pixel along each axis
-  VkDeviceSize hires_size() const { return kStampSize * scale * scale; }
+  uint32_t sx = 1, sy = 1;  // sub-samples per pixel along x and y
+  uint32_t aa = 1;          // of which this many per output pixel along each axis
+  VkDeviceSize hires_size() const { return kStampSize * sx * sy; }
 
   // Submissions alternate between slots, so the CPU records the next batch
   // while the GPU runs the last one. Each slot owns the inputs its batch reads.
@@ -295,7 +296,7 @@ struct VulkanBackend::Impl {
     }
 
     // Descriptors and pipelines.
-    scale = std::clamp(opts.scale, 1u, 4u) * std::clamp(opts.aa, 1u, 2u);
+    VulkanBackend::samples(opts, sx, sy);
     aa = std::clamp(opts.aa, 1u, 2u);
     VkDescriptorSetLayoutBinding binds[kBindings];
     for (uint32_t i = 0; i < kBindings; ++i) {
@@ -486,17 +487,17 @@ struct VulkanBackend::Impl {
     Cmd c{Cmd::kDraw};
     // Above scale 1, sub-samples of the pixel up and left of a primitive's
     // first one can be inside it.
-    const int32_t grow = scale > 1 ? 1 : 0;
+    const int32_t grow = sx * sy > 1 ? 1 : 0;
     const int32_t ox = run_minx - grow, oy = run_miny - grow;
     // At scale 1 a 32-bit frame is its own shadow; 16-bit frames keep their
     // full colour in it.
     const uint32_t fpsm = bits(run_frame, 24, 6);
-    const bool shadow = scale > 1 || fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
-    const uint32_t per = shadow ? scale * scale + 1 : 1;
+    const bool shadow = sx * sy > 1 || fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
+    const uint32_t per = shadow ? sx * sy + 1 : 1;
     // The largest square tile whose invocations fit a workgroup.
     uint32_t t = 1;
     while ((t + 1) * (t + 1) * per <= 256) ++t;
-    c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, scale, t, run_zused ? 1u : 0u, per};
+    c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, sx, sy, t, run_zused ? 1u : 0u, per};
     c.groups_x = uint32_t(run_maxx - ox) / t + 1;
     c.groups_y = uint32_t(run_maxy - oy) / t + 1;
     cmds.push_back(c);
@@ -625,7 +626,7 @@ struct VulkanBackend::Impl {
     close_run();
     Cmd c{Cmd::kInject};
     c.inject = {bits(frame, 0, 9) * 32, bits(frame, 16, 6), fpsm, bits(zbuf, 0, 9) * 32, zpsm, width, height,
-                layer.width, layer.height, 0, scale, zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu, 0};
+                layer.width, layer.height, 0, sx, sy, zpsm == kPsmZ24 ? 0xFFFFFFu : 0xFFFFFFFFu, 0};
     const size_t n = size_t(layer.width) * layer.height;
     if (layer.device_buffer) {
       c.layer = reinterpret_cast<VkBuffer>(layer.device_buffer);
@@ -656,9 +657,9 @@ struct VulkanBackend::Impl {
   // Records building the image of `f` and copying it to the current slot.
   // The slot must be idle. Returns false when out of memory.
   bool record_display(Slot& s, const DisplayFrame& f, bool full, DisplayRequest& req) {
-    const uint32_t out_scale = scale / aa;
-    req.params = {f.fbp, f.fbw, f.psm, f.dbx, f.dby, uint32_t(f.width), uint32_t(f.height), scale,
-                  uint32_t(f.width) * out_scale, uint32_t(f.height) * out_scale, aa, full ? 1u : 0u};
+    // aa sub-samples a pixel along each axis are averaged into one.
+    req.params = {f.fbp, f.fbw, f.psm, f.dbx, f.dby, uint32_t(f.width), uint32_t(f.height), sx, sy,
+                  (uint32_t(f.width) * sx + aa - 1) / aa, uint32_t(f.height) * sy / aa, aa, full ? 1u : 0u};
     const VkDeviceSize bytes = VkDeviceSize(req.params.out_w) * req.params.out_h * 4;
     if (disp.size < bytes) {
       // The display buffer is bound in every slot's set: grow it when idle.
@@ -776,7 +777,7 @@ struct VulkanBackend::Impl {
             const VkDeviceSize first = VkDeviceSize(c.lo) * 128, count = VkDeviceSize(c.hi - c.lo) * 128;
             VkBufferCopy st{first * 4, first * 4, count * 4};
             vkCmdCopyBuffer(cmd, stamps.buf, stamps_snap.buf, 1, &st);
-            const VkDeviceSize nn = VkDeviceSize(scale) * scale;
+            const VkDeviceSize nn = VkDeviceSize(sx) * sy;
             VkBufferCopy hr{first * nn * 4, first * nn * 4, count * nn * 4};
             vkCmdCopyBuffer(cmd, hires.buf, hires_snap.buf, 1, &hr);
           }
@@ -883,7 +884,16 @@ bool VulkanBackend::display(const DisplayRegs& regs, bool full_colour, bool late
   return impl_->flush(nullptr, on ? &f : nullptr, full_colour, late, &rgba, &width, &height);
 }
 
-int VulkanBackend::scale() const { return int(impl_->scale / impl_->aa); }
+int VulkanBackend::scale() const { return int(impl_->sy / impl_->aa); }
+
+void VulkanBackend::samples(const Options& o, uint32_t& x, uint32_t& y) {
+  y = std::clamp(o.scale, 1u, 4u) * std::clamp(o.aa, 1u, 2u);
+  const float h = std::isfinite(o.horizontal) ? std::clamp(o.horizontal, 1.0f, 2.0f) : 1.0f;
+  x = std::max<uint32_t>(y, uint32_t(std::lround(float(y) * h)));
+  // The shadow holds x * y words a slot (and a snapshot of it): no more than
+  // at 4x with anti-aliasing.
+  while (x > y && x * y > kMaxSamples) --x;
+}
 
 void VulkanBackend::load_memory(const Memory& mem) {
   Impl& m = *impl_;

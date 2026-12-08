@@ -6,6 +6,7 @@
 // are batched into runs that share FRAME/ZBUF and drawn tile by tile, each
 // pixel walking the run in GS order, so results match the reference.
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -23,6 +24,10 @@ class VulkanBackend final : public Backend {
     // Anti-aliasing: 2 draws twice as many samples again along each axis and
     // averages them down to `scale` (1 = off).
     unsigned aa = 1;
+    // Horizontal resolution over the vertical one (1 to 2): more sub-samples
+    // across than down, for frames the display stretches wider than 4:3
+    // (4/3 for the game's 16:9 mode). Rounded to whole sub-samples.
+    float horizontal = 1.0f;
     // The Vulkan device to run on (shared with the high-level renderer);
     // null creates one.
     std::shared_ptr<gpu::VulkanDevice> device;
@@ -40,8 +45,12 @@ class VulkanBackend final : public Backend {
   void sync(Memory& mem) override;
   bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba, int& width,
                int& height) override;
-  // The displayed image's size as a multiple of the PS2's.
+  // The displayed image's height as a multiple of the PS2's.
   int scale() const;
+  // The sub-samples a pixel gets along x and y with these options (also the
+  // size of a layer to merge, per GS pixel).
+  static void samples(const Options& options, uint32_t& x, uint32_t& y);
+  static constexpr uint32_t kMaxSamples = 64;
 
   // Replaces local memory with `mem` (for tests and state loads).
   void load_memory(const Memory& mem);

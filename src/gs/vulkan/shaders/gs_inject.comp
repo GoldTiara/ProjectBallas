@@ -22,7 +22,7 @@ layout(push_constant) uniform Params {
   uint width, height;  // GS pixels covered
   uint lw, lh;         // layer size
   uint offset;         // of the layer in data[]: the colour values, then the depth values
-  uint scale;          // sub-samples per pixel along each axis
+  uint sx, sy;         // sub-samples per pixel along x and y
   uint zmax;           // largest depth the buffer holds
   uint source;         // 0: the layer is in data[]; 1: in layer[] (left on the device)
 } pc;
@@ -31,47 +31,50 @@ uint layer_value(uint i) { return pc.source != 0u ? layer[i] : data[pc.offset + 
 
 // The current sub-samples of a pixel: its shadow when valid, else its value.
 uint old_sub(uint s, bool valid, uint psm, uint v, uint kind, uint k) {
-  return valid ? hires[s * pc.scale * pc.scale + k] : hires_expand(psm, v, kind);
+  return valid ? hires[s * pc.sx * pc.sy + k] : hires_expand(psm, v, kind);
+}
+
+// The layer's value for sub-sample k of pixel (x, y): the layer is spread
+// over the gw x gh sub-samples of the frame.
+uint layer_index(uint x, uint y, uint k, uint nx, uint ny, uint gw, uint gh) {
+  uint hx = x * nx + k % nx, hy = y * ny + k / nx;
+  uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
+  uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
+  return ly * pc.lw + lx;
 }
 
 void main() {
   uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
   if (x >= pc.width || y >= pc.height) return;
-  uint n = pc.scale, nn = n * n;
-  uint gw = pc.width * n, gh = pc.height * n;
+  uint nx = pc.sx, ny = pc.sy, nn = nx * ny;
+  uint gw = pc.width * nx, gh = pc.height * ny;
 
   uint fv = mem_read(pc.fpsm, pc.fbp, pc.fbw, x, y), zv = mem_read(pc.zpsm, pc.zbp, pc.fbw, x, y);
   uint fs = slot_of(pc.fpsm, pc.fbp, pc.fbw, x, y), zs = slot_of(pc.zpsm, pc.zbp, pc.fbw, x, y);
   bool fvalid = stamp_valid(stamps[fs], stamps[fs + 1u], pc.fpsm, fv, kKindColour);
   bool zvalid = stamp_valid(stamps[zs], stamps[zs + 1u], pc.zpsm, zv, kKindDepth);
 
-  // Which sub-samples the layer takes.
-  uint take = 0u;
-  for (uint k = 0u; k < nn; ++k) {
-    uint hx = x * n + k % n, hy = y * n + k / n;
-    uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
-    uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
-    uint i = ly * pc.lw + lx;
+  // Whether the layer takes any sub-sample (one that it covers and that
+  // passes the depth test), then each sub-sample's new values.
+  bool any = false;
+  for (uint k = 0u; k < nn && !any; ++k) {
+    uint i = layer_index(x, y, k, nx, ny, gw, gh);
     uint z = min(layer_value(pc.lw * pc.lh + i), pc.zmax);
     uint oz = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k) & pc.zmax;
-    if (z != 0u && z >= oz) take |= 1u << k;
+    any = z != 0u && z >= oz;
   }
-  if (take == 0u) return;
+  if (!any) return;
 
-  uint centre = (n / 2u) * n + n / 2u;
+  uint centre = (ny / 2u) * nx + nx / 2u;
   uint fnew = 0u, znew = 0u;
   for (uint k = 0u; k < nn; ++k) {
-    uint fc, zc;
-    if ((take & (1u << k)) != 0u) {
-      uint hx = x * n + k % n, hy = y * n + k / n;
-      uint lx = min((2u * hx + 1u) * pc.lw / (2u * gw), pc.lw - 1u);
-      uint ly = min((2u * hy + 1u) * pc.lh / (2u * gh), pc.lh - 1u);
-      uint i = ly * pc.lw + lx;
+    uint i = layer_index(x, y, k, nx, ny, gw, gh);
+    uint z = min(layer_value(pc.lw * pc.lh + i), pc.zmax);
+    uint fc = old_sub(fs, fvalid, pc.fpsm, fv, kKindColour, k);
+    uint zc = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k);
+    if (z != 0u && z >= (zc & pc.zmax)) {
       fc = (layer_value(i) & 0xFFFFFFu) | 0x80000000u;
-      zc = min(layer_value(pc.lw * pc.lh + i), pc.zmax);
-    } else {
-      fc = old_sub(fs, fvalid, pc.fpsm, fv, kKindColour, k);
-      zc = old_sub(zs, zvalid, pc.zpsm, zv, kKindDepth, k);
+      zc = z;
     }
     hires[fs * nn + k] = fc;
     hires[zs * nn + k] = zc;

@@ -305,6 +305,35 @@ static void test_gs_vulkan_matches_reference() {
   std::printf("  GPU at scale 2 with AA vs scale 1: %zu words differ\n", hi_differ);
   CHECK(hi_differ == 0);
   CHECK(hi->scale() == 2);
+
+  // And with more sub-samples across than down (widescreen): 6 x 4.
+  VulkanBackend::Options wide_opts = hi_opts;
+  wide_opts.horizontal = 1.5f;
+  uint32_t wsx = 0, wsy = 0;
+  VulkanBackend::samples(wide_opts, wsx, wsy);
+  CHECK(wsx == 6 && wsy == 4);
+  auto wide = VulkanBackend::create(wide_opts, &err);
+  CHECK(wide != nullptr);
+  if (!wide) return;
+  auto wgs = std::make_unique<Gs>();
+  wgs->set_backend(wide.get());
+  rng = 0x9E3779B97F4A7C15ull;
+  ref = std::make_unique<Gs>();
+  std::swap(dut, wgs);
+  run_scene();
+  dut->sync();
+  const uint32_t* e = reinterpret_cast<const uint32_t*>(dut->mem().data());
+  size_t wide_differ = 0;
+  for (size_t i = 0; i < total; ++i) wide_differ += e[i] != d[i];
+  std::printf("  GPU at 6 x 4 sub-samples vs scale 1: %zu words differ\n", wide_differ);
+  CHECK(wide_differ == 0);
+  CHECK(wide->scale() == 2);
+  wide_opts.scale = 4;  // 8 down: no more than 64 a pixel
+  VulkanBackend::samples(wide_opts, wsx, wsy);
+  CHECK(wsx == 8 && wsy == 8);
+  wide_opts.scale = 1, wide_opts.aa = 1, wide_opts.horizontal = 4.0f / 3.0f;  // rounds to 1 x 1
+  VulkanBackend::samples(wide_opts, wsx, wsy);
+  CHECK(wsx == 1 && wsy == 1);
 }
 
 // Merging a layer from the high-level renderer: software reference, the GPU
@@ -354,10 +383,12 @@ static void test_gs_inject() {
   CHECK(m.read(kPsmZ24, 32, 1, 50, 20) == 50000);
   CHECK(m.read(kPsmCt32, 0, 1, 1, 2) == 0x80404040u);    // nothing drawn there
   std::string err;
-  for (unsigned scale : {1u, 2u}) {
+  // Scale 1, 2 with AA, and 2 with AA and 6 x 4 sub-samples (widescreen).
+  for (unsigned scale : {1u, 2u, 3u}) {
     VulkanBackend::Options o;
-    o.scale = scale;
-    o.aa = scale == 2 ? 2 : 1;
+    o.scale = std::min(scale, 2u);
+    o.aa = scale >= 2 ? 2 : 1;
+    o.horizontal = scale == 3 ? 1.5f : 1.0f;
     auto gpu = VulkanBackend::create(o, &err);
     if (!gpu) {
       std::printf("  (skipping GPU merge: %s)\n", err.c_str());
@@ -371,7 +402,7 @@ static void test_gs_inject() {
       for (uint32_t x = 0; x < W; ++x)
         differ += m.read(kPsmCt32, 0, 1, x, y) != dut.peek_mem().read(kPsmCt32, 0, 1, x, y) ||
                   m.read(kPsmZ24, 32, 1, x, y) != dut.peek_mem().read(kPsmZ24, 32, 1, x, y);
-    std::printf("  merge on the GPU at scale %u: %zu pixels differ from the reference\n", scale, differ);
+    std::printf("  merge on the GPU (case %u): %zu pixels differ from the reference\n", scale, differ);
     CHECK(differ == 0);
   }
 
