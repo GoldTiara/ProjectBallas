@@ -52,7 +52,7 @@ kind and a default:
 |---|---|---|---|
 | `full_colour` | enhancement | on | 24-bit output instead of the PS2's dithered 16-bit frame (`--ps2-colour` turns it off) |
 | `remove_radiosity_halo` | fix | off | drops the radiosity glow, which leaves a dark halo around characters against a bright sky; off by default because the glow is part of the game's look |
-| `widescreen` | enhancement | on | turns on the game's own 16:9 mode (its HUD is drawn for it) and shows the picture at 16:9, with the camera's view widened at the sides instead of cut at the top and bottom as on the PS2 (`--fix widescreen=off` keeps 4:3) |
+| `widescreen` | enhancement | on | turns on the game's own 16:9 mode and shows the picture at 16:9, with the camera's view widened at the sides instead of cut at the top and bottom as on the PS2, and the HUD squeezed back to its 4:3 shape (`--fix widescreen=off` keeps 4:3) |
 | `skip_movies` | workaround | on | skips movies, which cannot play yet (`--play-movies` turns it off) |
 
 `--fix <id>=on|off` sets any of them for one run. A fix marked `live` can be

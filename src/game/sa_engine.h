@@ -90,6 +90,10 @@ constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the gam
 // Camera.
 constexpr uint32_t kRwCameraSetViewWindow = 0x0033DB50;  // (camera, RwV2d*)
 constexpr uint32_t kRwCameraSetFarClipPlane = 0x0033DD98;  // (camera, f12 distance)
+// 2D (ENGINE_MAP.md, "HUD and 2D").
+constexpr uint32_t kDrawHudAndText = 0x00246FC0;  // after the post effects: the HUD (0x2B00B0) and text
+constexpr uint32_t kDrawHudAfterFade = 0x002472D0;  // later: 0x2B0340 (zone and vehicle names) and its text
+constexpr uint32_t kIm2DRender = 0x00365540;       // (?, 0, vertices, count): 64-byte vertices, x and y in pixels
 constexpr uint32_t kCameraSize = 0x00111F50;  // (camera, rect, f12 tan of half the x view, f13 aspect)
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)

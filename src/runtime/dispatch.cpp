@@ -2,6 +2,7 @@
 #include "runtime/dispatch.h"
 
 #include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "r5900/disasm.h"
@@ -65,14 +66,86 @@ const ModuleTable* find_slot(uint32_t overlay_id, uint32_t addr, size_t& index) 
   }
   return nullptr;
 }
+
+// Functions with more than one hook: their slot holds chain_hook, which runs
+// the chain. A chain of one is put in the slot directly.
+struct Chain {
+  uint32_t overlay_id, addr;
+  std::vector<EntryHook> hooks;
+};
+std::vector<std::unique_ptr<Chain>> g_chains;
+// The chain hooks running now (innermost last), each with the index of the
+// hook after it, so call_unhooked from one goes on to the next.
+struct ActiveHook {
+  const Chain* chain;
+  size_t next;
+};
+thread_local std::vector<ActiveHook> t_active;
+
+uint32_t overlay_of(Context& c, uint32_t addr) {
+  return (addr & 0x1FFFFFFFu) >= kOverlayBase ? loaded_overlay(c) : 0;
+}
+
+Chain* find_chain(uint32_t overlay_id, uint32_t addr) {
+  addr &= 0x1FFFFFFFu;
+  for (auto& ch : g_chains)
+    if (ch->overlay_id == overlay_id && ch->addr == addr) return ch.get();
+  return nullptr;
+}
+
+bool run_chain(Context& c, uint32_t addr, const Chain& ch, size_t from) {
+  for (size_t i = from; i < ch.hooks.size(); ++i) {
+    t_active.push_back({&ch, i + 1});
+    const bool done = ch.hooks[i](c, addr);
+    t_active.pop_back();
+    if (done) return true;
+  }
+  return false;
+}
+
+bool chain_hook(Context& c, uint32_t addr) {
+  const Chain* ch = find_chain(overlay_of(c, addr), addr);
+  return ch && run_chain(c, addr, *ch, 0);
+}
+
+void update_slot(const ModuleTable& m, size_t i, const Chain& ch) {
+  m.hooks[i] = ch.hooks.empty() ? nullptr : ch.hooks.size() == 1 ? ch.hooks[0] : chain_hook;
+}
 }  // namespace
 
 bool set_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook) {
   size_t i = 0;
   const ModuleTable* m = find_slot(overlay_id, addr, i);
   if (!m) return false;
+  std::erase_if(g_chains, [&](const auto& ch) { return ch->overlay_id == overlay_id && ch->addr == (addr & 0x1FFFFFFFu); });
   m->hooks[i] = hook;
   return true;
+}
+
+bool add_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook, bool first) {
+  size_t i = 0;
+  const ModuleTable* m = find_slot(overlay_id, addr, i);
+  if (!m) return false;
+  Chain* ch = find_chain(overlay_id, addr);
+  if (!ch) {
+    g_chains.push_back(std::make_unique<Chain>(Chain{overlay_id, addr & 0x1FFFFFFFu, {}}));
+    ch = g_chains.back().get();
+    // A hook set before with set_entry_hook stays, after this one.
+    if (m->hooks[i] && m->hooks[i] != chain_hook) ch->hooks.push_back(m->hooks[i]);
+  }
+  if (std::find(ch->hooks.begin(), ch->hooks.end(), hook) == ch->hooks.end())
+    ch->hooks.insert(first ? ch->hooks.begin() : ch->hooks.end(), hook);
+  update_slot(*m, i, *ch);
+  return true;
+}
+
+void remove_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook) {
+  size_t i = 0;
+  const ModuleTable* m = find_slot(overlay_id, addr, i);
+  Chain* ch = find_chain(overlay_id, addr);
+  if (!m || !ch) return;
+  std::erase(ch->hooks, hook);
+  update_slot(*m, i, *ch);
 }
 
 void set_all_entry_hooks(EntryHook hook) {
@@ -81,7 +154,12 @@ void set_all_entry_hooks(EntryHook hook) {
 }
 
 void call_unhooked(Context& c, uint32_t addr) {
-  const uint32_t overlay = (addr & 0x1FFFFFFFu) >= kOverlayBase ? loaded_overlay(c) : 0;
+  const uint32_t overlay = overlay_of(c, addr);
+  if (!t_active.empty()) {
+    const ActiveHook a = t_active.back();
+    if (a.chain->overlay_id == overlay && a.chain->addr == (addr & 0x1FFFFFFFu) && run_chain(c, addr, *a.chain, a.next))
+      return;
+  }
   size_t i = 0;
   const ModuleTable* m = find_slot(overlay, addr, i);
   if (!m) {

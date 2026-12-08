@@ -95,28 +95,30 @@ struct Hash {
   }
 };
 
+struct HookEntry {
+  uint32_t addr;
+  rt::EntryHook hook;
+};
+// The collector's hooks; it shares some functions with other hooks (the
+// widescreen fix squeezes text in the batch flush).
+const HookEntry kHooks[] = {
+    {sa::fn::kRenderFrame, on_render_frame},          {sa::fn::kAtomicDefaultRender, on_atomic_render},
+    {sa::fn::kRenderListA, on_world_point},           {sa::fn::kRenderStateSet, on_render_state},
+    {sa::fn::kRenderSkyBackground, on_sky_background}, {sa::fn::kSceneEnd, on_scene_end},
+    {sa::fn::kIm3DTransform, on_im3d_transform},       {sa::fn::kIm3DRenderIndexed, on_im3d_render},
+    {sa::fn::kBatchFlush, on_batch_flush},
+};
 }  // namespace
 
 bool FrameCollector::install() {
   g_collector = this;
-  return rt::set_entry_hook(0, sa::fn::kRenderFrame, on_render_frame) &&
-         rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, on_atomic_render) &&
-         rt::set_entry_hook(0, sa::fn::kRenderListA, on_world_point) &&
-         rt::set_entry_hook(0, sa::fn::kRenderStateSet, on_render_state) &&
-         rt::set_entry_hook(0, sa::fn::kRenderSkyBackground, on_sky_background) &&
-         rt::set_entry_hook(0, sa::fn::kSceneEnd, on_scene_end) &&
-         rt::set_entry_hook(0, sa::fn::kIm3DTransform, on_im3d_transform) &&
-         rt::set_entry_hook(0, sa::fn::kIm3DRenderIndexed, on_im3d_render) &&
-         rt::set_entry_hook(0, sa::fn::kBatchFlush, on_batch_flush);
+  bool ok = true;
+  for (const HookEntry& h : kHooks) ok = rt::add_entry_hook(0, h.addr, h.hook) && ok;
+  return ok;
 }
 
 void FrameCollector::uninstall() {
-  rt::set_entry_hook(0, sa::fn::kRenderFrame, nullptr);
-  rt::set_entry_hook(0, sa::fn::kAtomicDefaultRender, nullptr);
-  rt::set_entry_hook(0, sa::fn::kRenderListA, nullptr);
-  for (uint32_t f : {sa::fn::kRenderStateSet, sa::fn::kRenderSkyBackground, sa::fn::kSceneEnd, sa::fn::kIm3DTransform,
-                     sa::fn::kIm3DRenderIndexed, sa::fn::kBatchFlush})
-    rt::set_entry_hook(0, f, nullptr);
+  for (const HookEntry& h : kHooks) rt::remove_entry_hook(0, h.addr, h.hook);
   g_collector = nullptr;
 }
 

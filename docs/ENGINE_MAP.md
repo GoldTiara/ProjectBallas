@@ -456,6 +456,30 @@ tested against the world the high-level renderer wrote, at the output
 resolution, and with `--hlr-ab` at the pier the sea matches between the
 two renderers. Porting them means decoding their vertex programs.
 
+## HUD and 2D
+
+| Address | What |
+|---|---|
+| `0x246FC0` | Draws the HUD (through `0x2B00B0`) and the text, after the post effects |
+| `0x2472D0` | Draws what comes after the screen fade: `0x2B0340` (the zone and vehicle names, probably `CHud::DrawAfterFade`) and its text |
+| `0x365540` | Im2D render: `a0` = `0x64FAA0`, `a1` = 0, `a2` = vertices, `a3` = count |
+| `0x2A6F30` | `CFont::PrintString`: queues a string in the font buffer at `0x7C3100` |
+| `0x2A6090` | Renders the font buffer: each string's settings, then a `0x2A5A30` (PrintChar) per glyph |
+| `0x3C4840` | Adds a sprite to the 2D batch at `0x836CF0` |
+| `0x3C5000` | Draws and empties a batch (`a0`), called when the type changes or it is full |
+
+Im2D vertices are 64 bytes, with x at +0 and y at +4 in 640x448 screen
+pixels. CSprite2d builds its quads in the buffer at `0x7C3E80`; the HUD's
+radar, icons and bars come through Im2D a quad at a time. Text does not:
+its glyphs go into the 2D batch at `0x836CF0` (count at +0, 40-byte
+elements from +0x10, at most 256, type at +0x6810), and a type 0 element
+holds x (+0), y (+4), z (+8), w (+0xC), h (+0x10), UVs (+0x14 to +0x1A) and
+RGBA (+0x1C). One flush can hold many strings.
+
+The game's 16:9 mode (`0x7004EF`) changes none of these, so the HUD is
+stretched on a 16:9 screen. The widescreen fix squeezes them (see
+`src/game/widescreen.cpp`).
+
 ## Not yet mapped
 
 - Which of the unnamed entity-list and effect functions is which (roads,

@@ -29,7 +29,7 @@ class DrawDistance {
   float scale() const;
 
  private:
-  Context& c_;
+  [[maybe_unused]] Context& c_;  // the hook reads guest memory through the context it is given
   bool installed_ = false;
 };
 

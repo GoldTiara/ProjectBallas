@@ -3,13 +3,20 @@
 // Widescreen: the game's own 16:9 mode, shown at 16:9 with a wider view.
 //
 // The PS2 game has a widescreen option for 16:9 TVs: it keeps drawing a
-// 640x448 frame, squeezed horizontally, and lets the TV stretch it; the HUD
-// is squeezed to match. Its camera keeps the 4:3 horizontal view and cuts
+// 640x448 frame, squeezed horizontally, and lets the TV stretch it. Its camera keeps the 4:3 horizontal view and cuts
 // the top and bottom. With this on, the option is forced on, the window
 // shows the frame at 16:9 (see aspect()), and the camera's horizontal view
 // is widened instead (the vertical one stays as at 4:3), as PC widescreen
 // fixes do. Every renderer (the GS, the high-level one) follows the
 // camera, so nothing else changes.
+//
+// The game does not squeeze its HUD in that mode, so the radar and text
+// would come out stretched. While the HUD and text are drawn (0x246FC0, and
+// 0x2472D0 for the zone names), each 2D draw (Im2D) and each line of text
+// (found in the 2D batch when it is flushed) is squeezed by 4:3 / aspect
+// around an anchor picked by where it sits: the left third keeps its left
+// edge, the right third its right edge, the middle its centre. Draws that
+// cover most of the screen (fades, letterbox bars) are left as they are.
 #pragma once
 #include <cstdint>
 

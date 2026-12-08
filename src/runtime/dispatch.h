@@ -68,8 +68,16 @@ void jump(Context& c, uint32_t addr, uint32_t return_to);
 bool set_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook);
 // Sets the same hook on every recompiled function (tracing).
 void set_all_entry_hooks(EntryHook hook);
+// Hooks that share a function: add_entry_hook puts a hook in the function's
+// chain (first: ahead of the others), remove_entry_hook takes it out. They
+// run in order until one returns true; set_entry_hook replaces the whole
+// chain. Returns false when no recompiled function starts there.
+bool add_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook, bool first = false);
+void remove_entry_hook(uint32_t overlay_id, uint32_t addr, EntryHook hook);
 // Runs the recompiled function at addr with its entry hook skipped, for a
-// hook that wraps the original (ra must hold the return address).
+// hook that wraps the original (ra must hold the return address). From a
+// hook in a chain, the hooks after it run first, as if the function were
+// entered again.
 void call_unhooked(Context& c, uint32_t addr);
 
 // Native replacements for game functions (high-level emulation of a whole

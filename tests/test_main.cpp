@@ -24,6 +24,7 @@
 #include "iso/iso9660.h"
 #include "r5900/disasm.h"
 #include "r5900/semantics.h"
+#include "runtime/dispatch.h"
 #include "runtime/interpreter.h"
 #include "runtime/memory.h"
 #include "gs/gif.h"
@@ -1794,6 +1795,53 @@ static void test_launcher_model() {
   std::filesystem::remove_all(dir);
 }
 
+// Entry hooks shared by several users: a chain runs in order until one
+// returns true, and call_unhooked from a hook runs the rest of the chain and
+// then the function.
+namespace hook_chain {
+rt::EntryHook g_slots[1];
+std::string g_log;
+void fn(Context& c) {
+  if (const auto h = g_slots[0]; h && h(c, 0x1000)) return;
+  g_log += "F";
+}
+bool first(Context& c, uint32_t addr) {
+  g_log += "1(";
+  rt::call_unhooked(c, addr);
+  g_log += ")";
+  return true;
+}
+bool second(Context&, uint32_t) { return g_log += "2", false; }
+bool skip(Context&, uint32_t) { return g_log += "S", true; }
+}  // namespace hook_chain
+
+static void test_entry_hook_chain() {
+  using namespace hook_chain;
+  static const rt::FuncEntry funcs[] = {{0x1000, fn}};
+  const rt::ModuleTable table{0, 0x1000, 0x2000, funcs, 1, g_slots};
+  rt::register_modules(&table, 1);
+  auto c = std::make_unique<Context>();
+  auto run = [&] { g_log.clear(), fn(*c); return g_log; };
+  CHECK(rt::add_entry_hook(0, 0x1000, second));
+  CHECK(!rt::add_entry_hook(0, 0x1004, second));
+  CHECK_EQ(run(), "2F");
+  CHECK(rt::add_entry_hook(0, 0x1000, first, true));
+  CHECK(rt::add_entry_hook(0, 0x1000, first, true));  // once only
+  CHECK_EQ(run(), "1(2F)");
+  rt::remove_entry_hook(0, 0x1000, second);
+  CHECK(g_slots[0] == first);
+  CHECK_EQ(run(), "1(F)");
+  CHECK(rt::add_entry_hook(0, 0x1000, skip));
+  CHECK_EQ(run(), "1(S)");
+  CHECK(rt::set_entry_hook(0, 0x1000, nullptr));
+  CHECK_EQ(run(), "F");
+  CHECK(rt::add_entry_hook(0, 0x1000, second));
+  CHECK(g_slots[0] == second);
+  rt::remove_entry_hook(0, 0x1000, second);
+  CHECK(g_slots[0] == nullptr);
+  rt::register_modules(nullptr, 0);
+}
+
 int main() {
   test_sha1();
   test_disasm();
@@ -1819,6 +1867,7 @@ int main() {
   test_launcher_model();
   test_semantics_fpu();
   test_interpreter();
+  test_entry_hook_chain();
   std::printf("%d passed, %d failed\n", g_ok, g_fail);
   return g_fail ? 1 : 0;
 }
