@@ -53,6 +53,40 @@ class VulkanRenderer {
   uint32_t width() const;
   uint32_t height() const;
 
+  // Developer views (the developer menu's Debug tab, --hlr-debug): what the
+  // world's pixels show in place of the game's shading. Everything the GS
+  // draws on top (HUD, the colour filter) stays as it is.
+  enum class DebugView : int {
+    kFinal,      // the game's shading
+    kAlbedo,     // texture times material colour, unlit
+    kTexture,    // the texture alone
+    kLighting,   // the light each vertex gets: prelight, or RenderWare's lights
+    kPrelight,   // the day vertex colours
+    kNight,      // the night vertex colours
+    kNormals,    // camera-space normals
+    kMatcap,     // a clay material lit from the camera, to read shapes
+    kUv,         // texture coordinates
+    kDepth,      // distance from the camera
+    kFog,        // how much fog each pixel gets
+    kReflection, // the MatFX environment map's contribution
+    kMipLevel,   // the mipmap level sampled
+    kDraws,      // a colour per draw
+    kPipelines,  // which of the game's pipelines a draw belongs to
+    kAlpha,      // the alpha that cut-outs and blending use
+    kCount
+  };
+  struct DebugViewInfo {
+    const char* key;    // for --hlr-debug
+    const char* label;  // for the menu
+    const char* help;
+  };
+  static const DebugViewInfo& debug_view_info(DebugView v);
+  void set_debug_view(DebugView v);
+  DebugView debug_view() const;
+  // Draws the world's triangles as lines; false when the GPU cannot.
+  bool set_wireframe(bool on);
+  bool wireframe() const;
+
   struct Stats {
     uint32_t draws = 0, triangles = 0, skipped = 0;
     uint32_t geometries = 0, textures = 0;  // held on the GPU

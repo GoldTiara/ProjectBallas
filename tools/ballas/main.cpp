@@ -97,7 +97,7 @@ constexpr const char* kUsage =
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
     "              [--trace-frame <vblank>[+<count>] <dir>] [--dump-ram <vblank>,... <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
-    "              [--dev <vblank>:<command>]...\n";
+    "              [--dev <vblank>:<command>]... [--hlr-debug <view>] [--hlr-wireframe]\n";
 
 namespace {
 
@@ -157,6 +157,8 @@ int main(int argc, char** argv) {
   bool vu_check = false, vu_interp = false, print_stats = false, realtime = true, deterministic = false;
   bool headless = false;
   bool hlr_on = false, hlr_view = false;  // high-level renderer (experimental), and whether the window shows it
+  std::string hlr_debug;        // --hlr-debug <view>: a developer view of the high-level renderer
+  bool hlr_wireframe = false;   // --hlr-wireframe
   bool hlr_ab = false;  // --hlr-ab: the world alternates between the renderers every --dump-every vblanks
   bool no_audio = false;
   std::string audio_wav;
@@ -172,6 +174,8 @@ int main(int argc, char** argv) {
     else if (a == "--hlr") hlr_on = true;
     else if (a == "--hlr-view") hlr_on = hlr_view = true;
     else if (a == "--hlr-ab") hlr_on = hlr_ab = true;
+    else if (a == "--hlr-debug" && i + 1 < argc) hlr_on = true, hlr_debug = argv[++i];
+    else if (a == "--hlr-wireframe") hlr_on = hlr_wireframe = true;
     else if (a == "--no-audio") no_audio = true;
     else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
     else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
@@ -372,6 +376,22 @@ int main(int argc, char** argv) {
       ho.gs_depth = true;
     }
     hlr_renderer = hlr::VulkanRenderer::create(ho, &herr);
+    if (hlr_renderer && !hlr_debug.empty()) {
+      using View = hlr::VulkanRenderer::DebugView;
+      int found = -1;
+      for (int k = 0; k < int(View::kCount); ++k)
+        if (hlr_debug == hlr::VulkanRenderer::debug_view_info(View(k)).key) found = k;
+      if (found < 0) {
+        std::fprintf(stderr, "error: --hlr-debug %s: unknown view; one of", hlr_debug.c_str());
+        for (int k = 0; k < int(View::kCount); ++k)
+          std::fprintf(stderr, " %s", hlr::VulkanRenderer::debug_view_info(View(k)).key);
+        std::fprintf(stderr, "\n");
+        return 2;
+      }
+      hlr_renderer->set_debug_view(View(found));
+    }
+    if (hlr_renderer && hlr_wireframe && !hlr_renderer->set_wireframe(true))
+      std::fprintf(stderr, "[hlr] this GPU cannot draw wireframe (no fillModeNonSolid)\n");
     if (hlr_renderer) {
       hlr_frames = std::make_unique<hlr::FrameCollector>(guest);
       hlr_frames->set_replace(hlr_replace);
@@ -465,6 +485,21 @@ int main(int argc, char** argv) {
     if (hlr_frames)
       host.toggles.push_back({"High-level renderer draws the world", "Same as F2.", [&] { return hlr_replace; },
                               [&](bool on) { hlr_frames->set_replace(hlr_replace = on); }});
+    if (hlr_renderer) {
+      using View = hlr::VulkanRenderer::DebugView;
+      devmenu::Host::Choice views{"High-level renderer view",
+                                  "What the world shows while the high-level renderer draws it (F2 or --hlr).",
+                                  {}, {}, [&] { return int(hlr_renderer->debug_view()); },
+                                  [&](int k) { hlr_renderer->set_debug_view(View(k)); }};
+      for (int k = 0; k < int(View::kCount); ++k) {
+        views.options.push_back(hlr::VulkanRenderer::debug_view_info(View(k)).label);
+        views.option_help.push_back(hlr::VulkanRenderer::debug_view_info(View(k)).help);
+      }
+      host.choices.push_back(std::move(views));
+      host.toggles.push_back({"Wireframe", "The high-level renderer draws the world's triangles as lines.",
+                              [&] { return hlr_renderer->wireframe(); },
+                              [&](bool on) { hlr_renderer->set_wireframe(on); }});
+    }
     host.stats = [&] {
       const auto& gs = kernel.gs().stats();
       char buf[512];

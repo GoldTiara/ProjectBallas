@@ -16,7 +16,8 @@ layout(push_constant) uniform Params {
   vec4 flags;     // x: vertex colours present, y: texture present, z: alpha reference, w: the item's data
   vec4 depth;     // x, y: the GS depth of view distance w is x / w + y; z: environment map coefficient;
                   // w: the material's ambient coefficient
-  vec4 fog;       // x: 1 if the draw is fogged; y: 1 for the building pipeline's prelight; z: 1 with night colours
+  vec4 fog;       // x: 1 if the draw is fogged; y: 1 for the building pipeline's prelight; z: 1 with night colours;
+                  // w: the developer view (hlr_vulkan.h, DebugView)
 } p;
 
 // The frame's globals come first: the fog colour (w: 1 if the world is
@@ -51,6 +52,10 @@ layout(location = 0) out vec2 out_uv;
 layout(location = 1) out vec4 out_colour;
 layout(location = 2) out vec3 out_view_normal;  // for environment maps
 layout(location = 3) out vec4 out_fog;          // the fog colour, and how much of the fragment is kept (a)
+layout(location = 4) out vec4 out_debug;        // the developer views computed per vertex
+
+// Developer views computed here (DebugView in hlr_vulkan.h).
+const int kViewLighting = 3, kViewPrelight = 4, kViewNight = 5, kViewPipelines = 14;
 
 void main() {
 #ifdef SKINNED
@@ -111,4 +116,20 @@ void main() {
     c.rgb = min(light, vec3(1.0));
   }
   out_colour = c * material;
+
+  const int view = int(p.fog.w + 0.5);
+  out_debug = vec4(0.0, 0.0, 0.0, 1.0);
+  if (view == kViewLighting) {
+    out_debug.rgb = c.rgb;
+  } else if (view == kViewPrelight) {
+    out_debug.rgb = p.flags.x > 0.5 ? in_colour.rgb * 2.0 : vec3(1.0);
+  } else if (view == kViewNight) {
+    out_debug.rgb = p.fog.z > 0.5 ? in_night.rgb * 2.0 : vec3(0.0);
+  } else if (view == kViewPipelines) {
+#ifdef SKINNED
+    out_debug.rgb = vec3(0.9, 0.2, 0.9);
+#else
+    out_debug.rgb = p.fog.y > 0.5 ? vec3(1.0, 0.6, 0.15) : ambient.w > 0.5 ? vec3(0.2, 0.85, 0.95) : vec3(0.5);
+#endif
+  }
 }

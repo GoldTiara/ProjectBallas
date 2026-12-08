@@ -378,6 +378,24 @@ void DevMenu::tab_debug(const game::GameStatus& st) {
     if (ImGui::Checkbox(t.label.c_str(), &on)) t.set(on);
     if (!t.help.empty()) help_marker(t.help.c_str());
   }
+  for (const Host::Choice& ch : host_.choices) {
+    ImGui::SeparatorText(ch.label.c_str());
+    if (!ch.help.empty()) {
+      ImGui::TextDisabled("%s", ch.help.c_str());
+    }
+    const int current = ch.get();
+    ImGui::PushID(&ch);
+    if (ImGui::BeginTable("options", 4)) {
+      for (int k = 0; k < int(ch.options.size()); ++k) {
+        ImGui::TableNextColumn();
+        if (ImGui::RadioButton(ch.options[k].c_str(), current == k)) ch.set(k);
+        if (k < int(ch.option_help.size()) && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+          ImGui::SetTooltip("%s", ch.option_help[k].c_str());
+      }
+      ImGui::EndTable();
+    }
+    ImGui::PopID();
+  }
   ImGui::SeparatorText("Game state");
   ImGui::Text("Clock %02d:%02d   weather old %d new %d forced %d", st.hour, st.minute, st.weather_old,
               st.weather_new, st.weather_forced);

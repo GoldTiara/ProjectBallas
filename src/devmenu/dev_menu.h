@@ -23,6 +23,16 @@ struct Host {
     std::function<void(bool)> set;
   };
   std::vector<Toggle> toggles;          // renderer and debug switches (Debug tab)
+  // A choice between named options (Debug tab), such as the renderer's views.
+  struct Choice {
+    std::string label;
+    std::string help;
+    std::vector<std::string> options;
+    std::vector<std::string> option_help;  // one per option, or empty
+    std::function<int()> get;
+    std::function<void(int)> set;
+  };
+  std::vector<Choice> choices;
   std::function<std::string()> stats;   // lines for the Debug tab
   std::string bookmarks_path;           // saved teleport spots ("x y z name" lines); empty: not saved
 };

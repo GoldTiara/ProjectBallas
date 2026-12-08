@@ -59,6 +59,7 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
   vkGetPhysicalDeviceFeatures(d->gpu_, &have);
   d->anisotropy_ = have.samplerAnisotropy;
   d->independent_blend_ = have.independentBlend;
+  d->fill_mode_non_solid_ = have.fillModeNonSolid;
 
   const float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -70,6 +71,7 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
   feats.shaderFloat64 = VK_TRUE;
   feats.samplerAnisotropy = have.samplerAnisotropy;
   feats.independentBlend = have.independentBlend;
+  feats.fillModeNonSolid = have.fillModeNonSolid;
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;

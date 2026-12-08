@@ -135,7 +135,14 @@ game; while it is open the game gets no input. Its tabs:
   (out of story order, so keep a save) or fails the current one.
 - Cutscenes: every cutscene on the disc, played where the player stands.
 - Debug: renderer switches (full colour, radiosity glow, the high-level
-  renderer) and runner statistics.
+  renderer, wireframe), the high-level renderer's views and runner
+  statistics. The views replace the world's shading with one of its parts:
+  albedo, texture, lighting, day and night prelight, normals, matcap, UV,
+  depth, fog, reflection (environment map), mip level, a colour per draw,
+  the pipeline a draw belongs to, and alpha. They need the high-level
+  renderer drawing the world (`--hlr`, F2); the HUD and the colour filter
+  stay on top. `--hlr-debug <view>` and `--hlr-wireframe` set them from the
+  command line (`--hlr-debug matcap`; an unknown name lists the others).
 - Console: the commands behind every button (`help` lists them), e.g.
   `time 22 0`, `weather 8`, `car infernus`, `tp 2495 -1687`, `mission 13`.
 

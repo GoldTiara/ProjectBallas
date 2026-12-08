@@ -59,7 +59,8 @@ struct PushConstants {
   // coefficient; [3]: the material's ambient coefficient.
   float depth[4];
   // [0]: 1 if the draw is fogged; [1]: 1 for the building pipeline's
-  // prelight formula; [2]: 1 if the mesh has night colours.
+  // prelight formula; [2]: 1 if the mesh has night colours; [3]: the
+  // developer view (VulkanRenderer::DebugView).
   float fog[4];
 };
 static_assert(sizeof(PushConstants) == 128);  // Vulkan's guaranteed minimum
@@ -226,6 +227,11 @@ struct VulkanRenderer::Impl {
   VkPipeline blend_pipeline = VK_NULL_HANDLE, blend_skin_pipeline = VK_NULL_HANDLE;
   // Blended with depth writes (cut-out meshes); null without blending.
   VkPipeline cutout_pipeline = VK_NULL_HANDLE, cutout_skin_pipeline = VK_NULL_HANDLE;
+  // Wireframe (developer menu): lines, opaque, with depth writes; null
+  // without the fillModeNonSolid feature.
+  VkPipeline wire_pipeline = VK_NULL_HANDLE, wire_skin_pipeline = VK_NULL_HANDLE;
+  VulkanRenderer::DebugView debug_view = VulkanRenderer::DebugView::kFinal;
+  bool wireframe = false;
   // The frame's per-draw data (vec4s): each item's lights, then a skinned
   // item's bone matrices (three columns each).
   VkDescriptorSetLayout item_layout = VK_NULL_HANDLE;
@@ -272,6 +278,8 @@ struct VulkanRenderer::Impl {
       vkDestroyPipeline(device, blend_skin_pipeline, nullptr);
       vkDestroyPipeline(device, cutout_pipeline, nullptr);
       vkDestroyPipeline(device, cutout_skin_pipeline, nullptr);
+      vkDestroyPipeline(device, wire_pipeline, nullptr);
+      vkDestroyPipeline(device, wire_skin_pipeline, nullptr);
       vkDestroyPipelineLayout(device, layout, nullptr);
       vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       vkDestroyDescriptorSetLayout(device, item_layout, nullptr);
@@ -772,6 +780,30 @@ struct VulkanRenderer::Impl {
         pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_pipeline);
       }
     }
+    if (pr == VK_SUCCESS && dev->fill_mode_non_solid()) {
+      // Wireframe, for the developer menu: optional, so a failure leaves
+      // the renderer without it.
+      rs.polygonMode = VK_POLYGON_MODE_LINE;
+      cba[0] = VkPipelineColorBlendAttachmentState{};
+      cba[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+      cba[1] = cba[0];
+      dss.depthWriteEnable = VK_TRUE;
+      stages[0].module = vs;
+      vis.vertexBindingDescriptionCount = 1;
+      vis.vertexAttributeDescriptionCount = 5;
+      if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &wire_pipeline) == VK_SUCCESS) {
+        stages[0].module = skin_vs;
+        vis.vertexBindingDescriptionCount = 2;
+        vis.vertexAttributeDescriptionCount = 7;
+        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &wire_skin_pipeline) != VK_SUCCESS) {
+          vkDestroyPipeline(device, wire_pipeline, nullptr);
+          wire_pipeline = VK_NULL_HANDLE;
+        }
+      } else {
+        wire_pipeline = VK_NULL_HANDLE;
+      }
+      rs.polygonMode = VK_POLYGON_MODE_FILL;
+    }
     vkDestroyShaderModule(device, skin_vs, nullptr);
     vs_module = vs;
     fs_module = fs;
@@ -1003,6 +1035,41 @@ struct VulkanRenderer::Impl {
 };
 
 VulkanRenderer::VulkanRenderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+const VulkanRenderer::DebugViewInfo& VulkanRenderer::debug_view_info(DebugView v) {
+  static const DebugViewInfo kViews[] = {
+      {"final", "Final", "The game's shading."},
+      {"albedo", "Albedo", "Texture times material colour, without light or fog."},
+      {"texture", "Texture", "The texture alone; untextured meshes are white."},
+      {"lighting", "Lighting", "The light each vertex gets: prelight for buildings, RenderWare's ambient and "
+                               "directional lights for vehicles and peds."},
+      {"prelight", "Prelight (day)", "The day vertex colours baked into the model (0x80 shown as white)."},
+      {"night", "Prelight (night)", "The night vertex colours, where the model has them."},
+      {"normals", "Normals", "Camera-space normals as colour (x red, y green, z blue)."},
+      {"matcap", "Matcap", "Grey clay lit from the camera: reads shapes and normals."},
+      {"uv", "UV", "Texture coordinates (fractional part) in red and green."},
+      {"depth", "Depth", "Distance from the camera, white near, on a log scale."},
+      {"fog", "Fog", "How much of the fog colour each pixel gets (white is all fog)."},
+      {"reflection", "Reflection", "The MatFX environment map added to chrome and paint."},
+      {"mips", "Mip level", "The mipmap level sampled: blue 0, cyan 1, green 2, yellow 3, red 4 and more."},
+      {"draws", "Draws", "A colour per draw (each mesh of each atomic)."},
+      {"pipelines", "Pipelines", "Orange buildings (prelight), cyan lit atomics (vehicles), magenta skinned peds, "
+                                 "grey the rest (sky, effects)."},
+      {"alpha", "Alpha", "The alpha cut-outs and blending use."},
+  };
+  static_assert(sizeof kViews / sizeof kViews[0] == size_t(DebugView::kCount));
+  return kViews[size_t(v) < size_t(DebugView::kCount) ? size_t(v) : 0];
+}
+
+void VulkanRenderer::set_debug_view(DebugView v) {
+  impl_->debug_view = size_t(v) < size_t(DebugView::kCount) ? v : DebugView::kFinal;
+}
+VulkanRenderer::DebugView VulkanRenderer::debug_view() const { return impl_->debug_view; }
+bool VulkanRenderer::set_wireframe(bool on) {
+  impl_->wireframe = on && impl_->wire_pipeline;
+  return impl_->wireframe == on;
+}
+bool VulkanRenderer::wireframe() const { return impl_->wireframe; }
 VulkanRenderer::~VulkanRenderer() = default;
 
 std::unique_ptr<VulkanRenderer> VulkanRenderer::create(const Options& options, std::string* error) {
@@ -1331,6 +1398,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         pc.depth[1] = frame.camera.z_shift;
         pc.depth[3] = 1.0f;
         pc.fog[0] = dr.fogged ? 1.0f : 0.0f;
+        pc.fog[3] = float(d.debug_view);
         vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc,
                            &pc);
         vkCmdDrawIndexed(d.cmd, dr.index_count, 1, dr.first_index, 0, 0);
@@ -1349,6 +1417,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       VkPipeline want = skinned ? d.skin_pipeline : d.pipeline;
       if (pass == Pass::kCutout && d.cutout_pipeline) want = skinned ? d.cutout_skin_pipeline : d.cutout_pipeline;
       if (pass == Pass::kFringe || pass == Pass::kTranslucent) want = skinned ? d.blend_skin_pipeline : d.blend_pipeline;
+      if (d.wireframe) want = skinned ? d.wire_skin_pipeline : d.wire_pipeline;
       if (want != bound_pipeline) {
         vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
         bound_pipeline = want;
@@ -1384,7 +1453,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.fog[0] = frame.fog ? 1.0f : 0.0f;
       pc.fog[1] = dr.building && dr.mesh->vertex_colours ? 1.0f : 0.0f;
       pc.fog[2] = dr.mesh->night_colours ? 1.0f : 0.0f;
-      pc.fog[3] = 0.0f;
+      pc.fog[3] = float(d.debug_view);
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;
