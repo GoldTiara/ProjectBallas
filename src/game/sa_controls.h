@@ -42,11 +42,21 @@ constexpr uint32_t kCamMode = 0x0C;          // int16, the PC build's mode numbe
 // or at kCamAlpha) does not last: the follow camera eases back to the angle
 // the stick last set, which is kept elsewhere (not found yet).
 constexpr uint32_t kCamTrueAlpha = 0xA4;
+// kCamBeta again, in [0, 2 pi): the angle the camera ended its last frame at.
+constexpr uint32_t kCamTrueBeta = 0xA0;
 constexpr uint32_t kCamAlpha = 0xAC;         // vertical angle (radians; negative raises the camera to look down)
 constexpr uint32_t kCamAlphaSpeed = 0xB0;
 constexpr uint32_t kCamBeta = 0xBC;          // horizontal angle (radians, grows as the view turns left)
 constexpr uint32_t kCamBetaSpeed = 0xC0;
+// The view direction (unit vector) and the camera's position, kept in four
+// places (source, its copy, and two points close to it). On foot the follow
+// camera derives its angle from where it stands around the player each
+// frame, so a mouse turn rotates these points about the player too.
+constexpr uint32_t kCamFront = 0x190;
+constexpr uint32_t kCamFollowPoints[] = {0x19C, 0x1A8, 0x1D8, 0x1E4};
 constexpr uint32_t kCamTargetEntity = 0x21C;  // the ped on foot, the vehicle when driving
+constexpr uint32_t kPlaceableMatrix = 0x14;   // CEntity: CMatrix*
+constexpr uint32_t kMatrixPos = 0x30;         // CMatrix: position (x, y, z)
 enum CamMode : int16_t {
   kModeBehindCar = 3, kModeFollowPed = 4, kModeSniper = 7, kModeRocketLauncher = 8, kModeFirstPerson = 16,
   kModeCamOnAString = 18, kModeBehindBoat = 22,

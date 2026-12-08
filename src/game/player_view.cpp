@@ -6,6 +6,8 @@
 #include <numbers>
 
 #include "game/sa_controls.h"
+#include "game/sa_engine.h"
+#include "runtime/dispatch.h"
 #include "runtime/memory.h"
 
 namespace ballas::game {
@@ -62,15 +64,53 @@ PlayerView read_player_view(Context& c) {
 }
 
 void turn_camera(Context& c, float yaw) {
-  if (yaw == 0) return;
+  if (yaw == 0 || !std::isfinite(yaw)) return;
   const uint32_t cam = active_cam(c);
   // The game's beta grows as the view turns left: subtract to turn right.
   float beta = mem::read<float>(c, cam + sc::kCamBeta) - yaw;
   constexpr float kPi = std::numbers::pi_v<float>;
   if (beta > kPi) beta -= 2 * kPi;
   if (beta < -kPi) beta += 2 * kPi;
-  if (!std::isfinite(beta)) return;
   mem::write<float>(c, cam + sc::kCamBeta, beta);
+  mem::write<float>(c, cam + sc::kCamTrueBeta, beta < 0 ? beta + 2 * kPi : beta);
+  // On foot the camera works its angle out again each frame from where it
+  // stands around the player: move it there too, or it eases back to the
+  // old angle (and jumps when the next turn comes).
+  if (mem::read<int16_t>(c, cam + sc::kCamMode) != sc::kModeFollowPed) return;
+  const uint32_t target = mem::read<uint32_t>(c, cam + sc::kCamTargetEntity);
+  if (!plausible(target)) return;
+  const uint32_t matrix = mem::read<uint32_t>(c, target + sc::kPlaceableMatrix);
+  if (!plausible(matrix)) return;
+  const float px = mem::read<float>(c, matrix + sc::kMatrixPos);
+  const float py = mem::read<float>(c, matrix + sc::kMatrixPos + 4);
+  const float cs = std::cos(-yaw), sn = std::sin(-yaw);
+  for (uint32_t point : sc::kCamFollowPoints) {
+    const float x = mem::read<float>(c, cam + point) - px;
+    const float y = mem::read<float>(c, cam + point + 4) - py;
+    mem::write<float>(c, cam + point, px + x * cs - y * sn);
+    mem::write<float>(c, cam + point + 4, py + x * sn + y * cs);
+  }
+  // The view direction (horizontal part) follows the new angle.
+  const float fx = mem::read<float>(c, cam + sc::kCamFront), fy = mem::read<float>(c, cam + sc::kCamFront + 4);
+  const float h = std::sqrt(fx * fx + fy * fy);
+  mem::write<float>(c, cam + sc::kCamFront, -std::cos(beta) * h);
+  mem::write<float>(c, cam + sc::kCamFront + 4, -std::sin(beta) * h);
 }
+
+namespace {
+float g_pending_yaw = 0;
+
+bool on_render_frame(Context& c, uint32_t) {
+  if (g_pending_yaw != 0) {
+    if (read_player_view(c).camera_turnable) turn_camera(c, g_pending_yaw);
+    g_pending_yaw = 0;
+  }
+  return false;
+}
+}  // namespace
+
+void queue_camera_turn(float yaw) { g_pending_yaw += yaw; }
+
+bool install_camera_turn_hook() { return rt::add_entry_hook(0, sa::fn::kRenderFrame, on_render_frame); }
 
 }  // namespace ballas::game

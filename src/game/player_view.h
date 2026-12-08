@@ -31,4 +31,14 @@ PlayerView read_player_view(Context& c);
 // last set.)
 void turn_camera(Context& c, float yaw);
 
+// Mouse look applied once per game frame: queue_camera_turn() adds to a
+// pending turn that a hook at the start of the frame's drawing (after the
+// game logic of that frame) hands to turn_camera(), so a frame gets the
+// whole turn since the last one, whatever the frame rate.
+// install_camera_turn_hook() needs the
+// recompiled code registered (call it once the game runs); without it, turn
+// at the vblank instead.
+void queue_camera_turn(float yaw);
+bool install_camera_turn_hook();
+
 }  // namespace ballas::game

@@ -570,6 +570,7 @@ int main(int argc, char** argv) {
   // doing, read from the game (known executable only), and the mouse turns
   // the camera.
   std::unique_ptr<input::PcControls> pc_controls;
+  bool camera_turn_hooked = false;
   if (have_window && settings.control_scheme == "pc") {
     if (ver) {
       pc_controls = std::make_unique<input::PcControls>(input::PcControlsOptions{
@@ -672,7 +673,12 @@ int main(int argc, char** argv) {
       const game::PlayerView view = game::read_player_view(c);
       const input::PcControls::Output out =
           pc_controls->update(display.take_host_input(), view.activity, view.camera_turnable);
-      if (view.camera_turnable) game::turn_camera(c, out.yaw);
+      // The turn waits for the game's next frame (game/player_view.h).
+      if (!camera_turn_hooked) camera_turn_hooked = game::install_camera_turn_hook();
+      if (view.camera_turnable) {
+        if (camera_turn_hooked) game::queue_camera_turn(out.yaw);
+        else game::turn_camera(c, out.yaw);
+      }
       in = merge(in, merge(out.pad, display.gamepad_pad()));
       display.set_mouse_captured(view.activity != input::Activity::Menu);
     } else if (have_window) {

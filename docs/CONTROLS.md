@@ -26,7 +26,15 @@ does the same on the host:
    speed on foot and in vehicles; a vehicle camera then swings back behind
    the vehicle by itself, as with the stick. Earlier the vehicle cameras got
    the mouse as a stick push, which the game's dead zone and turn
-   acceleration made feel slower than on foot. Vertical motion, and all
+   acceleration made feel slower than on foot. On foot the camera works its
+   angle out again every frame from where it stands around the player, so
+   the turn also rotates the camera's position points (+0x19C, +0x1A8,
+   +0x1D8, +0x1E4) and the horizontal part of its view direction (+0x190)
+   about the player; with only the angle written, the camera eased back
+   each frame and jumped as the next turn came, more so while walking. The
+   turn is applied once per game frame, at the start of its drawing
+   (`kRenderFrame`, after that frame's logic), with everything the mouse
+   moved since the last frame. Vertical motion, and all
    mouse motion while aiming, pushes the right stick: the follow camera
    eases its vertical angle back to the one the stick last set (kept
    somewhere not found yet), so only the stick moves it for good. The
@@ -113,6 +121,7 @@ noted. Names follow the PC build where the layout matches it.
 | `CPad::Pads[0].NewState` | `0x7016C0` | int16s that were 0 / 255 with L1 up / held and -128 with the right stick left: sticks at +0..+6, L1 at +8 as in the PC `CControllerState`. A second copy follows at `0x7016E8`. |
 | `TheCamera` | `0x6FF090` | The active cam index is the byte at +0x59, multiplied by 0x238 (`((i*9)*8-i)*8`) in many functions (e.g. `0x1343D0`); the cams start at +0x174. |
 | `CCam` mode, angles | +0x0C, +0xAC / +0xBC | With the right stick held, beta (+0xBC) moved and its speed (+0xC0) was non-zero; the mode is 4 (follow ped) on foot and 18 (on a string) on the bike, as on PC. Alpha (+0xAC, speed +0xB0) moved with the stick's Y between -1.4835 and 0.7854. |
+| `CCam` position and view direction | +0x19C, +0x1A8, +0x1D8, +0x1E4 / +0x190 | Comparing RAM after a right-stick turn with no turn: besides beta, true beta (+0xA0) and beta speed, these points moved around the player and the front vector's x, y became (-cos beta, -sin beta). Rotating them about the player with a mouse turn made the turn last exactly (1.0 radian queued, 1.0 kept), standing and walking. |
 | `CCam` target entity | +0x21C | The only pointer in the camera that changed from the player ped to the bike when getting on. |
 | `CWorld::Players` | `0x70A160` | Holds the player ped's address; referenced by many functions with a stride of 0x1BC (`((i*8-i)*16-i)*4`, e.g. `0x13F848`). |
 | `CPed` in-vehicle flag, vehicle | +0x4A4 bit 8, +0x5CC | Bit 8 of the flags word set once seated (not while getting on), the vehicle pointer set at the same time. The vehicle's +0x468 points back at the ped (its driver). |
@@ -121,6 +130,7 @@ noted. Names follow the PC build where the layout matches it.
 
 Not found yet: where the follow camera keeps the vertical angle the stick set
 (writing alpha, true alpha at +0xA4, the copies at `0x665A04`, gp + 0x554 and
-the camera's front vector does not last; the game eases back within about 20
+the camera's front vector does not last; moving the camera's position points
+up or down with it, as for the horizontal turn, is the next thing to try; the game eases back within about 20
 vblanks). Finding it would let the mouse move the camera vertically directly
 too.
