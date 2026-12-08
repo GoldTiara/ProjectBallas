@@ -2,9 +2,10 @@
 //
 // High-resolution shadow of GS local memory, shared by the draw and display
 // shaders. Local memory stays exactly as on hardware; next to it every 16- or
-// 32-bit pixel a primitive draws keeps scale x scale sub-samples, so frames
-// and the textures made from them can be shown and sampled at a higher
-// resolution.
+// 32-bit pixel a primitive draws keeps sx x sy sub-samples (sy the scale, sx
+// as many or more for frames shown wider than 4:3), stored row by row
+// (index sv * sx + su), so frames and the textures made from them can be
+// shown and sampled at a higher resolution.
 //
 // A pixel's shadow is addressed by its slot, its byte address / 2. The stamp
 // of a slot records the memory value the sub-samples were drawn with; they
