@@ -144,6 +144,8 @@ class FrameCollector {
   void im3d_transform(uint32_t vertices, uint32_t count, uint32_t matrix);
   bool im3d_render(uint32_t type, uint32_t indices, uint32_t count);
   bool batch_flush(uint32_t batch);
+  // The water batch at `batch` drawn with `count` elements: as batch_flush.
+  bool water_flush(uint32_t batch, uint32_t count);
   void scene_end() { phase_ = ImmediateBatch::kPost; }
 
   // The last complete frame, or nullptr before the first one.

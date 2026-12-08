@@ -73,7 +73,9 @@ struct ImmediateBatch {
   RenderStates states;
   std::vector<ImmediateVertex> vertices;
   std::vector<uint32_t> indices;  // into vertices, a list of lines or triangles
-  uint32_t source = 0;            // the batch type (game batch) or 0 (Im3D)
+  // The batch type (game batch), kWaterSource plus the type (water batch)
+  // or 0 (Im3D).
+  uint32_t source = 0;
   bool replaced = false;          // the game skipped drawing it
 };
 
@@ -94,6 +96,9 @@ bool read_im3d_vertices(const Guest& g, uint32_t vertices, uint32_t count, uint3
 bool read_im3d_primitive(const Guest& g, uint32_t type, uint32_t indices, uint32_t count,
                          const std::vector<ImmediateVertex>& vertices, ImmediateBatch& out);
 
+// ImmediateBatch::source for the water batch: this plus its type.
+constexpr uint32_t kWaterSource = 0x100;
+
 // True for the game batch types read_batch understands (sprites, triangles).
 bool batch_type_known(uint32_t type);
 
@@ -101,5 +106,15 @@ bool batch_type_known(uint32_t type);
 // elements) into triangles. Sprites become quads facing the camera.
 // False for an empty batch or a type batch_type_known rejects.
 bool read_batch(const Guest& g, uint32_t batch, const CameraInfo& camera, ImmediateBatch& out);
+
+// True for the water batch types read_water_batch understands (2 and 3, the
+// sea's quads).
+bool water_type_known(uint32_t type);
+
+// Reads `count` elements of the water batch at `batch` (fn::kQuadBatchRender's
+// arguments point at its elements) into triangles, two a quad, as the
+// water's vertex program builds them. False for a type water_type_known
+// rejects.
+bool read_water_batch(const Guest& g, uint32_t batch, uint32_t count, ImmediateBatch& out);
 
 }  // namespace ballas::hlr

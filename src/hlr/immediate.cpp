@@ -71,7 +71,9 @@ bool immediate_taken(const ImmediateBatch& b) {
   switch (b.phase) {
     case ImmediateBatch::kBackground:
     case ImmediateBatch::kScene: return true;
-    case ImmediateBatch::kWorld: return b.source != 0 && batch_type_known(b.source);
+    case ImmediateBatch::kWorld:
+      if (b.source >= kWaterSource) return water_type_known(b.source - kWaterSource);
+      return b.source != 0 && batch_type_known(b.source);
     default: return false;
   }
 }
@@ -160,6 +162,45 @@ bool read_batch(const Guest& g, uint32_t batch, const CameraInfo& camera, Immedi
         out.vertices.push_back(v);
       }
     }
+  }
+  return true;
+}
+
+bool water_type_known(uint32_t type) { return type == 2 || type == 3; }
+
+bool read_water_batch(const Guest& g, uint32_t batch, uint32_t count, ImmediateBatch& out) {
+  if (!g.valid(batch, off::kWaterBatchType + 4)) return false;
+  const uint32_t type = g.u32(batch + off::kWaterBatchType);
+  if (count == 0 || count > off::kWaterBatchMax || !water_type_known(type)) return false;
+  out.primitive = ImmediateBatch::kTriangles;
+  out.source = kWaterSource + type;
+  out.vertices.clear();
+  out.indices.clear();
+  out.vertices.reserve(count * 4);
+  out.indices.reserve(count * 6);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t e = batch + off::kWaterBatchElements + i * off::kWaterQuadSize;
+    const float x = g.f32(e), y = g.f32(e + 4), w = g.f32(e + 8), h = g.f32(e + 12);
+    const float u = g.f32(e + off::kWaterQuadUV), v = g.f32(e + off::kWaterQuadUV + 4);
+    const float du = g.f32(e + off::kWaterQuadUV + 8), dv = g.f32(e + off::kWaterQuadUV + 12);
+    const uint32_t colour = g.u32(e + off::kWaterQuadColour);
+    // The corners in the order of the heights: (x, y), (x, y + h),
+    // (x + w, y + h), (x + w, y).
+    static constexpr float kCorner[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    const uint32_t first = uint32_t(out.vertices.size());
+    for (int k = 0; k < 4; ++k) {
+      ImmediateVertex vtx;
+      vtx.pos[0] = x + kCorner[k][0] * w;
+      vtx.pos[1] = y + kCorner[k][1] * h;
+      vtx.pos[2] = g.f32(e + off::kWaterQuadHeights + 4 * k);
+      vtx.colour = colour;
+      vtx.uv[0] = u + kCorner[k][0] * du;
+      vtx.uv[1] = v + kCorner[k][1] * dv;
+      out.vertices.push_back(vtx);
+    }
+    // The vertex program's two triangles: (x, y + h), (x, y), (x + w, y + h)
+    // and (x + w, y + h), (x, y), (x + w, y).
+    for (uint32_t k : {1u, 0u, 2u, 2u, 0u, 3u}) out.indices.push_back(first + k);
   }
   return true;
 }

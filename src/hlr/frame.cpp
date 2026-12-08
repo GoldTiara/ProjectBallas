@@ -70,6 +70,14 @@ bool on_batch_flush(Context& c, uint32_t) {
   return true;
 }
 
+bool on_quad_batch_render(Context& c, uint32_t) {
+  const uint32_t elements = c.gpr[4].uw[0];
+  if (!g_collector || elements != sa::var::kWaterBatch + off::kWaterBatchElements) return false;
+  if (!g_collector->water_flush(sa::var::kWaterBatch, c.gpr[5].uw[0])) return false;
+  c.gpr[2].ud[0] = 1;  // TRUE, as it returns once drawn; its caller empties the batch
+  return true;
+}
+
 bool on_atomic_render(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t atomic = c.gpr[4].uw[0];
@@ -106,7 +114,7 @@ const HookEntry kHooks[] = {
     {sa::fn::kRenderListA, on_world_point},           {sa::fn::kRenderStateSet, on_render_state},
     {sa::fn::kRenderSkyBackground, on_sky_background}, {sa::fn::kSceneEnd, on_scene_end},
     {sa::fn::kIm3DTransform, on_im3d_transform},       {sa::fn::kIm3DRenderIndexed, on_im3d_render},
-    {sa::fn::kBatchFlush, on_batch_flush},
+    {sa::fn::kBatchFlush, on_batch_flush},            {sa::fn::kQuadBatchRender, on_quad_batch_render},
 };
 }  // namespace
 
@@ -227,6 +235,13 @@ bool FrameCollector::batch_flush(uint32_t addr) {
   ImmediateBatch batch;
   if (!building_.has_camera || !read_batch(g_, addr, building_.camera, batch)) return false;
   return add_immediate(std::move(batch));
+}
+
+bool FrameCollector::water_flush(uint32_t batch, uint32_t count) {
+  if (!frames_) return false;
+  ImmediateBatch b;
+  if (!read_water_batch(g_, batch, count, b)) return false;
+  return add_immediate(std::move(b));
 }
 
 bool FrameCollector::add_immediate(ImmediateBatch&& batch) {

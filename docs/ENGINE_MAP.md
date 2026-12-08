@@ -444,11 +444,30 @@ calls), subdivides each quad recursively by distance (`0x185890`) and
 emits the pieces through `0x185DD0`, which adds them with `0x3C5360` to a
 second primitive batch at `0x83D510` (count at +0x00, elements of 96
 bytes from +0x10, at most 24, element type at +0x910; `0x3C5AC0` changes
-the type and `0x3C59C0` reserves an element). An element holds four
-corner positions (two floats each, from +0x00), an RGBA8 colour at +0x20
-and two UV pairs at +0x30 and +0x38; the height and the waves are left to
-the vertex program. `0x3C58F0` flushes the batch through `0x3C6860`,
-which runs pipeline `0xC7A0C0` (object setup `0x3C6640`, mesh `0x3C6060`).
+the type and `0x3C59C0` reserves an element). The water adds type 2
+elements (`0x3C5360`) and type 3 ones (`0x3C5590`, from `0x185878`);
+types 0 and 1 (`0x3C5480` from `0x184DD4`, `0x3C5750` from `0x1849B0`)
+have other layouts, did not occur at the pier and stay with the GS. Both water
+types hold the same quad: x, y, width and height (floats) at +0x00; u and
+v at the (x, y) corner and the change in u and v across the quad at +0x10;
+an RGBA8 colour at +0x20; and four corner heights at +0x30, for the
+corners (x, y), (x, y + h), (x + w, y + h) and (x + w, y). Type 3 also
+fills +0x40 to +0x5F, which is never uploaded. `0x3C58F0` flushes the
+batch through `0x3C5900` (and `0x3C5AC0` and `0x3C5BA0` when the type
+changes or it fills up), which all call `0x3C6860` (elements, count, 0,
+primitive). That runs pipeline `0xC7A0C0` (object setup `0x3C6640`, mesh
+`0x3C6060`), whose instancing uploads per quad the first qword, the
+colour, the heights, a qword of zeros and the UVs (five VU quadwords, 12
+quads a call).
+
+Its vertex program (485 instructions) only expands each quad into two
+triangles, (x, y + h), (x, y), (x + w, y + h) and (x + w, y + h), (x, y),
+(x + w, y), with the heights as z, the quad's colour on every corner
+(times about 0.5 from VU address 1019, so 255 is the GS's 1.0) and STQ
+from the UVs with q = 1; it then transforms, clips and fogs them like the
+other pipelines. The waves are already in the heights the CPU computes;
+on calm water they are 0. The high-level renderer reads these quads at
+`0x3C6860` (`hlr::read_water_batch`).
 The far sea plane is drawn the same way at the end of `0x182850`
 (`0x189080`).
 
@@ -462,10 +481,9 @@ variation and the wind bend) to a batch at `0x847600` with `0x48CC80`, and
 updates it each frame from `0x243728`, with the camera position stored at
 `0x847590`.
 
-Both stay with the GS for now: the GS draws them after the merge, depth
+The plants stay with the GS for now: it draws them after the merge, depth
 tested against the world the high-level renderer wrote, at the output
-resolution, and with `--hlr-ab` at the pier the sea matches between the
-two renderers. Porting them means decoding their vertex programs.
+resolution. Porting them means decoding their vertex program.
 
 ## HUD and 2D
 
@@ -496,9 +514,8 @@ stretched on a 16:9 screen. The widescreen fix squeezes them (see
 - Which of the unnamed entity-list and effect functions is which (roads,
   particles, HUD). The next captures should cover peds close up and the
   HUD on screen.
-- The water's vertex program (pipeline `0xC7A0C0`): how it turns the
-  96-byte quads into waves, and where the water's colour and texture
-  scroll come from.
+- Where the water's colour and texture scroll come from (the CPU side,
+  `0x182850`).
 - Where the light colours come from (the time cycle and each entity's
   brightness), the extra point lights, and the vehicle environment map.
   The building pipeline's colour constants are mapped (see "Building

@@ -48,6 +48,9 @@ constexpr uint32_t kDayAlphaGp = 0x0C4C;
 constexpr uint32_t kBuildingAmbientGp = 0xFFFFD080u;
 // The game's primitive batch (sprites, triangles; flushed by fn::kBatchFlush).
 constexpr uint32_t kBatch = 0x00836CF0;
+// The water's quad batch (ENGINE_MAP.md, "Water and plants"), drawn by
+// fn::kQuadBatchRender.
+constexpr uint32_t kWaterBatch = 0x0083D510;
 // Screen shape. 0x1130D0 sets the aspect ratio (float, gp + 0xFC) the
 // camera is set up with (fn::kCameraSize): 16:9 when the options menu's
 // widescreen flag (byte) is set, else 5:4 when the byte at 0x6FF0CD is set
@@ -88,6 +91,7 @@ constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): upload
 constexpr uint32_t kRenderSkyBackground = 0x002EDD70;  // the sky gradient, just before kRenderFrame
 constexpr uint32_t kSceneEnd = 0x00246ED0;             // called right after kRenderFrame returns
 constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the game's primitive batch, empties it
+constexpr uint32_t kQuadBatchRender = 0x003C6860;      // (elements, count, 0, primitive): draws a quad batch's elements
 // Camera.
 constexpr uint32_t kRwCameraSetViewWindow = 0x0033DB50;  // (camera, RwV2d*)
 constexpr uint32_t kRwCameraSetFarClipPlane = 0x0033DD98;  // (camera, f12 distance)
@@ -219,6 +223,18 @@ constexpr uint32_t kSpriteSize = 40;
 // Batch types 8 and 9: triangles, 60 bytes: three positions, three UV
 // pairs (s16, 4.12), three RGBA8.
 constexpr uint32_t kTriangleSize = 60;
+// The water's quad batch (var::kWaterBatch): a count, 96-byte elements
+// from +0x10 (at most 24) and the type. A type 2 or 3 element is a quad on
+// the sea: x, y, width, height (floats); u, v at the (x, y) corner and the UV
+// change across the quad; RGBA8 at +0x20; the heights at the corners
+// (x, y), (x, y + h), (x + w, y + h), (x + w, y) at +0x30.
+constexpr uint32_t kWaterBatchElements = 0x10;
+constexpr uint32_t kWaterBatchType = 0x910;
+constexpr uint32_t kWaterBatchMax = 24;
+constexpr uint32_t kWaterQuadSize = 96;
+constexpr uint32_t kWaterQuadUV = 0x10;
+constexpr uint32_t kWaterQuadColour = 0x20;
+constexpr uint32_t kWaterQuadHeights = 0x30;
 // RwIm3DVertex (PS2): position, normal, RGBA8 at +0x0C, u, v.
 constexpr uint32_t kIm3DVertexSize = 36;
 constexpr uint32_t kIm3DVertexColour = 0x0C;

@@ -1249,9 +1249,41 @@ void test_immediate() {
   CHECK(hlr::immediate_taken(t));
   t.source = 3;
   CHECK(!hlr::immediate_taken(t));
+  t.source = hlr::kWaterSource + 2;
+  CHECK(hlr::immediate_taken(t));
+  t.source = hlr::kWaterSource + 1;
+  CHECK(!hlr::immediate_taken(t));
   t.phase = hlr::ImmediateBatch::kPost;
   t.source = 1;
   CHECK(!hlr::immediate_taken(t));
+
+  // The water batch: quads of x, y, width, height, UVs, a colour and four
+  // corner heights, two triangles each.
+  const uint32_t water = 0xE000;
+  const uint32_t q = water + off::kWaterBatchElements + off::kWaterQuadSize;  // the second quad
+  r.w32(water + off::kWaterBatchType, 2);
+  wf(q, 100);
+  wf(q + 4, -200);
+  wf(q + 8, 10);
+  wf(q + 12, 20);
+  wf(q + off::kWaterQuadUV, 0.5f);
+  wf(q + off::kWaterQuadUV + 4, 1);
+  wf(q + off::kWaterQuadUV + 8, 2);
+  wf(q + off::kWaterQuadUV + 12, 4);
+  r.w32(q + off::kWaterQuadColour, 0xDE616133u);
+  for (uint32_t k = 0; k < 4; ++k) wf(q + off::kWaterQuadHeights + 4 * k, float(k));
+  hlr::ImmediateBatch w;
+  CHECK(hlr::read_water_batch(r.guest(), water, 2, w));
+  CHECK(w.source == hlr::kWaterSource + 2 && w.vertices.size() == 8 && w.indices.size() == 12);
+  // Corner 2 of the second quad is (x + w, y + h) at height 2.
+  const hlr::ImmediateVertex& c = w.vertices[6];
+  CHECK(c.pos[0] == 110.0f && c.pos[1] == -180.0f && c.pos[2] == 2.0f && c.uv[0] == 2.5f && c.uv[1] == 5.0f &&
+        c.colour == 0xDE616133u);
+  CHECK(w.indices[6] == 5 && w.indices[7] == 4 && w.indices[8] == 6 && w.indices[11] == 7);
+  r.w32(water + off::kWaterBatchType, 0);  // another layout
+  CHECK(!hlr::read_water_batch(r.guest(), water, 2, w));
+  r.w32(water + off::kWaterBatchType, 3);
+  CHECK(!hlr::read_water_batch(r.guest(), water, 25, w));  // more than the batch holds
 }
 
 }  // namespace hlr_test
