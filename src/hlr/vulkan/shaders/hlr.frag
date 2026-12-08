@@ -26,7 +26,9 @@ layout(location = 1) out uint out_gs_depth;
 void main() {
   vec4 c = in_colour;
   if (p.flags.y > 0.5) c *= texture(tex, in_uv);
-  if (c.a < p.flags.z) discard;
+  // Alpha test: keep alpha >= z when z > 0 (cut-out meshes), alpha < -z
+  // when z < 0 (their fringe, drawn afterwards without depth writes).
+  if (p.flags.z > 0.0 ? c.a < p.flags.z : (p.flags.z < 0.0 && c.a >= -p.flags.z)) discard;
   if (p.depth.z > 0.0) {
     // RenderWare's environment map: a sphere map looked up with the
     // normal in camera space, added in proportion to the coefficient.

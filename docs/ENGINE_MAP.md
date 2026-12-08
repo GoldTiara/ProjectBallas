@@ -247,6 +247,9 @@ memory) splits each V4-16 colour into its day byte (low) and night byte
     a   = mix(day alpha, night alpha, 1 - [gp + 0xC4C]) * material alpha
 
 The variant for RGBA prelight (V4-8) is the same without the night colour.
+Meshes are drawn with blending on and TEST 0x5140B: alpha test GEQUAL 0x40
+(one half) with AFAIL FB_ONLY, so texels below one half still blend their
+colour in but write no depth, which gives foliage its soft edges.
 The GS then modulates the texture by the colour with 128 as 1.0, so on a
 textured mesh the prelight comes out at byte / 255 times the material
 colour, as it does untextured, while the ambient term counts twice as much

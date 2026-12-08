@@ -224,6 +224,8 @@ struct VulkanRenderer::Impl {
   // writes. They need independentBlend when the GS depth target is on, since
   // an integer target cannot blend; without it they are drawn opaque.
   VkPipeline blend_pipeline = VK_NULL_HANDLE, blend_skin_pipeline = VK_NULL_HANDLE;
+  // Blended with depth writes (cut-out meshes); null without blending.
+  VkPipeline cutout_pipeline = VK_NULL_HANDLE, cutout_skin_pipeline = VK_NULL_HANDLE;
   // The frame's per-draw data (vec4s): each item's lights, then a skinned
   // item's bone matrices (three columns each).
   VkDescriptorSetLayout item_layout = VK_NULL_HANDLE;
@@ -268,6 +270,8 @@ struct VulkanRenderer::Impl {
       vkDestroyPipeline(device, skin_pipeline, nullptr);
       vkDestroyPipeline(device, blend_pipeline, nullptr);
       vkDestroyPipeline(device, blend_skin_pipeline, nullptr);
+      vkDestroyPipeline(device, cutout_pipeline, nullptr);
+      vkDestroyPipeline(device, cutout_skin_pipeline, nullptr);
       vkDestroyPipelineLayout(device, layout, nullptr);
       vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
       vkDestroyDescriptorSetLayout(device, item_layout, nullptr);
@@ -747,9 +751,20 @@ struct VulkanRenderer::Impl {
       cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
       cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
       cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
+      // Cut out: blended, but writing depth and GS depth (unblended).
+      pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &cutout_skin_pipeline);
+      if (pr == VK_SUCCESS) {
+        stages[0].module = vs;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.vertexAttributeDescriptionCount = 5;
+        pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &cutout_pipeline);
+        stages[0].module = skin_vs;
+        vis.vertexBindingDescriptionCount = 2;
+        vis.vertexAttributeDescriptionCount = 7;
+      }
       cba[1] = VkPipelineColorBlendAttachmentState{};  // the GS depth keeps what is behind
       dss.depthWriteEnable = VK_FALSE;
-      pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_skin_pipeline);
+      if (pr == VK_SUCCESS) pr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &blend_skin_pipeline);
       if (pr == VK_SUCCESS) {
         stages[0].module = vs;
         vis.vertexBindingDescriptionCount = 1;
@@ -1324,16 +1339,16 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     };
     draw_immediates(false);
     bound = nullptr;
-    bool after_drawn = false;  // the batches after the world go before translucent atomics
-    for (const Draw& dr : draws) {
-      if (dr.translucent && !after_drawn) {
-        draw_immediates(true);
-        after_drawn = true;
-        bound = nullptr;
-        bound_pipeline = VK_NULL_HANDLE;
-      }
-      const VkPipeline want = dr.translucent ? (dr.geo->skinned ? d.blend_skin_pipeline : d.blend_pipeline)
-                                             : (dr.geo->skinned ? d.skin_pipeline : d.pipeline);
+    // How a draw is drawn: opaque; cut out (a texture with transparent
+    // texels: blended, writing depth where alpha is at least one half);
+    // the cut-out meshes' fringe (blended, the texels below one half,
+    // without depth writes); translucent (blended, no depth writes).
+    enum class Pass { kOpaque, kCutout, kFringe, kTranslucent };
+    auto draw_one = [&](const Draw& dr, Pass pass) {
+      const bool skinned = dr.geo->skinned;
+      VkPipeline want = skinned ? d.skin_pipeline : d.pipeline;
+      if (pass == Pass::kCutout && d.cutout_pipeline) want = skinned ? d.cutout_skin_pipeline : d.cutout_pipeline;
+      if (pass == Pass::kFringe || pass == Pass::kTranslucent) want = skinned ? d.blend_skin_pipeline : d.blend_pipeline;
       if (want != bound_pipeline) {
         vkCmdBindPipeline(d.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
         bound_pipeline = want;
@@ -1341,7 +1356,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       if (dr.geo != bound) {
         const VkBuffer bufs[2] = {dr.geo->vertices.buffer, dr.geo->vertices.buffer};
         const VkDeviceSize offs[2] = {0, dr.geo->skin_offset};
-        vkCmdBindVertexBuffers(d.cmd, 0, dr.geo->skinned ? 2 : 1, bufs, offs);
+        vkCmdBindVertexBuffers(d.cmd, 0, skinned ? 2 : 1, bufs, offs);
         vkCmdBindIndexBuffer(d.cmd, dr.geo->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         bound = dr.geo;
       }
@@ -1359,7 +1374,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       for (int k = 0; k < 4; ++k) pc.material[k] = float((dr.colour >> (8 * k)) & 0xFF) / 255.0f;
       pc.flags[0] = dr.mesh->vertex_colours ? 1.0f : 0.0f;
       pc.flags[1] = dr.textured ? 1.0f : 0.0f;
-      pc.flags[2] = dr.alpha ? 0.5f : 0.0f;
+      // Alpha test: keep alpha >= z when positive, alpha < -z when negative.
+      pc.flags[2] = !dr.alpha || pass == Pass::kTranslucent ? 0.0f : pass == Pass::kFringe ? -0.5f : 0.5f;
       pc.flags[3] = float(dr.block);
       pc.depth[0] = frame.camera.z_scale;
       pc.depth[1] = frame.camera.z_shift;
@@ -1368,12 +1384,31 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       pc.fog[0] = frame.fog ? 1.0f : 0.0f;
       pc.fog[1] = dr.building && dr.mesh->vertex_colours ? 1.0f : 0.0f;
       pc.fog[2] = dr.mesh->night_colours ? 1.0f : 0.0f;
+      pc.fog[3] = 0.0f;
       vkCmdPushConstants(d.cmd, d.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
       vkCmdDrawIndexed(d.cmd, dr.mesh->index_count, 1, dr.mesh->first_index, dr.mesh->vertex_offset, 0);
       ++stats_.draws;
       stats_.triangles += dr.mesh->index_count / 3;
+    };
+    // The draws are sorted opaque, cut out, translucent. The fringes go
+    // after every cut-out mesh has written its depth, then the batches
+    // after the world point, then translucent meshes.
+    bool after_drawn = false;
+    auto finish_world = [&] {
+      if (after_drawn) return;
+      after_drawn = true;
+      if (d.cutout_pipeline)
+        for (const Draw& dr : draws)
+          if (dr.alpha && !dr.translucent) draw_one(dr, Pass::kFringe);
+      draw_immediates(true);
+      bound = nullptr;
+      bound_pipeline = VK_NULL_HANDLE;
+    };
+    for (const Draw& dr : draws) {
+      if (dr.translucent) finish_world();
+      draw_one(dr, dr.translucent ? Pass::kTranslucent : dr.alpha ? Pass::kCutout : Pass::kOpaque);
     }
-    if (!after_drawn) draw_immediates(true);
+    finish_world();
   }
   vkCmdEndRenderPass(d.cmd);
   VkBufferImageCopy copy{};
