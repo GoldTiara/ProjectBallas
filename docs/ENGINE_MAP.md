@@ -344,6 +344,32 @@ the world with a small bias towards the camera, without depth writes, and
 leaving the GS depth as the world wrote it. Im3D after the world point
 and everything after the frame function stays with the game for now.
 
+## Post effects: colour filter and radiosity
+
+After the frame function, `0x2469F8` calls `0x246EE0`, which ends with the
+post effects (`0x514210`, 2000 calls in a dawn frame). Its colour filter is
+`0x51A670(pass1, pass2)`, two `RwRGBA` passed by value from the time cycle
+((0x70, 0x69, 0x5F, 0x7B) and (0x86, 0x54, 0x07, 0x7E) at 06:30). It builds
+its own GIF packets, each pass as 20 sprites 32 pixels wide over the
+640x448 frame:
+
+1. Copy the frame (page 0x46) into a second buffer (page 0xD2, PSMZ24,
+   FBMSK 0xFF000000), texture modulated by 0x7F7F7F: B = frame * 127/128.
+2. Draw B over the frame, modulated by pass 1's RGB, with ALPHA
+   (Cs - 0) * 0x80 / 128 + 0: frame = B * pass1 / 128.
+3. Draw B again offset by one texel (u, v + 1), modulated by pass 2's RGB,
+   with ALPHA (Cs - 0) * FIX / 128 + Cd and FIX = pass 2's alpha:
+   frame += B' * pass2 / 128 * alpha2 / 128, clamped to 255.
+
+So per channel the filter is about frame * (pass1 + pass2 * alpha2 / 128) /
+128, with a one-pixel blur in the second term: at dawn about (2.0, 1.5,
+0.7), the warm, bright look. The radiosity glow follows: the frame is
+copied to page 0xD2 again, halved twice (sprites reading it from texel 2),
+darkened by a fixed colour with ALPHA (Cd - Cs) * 1 + Cd on the quarter-size
+copy, and added back over the frame with FIX 0x11 from a quarter-size
+texture (`Gs::is_radiosity_glow` recognises these sprites for the fix that
+drops them). The HUD is drawn after both, by `0x2B00B0` from `0x246FC0`.
+
 ## Camera
 
 The game's `Scene` is at `0x66CA78`: the `RpWorld` and then the `RwCamera`
@@ -381,6 +407,5 @@ colour filter.
   brightness), the extra point lights, and the vehicle environment map.
   The building pipeline's colour constants are mapped (see "Building
   colours"), but not the code that computes them from the time cycle.
-- The colour filter and the distant-scene blur, which the PC port does in
-  shaders. The colour filter runs between `0x246ED0` and `0x246FC0` (see the
-  frame's DMA packet above).
+- The distant-scene blur, and where the post effects' other modes
+  (night vision, infrared, the heat haze) are chosen in `0x514210`.
