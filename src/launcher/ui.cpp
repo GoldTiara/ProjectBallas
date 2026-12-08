@@ -383,6 +383,9 @@ struct Ui {
     ImGui::SliderInt("Draw distance", &s.draw_distance, 100, 300, "%d%%");
     ImGui::SameLine();
     ImGui::TextColored(kDim, "of the game's own; farther costs the GS more unless --hlr draws the world");
+    ImGui::Checkbox("High-level renderer (experimental)", &s.high_level_renderer);
+    ImGui::SameLine();
+    ImGui::TextColored(kDim, "draws the world natively, as --hlr; needed for the debug views in the F1 menu");
     ImGui::SetNextItemWidth(200);
     ImGui::InputInt("Window width", &s.window_width, 64, 256);
     ImGui::SetNextItemWidth(200);

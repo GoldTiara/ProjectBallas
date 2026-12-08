@@ -1692,13 +1692,15 @@ static void test_settings() {
   s.mods = {"one", "two"};
   CHECK(s.draw_distance == 100);  // default: the game's own
   s.draw_distance = 180;
+  CHECK(!s.high_level_renderer);  // default: the GS draws the world
+  s.high_level_renderer = true;
   s.write(ini);
   Ini back;
   CHECK(back.parse(ini.str(), &err));
   Settings t;
   t.read(back);
   CHECK(t.iso_path == s.iso_path && t.fix(fix_id::kRemoveRadiosityHalo) && t.fix(fix_id::kSkipMovies));
-  CHECK(t.mods == s.mods && t.draw_distance == 180);
+  CHECK(t.mods == s.mods && t.draw_distance == 180 && t.high_level_renderer);
   CHECK(back.get_or("video", "mystery", "") == "keep");  // unknown keys survive
   for (const FixInfo& f : fixes()) CHECK(find_fix(f.id) == &f);
 

@@ -347,6 +347,7 @@ int main(int argc, char** argv) {
   // come out right on top. F2 switches back to the game's own world.
   // --hlr-view instead shows the high-level renderer's own image (a debug
   // view: world only); F2 switches between it and the PS2 renderer's.
+  if (settings.high_level_renderer) hlr_on = true;  // the launcher's switch, same as --hlr
   const bool hlr_merge = hlr_on && !hlr_view;
   // One Vulkan device for the GS backend and the high-level renderer, so the
   // merged world never leaves the GPU.
