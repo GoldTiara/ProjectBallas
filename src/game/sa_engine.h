@@ -48,6 +48,15 @@ constexpr uint32_t kDayAlphaGp = 0x0C4C;
 constexpr uint32_t kBuildingAmbientGp = 0xFFFFD080u;
 // The game's primitive batch (sprites, triangles; flushed by fn::kBatchFlush).
 constexpr uint32_t kBatch = 0x00836CF0;
+// Screen shape. 0x1130D0 sets the aspect ratio (float, gp + 0xFC) the
+// camera is set up with (fn::kCameraSize): 16:9 when the options menu's
+// widescreen flag (byte) is set, else 5:4 when the byte at 0x6FF0CD is set
+// (it is in normal play), else 4:3. In widescreen the game still draws a
+// 640x448 frame, squeezed for a TV that stretches it, with its HUD squeezed
+// to match.
+constexpr uint32_t kWidescreenFlag = 0x007004EF;
+constexpr uint32_t kNarrowAspectFlag = 0x006FF0CD;
+constexpr uint32_t kAspectRatioGp = 0x00FC;
 }  // namespace var
 
 // Functions.
@@ -74,6 +83,9 @@ constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): upload
 constexpr uint32_t kRenderSkyBackground = 0x002EDD70;  // the sky gradient, just before kRenderFrame
 constexpr uint32_t kSceneEnd = 0x00246ED0;             // called right after kRenderFrame returns
 constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the game's primitive batch, empties it
+// Camera.
+constexpr uint32_t kRwCameraSetViewWindow = 0x0033DB50;  // (camera, RwV2d*)
+constexpr uint32_t kCameraSize = 0x00111F50;  // (camera, rect, f12 tan of half the x view, f13 aspect)
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)
 constexpr uint32_t kAtomicRenderOther = 0x00291CA0;

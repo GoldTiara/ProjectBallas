@@ -70,6 +70,7 @@ struct Display::Impl {
   PadInput gamepad_input;
   input::HostInput host;
   bool want_mouse_captured = false;
+  float aspect = 4.0f / 3.0f;  // of the picture on screen, width over height
   VkInstance instance = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
@@ -524,12 +525,13 @@ struct Display::Impl {
     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
 
-    // Scale to fit, keeping the 4:3 picture.
+    // Scale to fit, keeping the picture's shape (4:3, or 16:9 for the
+    // game's widescreen mode).
     const float sw = float(swap_extent.width), sh = float(swap_extent.height);
-    float dw = sw, dh = sw * 3.0f / 4.0f;
+    float dw = sw, dh = sw / aspect;
     if (dh > sh) {
       dh = sh;
-      dw = sh * 4.0f / 3.0f;
+      dw = sh * aspect;
     }
     const int32_t x0 = int32_t((sw - dw) / 2), y0 = int32_t((sh - dh) / 2);
     VkImageBlit blit{};
@@ -757,6 +759,10 @@ PadInput Display::gamepad_pad() const { return impl_->gamepad_input; }
 void Display::set_mouse_captured(bool captured) {
   impl_->want_mouse_captured = captured;
   impl_->update_mouse_capture();
+}
+
+void Display::set_aspect(float aspect) {
+  if (aspect > 0.5f && aspect < 4.0f) impl_->aspect = aspect;
 }
 
 void Display::set_overlay(std::function<void()> draw) { impl_->overlay_draw = std::move(draw); }

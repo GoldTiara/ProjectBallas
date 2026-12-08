@@ -387,6 +387,17 @@ and +0x90 (1677758.75 and -2050.5): the GS depth of a point at view distance
 w is zScale / w + zShift, about 0xFFF971 at the near plane and 1678 at the
 far one.
 
+`0x111F50` (camera, rect, f12, f13) sets the camera's view window through
+`RwCameraSetViewWindow` (`0x33DB50`) to (f12, f12 / f13): f12 is the tan
+of half the horizontal view (from the field of view at gp - 0x6570, in
+degrees) and f13 the aspect ratio, which `0x1130D0` reads into gp + 0xFC
+each frame: 16:9 when the options menu's widescreen byte (`0x7004EF`) is
+set, else 5:4 when the byte at `0x6FF0CD` is (it is in normal play), else
+4:3; one caller passes 4:3 itself. So the game's widescreen mode keeps the
+horizontal view and narrows the vertical one. In that mode it still draws
+640x448, for a TV that stretches the picture, and squeezes the weapon icon,
+clock and money to match, but not the radar or the zone names.
+
 Fog is RenderWare's: with the fog render state on (`RwRenderStateSet`
 state 14), a vertex keeps all of its colour up to the camera's fog distance
 and none of it at the far plane, linearly between, and the rest is the fog

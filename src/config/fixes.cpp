@@ -15,6 +15,10 @@ constexpr FixInfo kFixes[] = {
      "gets less of that glow, which shows as a dark halo around characters against a bright sky. This drops the "
      "glow, as PCSX2's patch for this game does. Off by default: the glow is part of the game's look.",
      FixKind::Fix, false, true},
+    {fix_id::kWidescreen, "Widescreen",
+     "Turns on the game's own 16:9 mode (made for widescreen TVs, with the HUD drawn to match) and shows the picture "
+     "at 16:9, with the view widened at the sides instead of cut at the top and bottom as the PS2 did.",
+     FixKind::Enhancement, true, true},
     {fix_id::kSkipMovies, "Skip movies",
      "Skips the intro and other movies, which cannot play yet (there is no MPEG-2 decoder).", FixKind::Workaround,
      true, false},

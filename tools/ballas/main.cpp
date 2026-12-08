@@ -42,6 +42,7 @@
 #include "hlr/frame.h"
 #include "hlr/vulkan/hlr_vulkan.h"
 #include "game/patches.h"
+#include "game/widescreen.h"
 #include "game/player_view.h"
 #include "iop/hle_servers.h"
 #include "iop/pad.h"
@@ -350,6 +351,9 @@ int main(int argc, char** argv) {
   }
   bool hlr_replace = hlr_merge;
   const hlr::Guest guest(c.rdram, kRdramSize);
+  // Widescreen (fix widescreen): the game's 16:9 mode, shown at the shape it draws for.
+  game::Widescreen widescreen(c);
+  widescreen.set_enabled(settings.fix(config::fix_id::kWidescreen));
   std::unique_ptr<hlr::FrameCollector> hlr_frames;
   std::unique_ptr<hlr::VulkanRenderer> hlr_renderer;
   hlr::SceneCache hlr_cache;
@@ -400,6 +404,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
               }
             }
+            display.set_aspect(widescreen.aspect());
             int hw = 0, hh = 0;
             if (hlr_view && hlr_render(hw, hh)) return display.present(hlr_image.data(), hw, hh);
             return display.present(rgba, w, h);
@@ -455,6 +460,8 @@ int main(int argc, char** argv) {
                             [&](bool on) { kernel.gs().set_full_colour(full_colour = on); }});
     host.toggles.push_back({"PS2 radiosity glow", "The game's bloom-like radiosity pass (fix remove_radiosity_halo off).",
                             [&] { return radiosity; }, [&](bool on) { kernel.gs().set_radiosity(radiosity = on); }});
+    host.toggles.push_back({"Widescreen", "The game's 16:9 mode with a wider view (fix widescreen).",
+                            [&] { return widescreen.enabled(); }, [&](bool on) { widescreen.set_enabled(on); }});
     if (hlr_frames)
       host.toggles.push_back({"High-level renderer draws the world", "Same as F2.", [&] { return hlr_replace; },
                               [&](bool on) { hlr_frames->set_replace(hlr_replace = on); }});
@@ -551,6 +558,8 @@ int main(int argc, char** argv) {
     // The recompiled code registers its functions at boot: hook them after.
     if (hlr_frames && !hlr_hooked) hlr_hooked = hlr_frames->install();
     if (!dev_bridge.installed()) dev_bridge.install();
+    widescreen.install();
+    widescreen.tick();
     dev_tools.tick();
     for (auto& [when, command] : dev_commands)
       if (!command.empty() && kernel.stats().vblanks >= when) {

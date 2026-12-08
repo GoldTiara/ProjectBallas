@@ -35,6 +35,7 @@ namespace fix_id {
 inline constexpr std::string_view kFullColour = "full_colour";
 inline constexpr std::string_view kRemoveRadiosityHalo = "remove_radiosity_halo";
 inline constexpr std::string_view kSkipMovies = "skip_movies";
+inline constexpr std::string_view kWidescreen = "widescreen";
 }  // namespace fix_id
 
 }  // namespace ballas::config

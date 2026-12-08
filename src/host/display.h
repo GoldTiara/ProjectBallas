@@ -28,6 +28,11 @@ class Display {
   // once the window has been closed.
   bool present(const uint32_t* rgba, int width, int height);
 
+  // The shape the frame is shown at, width over height: 4:3 by default, 16:9
+  // when the game draws for a widescreen TV (squeezed horizontally, as the
+  // PS2 sent it to the TV to stretch).
+  void set_aspect(float aspect);
+
   // Handles window events; returns false once the user closed the window.
   bool pump_events();
 
