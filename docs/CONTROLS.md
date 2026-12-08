@@ -79,6 +79,11 @@ pixel) and `invert_mouse_y`. The scheme needs the known executable
 | menus | Esc, Backspace, right mouse | back (Triangle) |
 | menus | Q / E, Tab, F | L1 / R1, Square, Circle |
 
+Keys and mouse buttons held when the pause menu opens or closes are ignored
+until released. Esc goes back in the menu (Triangle), which closes it from the
+top level; without this, the same Esc still held when play resumed pressed
+Start and paused again, in a loop.
+
 A mouse wheel notch becomes a press of 3 vblanks followed by a 3-vblank gap,
 so the game (30 frames a second) sees each one; at most 4 notches queue.
 

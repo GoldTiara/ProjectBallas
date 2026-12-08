@@ -70,10 +70,12 @@ static void test_contexts() {
   // Esc opens the pause menu; in the menu it goes back and Enter selects.
   out = pc.update(keys({key::kEscape}), Activity::OnFoot, false);
   CHECK(out.pad.buttons == PadInput::kStart);
+  pc.update(HostInput{}, Activity::Menu, false);  // released as the menu opens
   out = pc.update(keys({key::kEscape}), Activity::Menu, false);
   CHECK(out.pad.buttons == PadInput::kTriangle);
   out = pc.update(keys({key::kReturn}), Activity::Menu, false);
   CHECK(out.pad.buttons == PadInput::kCross);
+  pc.update(HostInput{}, Activity::OnFoot, false);
   out = pc.update(keys({key::kReturn}), Activity::OnFoot, false);
   CHECK(out.pad.buttons == PadInput::kTriangle);
 }
@@ -162,7 +164,32 @@ static void test_player_view() {
   CHECK(mem::read<float>(c, cam + sc::kCamBeta) > 2.5f);
 }
 
+// Esc closes the pause menu (Triangle at its top level); still held when
+// play resumes, it must not pause again until it is pressed anew.
+static void test_menu_edges() {
+  input::PcControls pc;
+  auto out = pc.update(keys({key::kEscape}), Activity::OnFoot, false);
+  CHECK(out.pad.buttons == PadInput::kStart);
+  // The menu opens while Esc is still down: no Triangle yet.
+  out = pc.update(keys({key::kEscape}), Activity::Menu, false);
+  CHECK(out.pad.buttons == 0);
+  out = pc.update(HostInput{}, Activity::Menu, false);
+  out = pc.update(keys({key::kEscape}), Activity::Menu, false);
+  CHECK(out.pad.buttons == PadInput::kTriangle);
+  // The menu closed under the held Esc: no Start.
+  out = pc.update(keys({key::kEscape}), Activity::OnFoot, false);
+  CHECK(out.pad.buttons == 0);
+  out = pc.update(HostInput{}, Activity::OnFoot, false);
+  out = pc.update(keys({key::kEscape}), Activity::OnFoot, false);
+  CHECK(out.pad.buttons == PadInput::kStart);
+  // Getting into a car does not drop a held W.
+  out = pc.update(keys({key::kW}), Activity::OnFoot, false);
+  out = pc.update(keys({key::kW}), Activity::Driving, false);
+  CHECK(out.pad.buttons & PadInput::kCross);
+}
+
 int main() {
+  test_menu_edges();
   test_contexts();
   test_mouse();
   test_wheel();

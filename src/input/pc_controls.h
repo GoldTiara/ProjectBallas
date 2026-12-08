@@ -92,6 +92,11 @@ class PcControls {
   PcControlsOptions options_;
   WheelPulse wheel_up_, wheel_down_;
   float stick_vx_ = 0, stick_vy_ = 0;  // smoothed mouse speed for the right stick
+  // Keys held across the pause menu opening or closing, ignored until
+  // released.
+  bool in_menu_ = false;
+  std::bitset<256> held_keys_;
+  uint8_t held_mouse_ = 0;
 };
 
 // The scheme's keys in words, for the launcher's key list.

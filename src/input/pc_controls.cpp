@@ -146,7 +146,23 @@ bool PcControls::WheelPulse::step() {
   return false;
 }
 
-PcControls::Output PcControls::update(const HostInput& in, Activity activity, bool direct_camera) {
+PcControls::Output PcControls::update(const HostInput& raw, Activity activity, bool direct_camera) {
+  // Keys and buttons held when the pause menu opens or closes stay unused
+  // until released: Esc goes back in the menu (Triangle), which closes it
+  // from the top level, and the same Esc still held would then pause again
+  // (Start) as soon as play resumes.
+  const bool menu_now = activity == Activity::Menu;
+  if (menu_now != in_menu_) {
+    held_keys_ = raw.keys;
+    held_mouse_ = raw.mouse_buttons;
+    in_menu_ = menu_now;
+  }
+  held_keys_ &= raw.keys;
+  held_mouse_ &= raw.mouse_buttons;
+  HostInput in = raw;
+  in.keys &= ~held_keys_;
+  in.mouse_buttons &= uint8_t(~held_mouse_);
+
   Output out;
   PadInput& pad = out.pad;
   // Wheel notches queue presses (at most a few, so a fast spin does not keep
