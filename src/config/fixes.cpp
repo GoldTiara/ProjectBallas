@@ -13,8 +13,8 @@ constexpr FixInfo kFixes[] = {
     {fix_id::kRemoveRadiosityHalo, "Remove the radiosity halo",
      "The game adds a blurred, brightened copy of the frame back over it (radiosity). Next to dark objects the sky "
      "gets less of that glow, which shows as a dark halo around characters against a bright sky. This drops the "
-     "glow, as PCSX2's patch for this game does.",
-     FixKind::Fix, true, true},
+     "glow, as PCSX2's patch for this game does. Off by default: the glow is part of the game's look.",
+     FixKind::Fix, false, true},
     {fix_id::kSkipMovies, "Skip movies",
      "Skips the intro and other movies, which cannot play yet (there is no MPEG-2 decoder).", FixKind::Workaround,
      true, false},
