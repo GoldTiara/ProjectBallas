@@ -25,6 +25,7 @@
 #include "hlr/camera.h"
 #include "hlr/guest.h"
 #include "hlr/immediate.h"
+#include "hlr/plants.h"
 #include "hlr/ps2_geometry.h"
 #include "hlr/ps2_texture.h"
 #include "hlr/skin.h"
@@ -146,6 +147,9 @@ class FrameCollector {
   bool batch_flush(uint32_t batch);
   // The water batch at `batch` drawn with `count` elements: as batch_flush.
   bool water_flush(uint32_t batch, uint32_t count);
+  // The plant pipeline drawing `count` ground triangle records (fn::kPlantRender)
+  // with the gp register `gp`: as batch_flush.
+  bool plants(uint32_t records, uint32_t count, uint32_t gp);
   void scene_end() { phase_ = ImmediateBatch::kPost; }
 
   // The last complete frame, or nullptr before the first one.
@@ -179,6 +183,8 @@ class FrameCollector {
   ImmediateBatch::Phase phase_ = ImmediateBatch::kPost;
   std::vector<ImmediateVertex> im3d_vertices_;
   std::vector<ImmediateBatch> background_;  // drawn before the frame function: the next frame's
+  PlantPlacer plants_;
+  bool plants_failed_ = false;  // the plant program could not be loaded
   bool add_immediate(ImmediateBatch&& batch);
 };
 

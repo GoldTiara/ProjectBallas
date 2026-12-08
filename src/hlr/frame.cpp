@@ -78,6 +78,12 @@ bool on_quad_batch_render(Context& c, uint32_t) {
   return true;
 }
 
+bool on_plant_render(Context& c, uint32_t) {
+  if (!g_collector || !g_collector->plants(c.gpr[4].uw[0], c.gpr[5].uw[0], c.gpr[28].uw[0])) return false;
+  c.gpr[2].ud[0] = 1;  // TRUE, as it returns once drawn
+  return true;
+}
+
 bool on_atomic_render(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t atomic = c.gpr[4].uw[0];
@@ -115,6 +121,7 @@ const HookEntry kHooks[] = {
     {sa::fn::kRenderSkyBackground, on_sky_background}, {sa::fn::kSceneEnd, on_scene_end},
     {sa::fn::kIm3DTransform, on_im3d_transform},       {sa::fn::kIm3DRenderIndexed, on_im3d_render},
     {sa::fn::kBatchFlush, on_batch_flush},            {sa::fn::kQuadBatchRender, on_quad_batch_render},
+    {sa::fn::kPlantRender, on_plant_render},
 };
 }  // namespace
 
@@ -241,6 +248,31 @@ bool FrameCollector::water_flush(uint32_t batch, uint32_t count) {
   if (!frames_) return false;
   ImmediateBatch b;
   if (!read_water_batch(g_, batch, count, b)) return false;
+  return add_immediate(std::move(b));
+}
+
+bool FrameCollector::plants(uint32_t records, uint32_t count, uint32_t gp) {
+  if (!frames_ || plants_failed_) return false;
+  if (!plants_.loaded() && !plants_.load_program(g_, sa::var::kPlantProgram)) {
+    plants_failed_ = true;
+    return false;
+  }
+  PlantInputs in;
+  in.records = records;
+  in.count = count;
+  // The cards the program has: the pipeline only sends them again when
+  // they change, so the last ones sent.
+  in.table = g_.u32(gp + sa::var::kPlantTableGp);
+  for (int k = 0; k < 3; ++k) in.camera[k] = g_.f32(sa::var::kPlantCamera + 4 * k);
+  // As 0x48BFA0 sends the fade: one within the near squared distance, down
+  // to zero at the far one.
+  const float near = g_.f32(gp + sa::var::kPlantFadeNearGp), far = g_.f32(gp + sa::var::kPlantFadeFarGp);
+  if (!(far > near)) return false;
+  in.fade[0] = far / (far - near);
+  in.fade[1] = -1.0f / (far - near);
+  in.wind = g_.f32(gp + sa::var::kPlantWindGp);
+  ImmediateBatch b;
+  if (!plants_.place(g_, in, b)) return false;
   return add_immediate(std::move(b));
 }
 

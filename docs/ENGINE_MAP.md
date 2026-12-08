@@ -481,9 +481,39 @@ variation and the wind bend) to a batch at `0x847600` with `0x48CC80`, and
 updates it each frame from `0x243728`, with the camera position stored at
 `0x847590`.
 
-The plants stay with the GS for now: it draws them after the merge, depth
-tested against the world the high-level renderer wrote, at the output
-resolution. Porting them means decoding their vertex program.
+The batch holds a count (+0x00), at most 48 records from +0x04, and a
+type (+0xFC4, 0 to 3) that picks one of four card tables (pointers at
++0xFC8 to +0xFD4); `0x48CF70` changes the type and `0x48CF10` reserves a
+record. `0x48CA90` (records, count, table or 0, 0) stores the table at
+gp + 0x1368 and, when it is not 0, has the pipeline send it again with the
+program's constants (`0x48BFA0`): to VU address 733 a GIF tag template (a
+strip of four textured, fogged, blended vertices a loop: ST, then RGBAQ
+once, then ST and XYZ2 four times), to 734 the fade (far / (far - near),
+-1 / (far - near), from the squared distances at gp - 0x31A4 and
+gp - 0x31A8), the wind sway (gp + 0x134C) and 1, to 735 the camera
+position from `0x847590` and a flag that has the program turn the cards
+into floats, and from 736 the table: 192 quadwords of s16 in 1/4096ths,
+four models of eight cards, each card four corners and two UV quadwords.
+The records go up six quadwords each (`0x48BE48`): the corners with
++0x50, +0x4C and a packed word (model times 48 in bits 11 and up, the plant
+count below), the colour, +0x28 to +0x34, and +0x40 to +0x48 with the seed
+(+0x3C and +0x3D packed the same way).
+
+The program (584 instructions, in the DMA packet at `0x5D2600`) seeds the
+vertex unit's random number generator from each record and scatters its
+plant count over the triangle (a square root for even spread), eight at a
+time, picking a card of the model, a size, a colour and a sway for each;
+sixteen plants at a time it builds their cards (with the wind bending the
+tops and the fade in the alpha), projects them and kicks them. Many
+random numbers are drawn only to be thrown away, so where the plants go
+depends on the program's exact sequence.
+
+The high-level renderer draws both. The plants are placed by running that
+program itself on a private vertex unit (`hlr::PlantPlacer`): the records,
+cards and constants laid out as the pipeline sends them, and a projection
+of its own that keeps world coordinates in the output (x and y over w, w
+from z, and the depth giving w back), so the GIF packets it kicks hold
+the cards in world space to a few millimetres.
 
 ## HUD and 2D
 

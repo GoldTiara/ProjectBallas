@@ -73,8 +73,8 @@ struct ImmediateBatch {
   RenderStates states;
   std::vector<ImmediateVertex> vertices;
   std::vector<uint32_t> indices;  // into vertices, a list of lines or triangles
-  // The batch type (game batch), kWaterSource plus the type (water batch)
-  // or 0 (Im3D).
+  // The batch type (game batch), kWaterSource plus the type (water batch),
+  // kPlantSource (plants) or 0 (Im3D).
   uint32_t source = 0;
   bool replaced = false;          // the game skipped drawing it
 };

@@ -44,6 +44,7 @@ add_library(ballas_core STATIC
   src/hlr/camera.cpp
   src/hlr/frame.cpp
   src/hlr/immediate.cpp
+  src/hlr/plants.cpp
   src/hlr/ps2_geometry.cpp
   src/hlr/ps2_texture.cpp
   src/hlr/skin.cpp

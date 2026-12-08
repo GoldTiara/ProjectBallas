@@ -51,6 +51,18 @@ constexpr uint32_t kBatch = 0x00836CF0;
 // The water's quad batch (ENGINE_MAP.md, "Water and plants"), drawn by
 // fn::kQuadBatchRender.
 constexpr uint32_t kWaterBatch = 0x0083D510;
+// The plants (ENGINE_MAP.md, "Water and plants"): the DMA packet that loads
+// their pipeline's vertex program (static, in the ELF's data), and the
+// camera position the plants fade from.
+constexpr uint32_t kPlantProgram = 0x005D2600;
+constexpr uint32_t kPlantCamera = 0x00847590;
+// The card table the last plant draw used (pointer), the plants' fade
+// (squared distances, floats: fully drawn within the near one, gone at the
+// far one) and the wind sway (float).
+constexpr uint32_t kPlantTableGp = 0x1368;
+constexpr uint32_t kPlantFadeNearGp = 0xFFFFCE5Cu;
+constexpr uint32_t kPlantFadeFarGp = 0xFFFFCE58u;
+constexpr uint32_t kPlantWindGp = 0x134C;
 // Screen shape. 0x1130D0 sets the aspect ratio (float, gp + 0xFC) the
 // camera is set up with (fn::kCameraSize): 16:9 when the options menu's
 // widescreen flag (byte) is set, else 5:4 when the byte at 0x6FF0CD is set
@@ -91,6 +103,7 @@ constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): upload
 constexpr uint32_t kRenderSkyBackground = 0x002EDD70;  // the sky gradient, just before kRenderFrame
 constexpr uint32_t kSceneEnd = 0x00246ED0;             // called right after kRenderFrame returns
 constexpr uint32_t kBatchFlush = 0x003C5000;           // (batch): draws the game's primitive batch, empties it
+constexpr uint32_t kPlantRender = 0x0048CA90;          // (records, count, cards or 0, 0): draws ground triangles' plants
 constexpr uint32_t kQuadBatchRender = 0x003C6860;      // (elements, count, 0, primitive): draws a quad batch's elements
 // Camera.
 constexpr uint32_t kRwCameraSetViewWindow = 0x0033DB50;  // (camera, RwV2d*)
@@ -235,6 +248,13 @@ constexpr uint32_t kWaterQuadSize = 96;
 constexpr uint32_t kWaterQuadUV = 0x10;
 constexpr uint32_t kWaterQuadColour = 0x20;
 constexpr uint32_t kWaterQuadHeights = 0x30;
+// A plant record (fn::kPlantRender): a ground triangle's three corners
+// (+0x00, +0x0C, +0x18), the model (u16, +0x24) and plant count (u16, +0x26,
+// a multiple of 8), scale and its variation, an RGBA8 colour (+0x38), a seed
+// (+0x3C), and more floats the program reads (+0x28 to +0x34, +0x40 to
+// +0x50). The game batches at most 48.
+constexpr uint32_t kPlantRecordSize = 84;
+constexpr uint32_t kPlantBatchMax = 48;
 // RwIm3DVertex (PS2): position, normal, RGBA8 at +0x0C, u, v.
 constexpr uint32_t kIm3DVertexSize = 36;
 constexpr uint32_t kIm3DVertexColour = 0x0C;

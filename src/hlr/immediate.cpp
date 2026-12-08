@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "game/sa_engine.h"
+#include "hlr/plants.h"
 
 namespace ballas::hlr {
 
@@ -72,6 +73,7 @@ bool immediate_taken(const ImmediateBatch& b) {
     case ImmediateBatch::kBackground:
     case ImmediateBatch::kScene: return true;
     case ImmediateBatch::kWorld:
+      if (b.source == kPlantSource) return true;
       if (b.source >= kWaterSource) return water_type_known(b.source - kWaterSource);
       return b.source != 0 && batch_type_known(b.source);
     default: return false;

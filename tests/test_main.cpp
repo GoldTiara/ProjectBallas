@@ -1284,6 +1284,33 @@ void test_immediate() {
   CHECK(!hlr::read_water_batch(r.guest(), water, 2, w));
   r.w32(water + off::kWaterBatchType, 3);
   CHECK(!hlr::read_water_batch(r.guest(), water, 25, w));  // more than the batch holds
+
+  // Plants: taken after the world point. The placer loads a program from
+  // a DMA packet of MPG codes; this one only ends (NOP pairs, the second
+  // with the E bit), so it kicks nothing and places nothing.
+  t.phase = hlr::ImmediateBatch::kWorld;
+  t.source = hlr::kPlantSource;
+  CHECK(hlr::immediate_taken(t));
+  const uint32_t packet = 0xD000;
+  r.w32(packet, 2);  // a tag of two quadwords
+  r.w32(packet + 8, 0);
+  r.w32(packet + 12, 0x4A020000u);  // MPG of two pairs at 0
+  for (uint32_t k = 0; k < 2; ++k) {
+    r.w32(packet + 16 + 8 * k, 0x8000033Cu);                      // lower: NOP
+    r.w32(packet + 20 + 8 * k, k == 1 ? 0x400002FFu : 0x000002FFu);  // upper: NOP, then with E
+  }
+  hlr::PlantPlacer placer;
+  CHECK(!placer.loaded());
+  CHECK(placer.load_program(r.guest(), packet) && placer.loaded());
+  hlr::PlantInputs pin;
+  pin.records = 0xC000;
+  pin.count = 1;
+  pin.table = 0xC100;
+  hlr::ImmediateBatch pb;
+  CHECK(!placer.place(r.guest(), pin, pb) && pb.vertices.empty());
+  pin.count = off::kPlantBatchMax + 1;  // more than the game batches
+  CHECK(!placer.place(r.guest(), pin, pb));
+  CHECK(!placer.load_program(r.guest(), 0x20000000u));  // not in memory
 }
 
 }  // namespace hlr_test
