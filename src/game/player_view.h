@@ -17,16 +17,16 @@ struct PlayerView {
   input::Activity activity = input::Activity::OnFoot;
   int16_t camera_mode = -1;   // the active CCam's mode, -1 if unknown
   int32_t vehicle_subclass = -1;  // when in a vehicle (sa::controls::VehicleSubclass)
-  // The active camera follows the player on foot and takes its angles from
-  // the stick: turn_camera() can steer it.
+  // The active camera follows the player (on foot or in their vehicle) and
+  // takes its angles from the stick: turn_camera() can steer it.
   bool camera_turnable = false;
 };
 
 PlayerView read_player_view(Context& c);
 
 // Turns the active camera sideways by yaw (radians, positive to the right),
-// when read_player_view() said it can. The game's own stick-driven turn
-// speed is cleared, so the turn stops when the mouse does. (The vertical
+// when read_player_view() said it can. The game keeps its own turn speed,
+// so a vehicle camera goes on following the vehicle. (The vertical
 // angle is left to the stick: the game eases it back to the angle the stick
 // last set.)
 void turn_camera(Context& c, float yaw);

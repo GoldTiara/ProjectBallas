@@ -665,6 +665,10 @@ int main(int argc, char** argv) {
     }
     PadInput in = pad_script.at(kernel.stats().vblanks);
     if (pc_controls) {
+      // Read the mouse every vblank, not only when a frame is shown: at a
+      // low frame rate it would otherwise reach the game a frame late, in
+      // uneven steps.
+      display.pump_events();
       const game::PlayerView view = game::read_player_view(c);
       const input::PcControls::Output out =
           pc_controls->update(display.take_host_input(), view.activity, view.camera_turnable);

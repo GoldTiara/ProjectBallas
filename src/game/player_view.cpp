@@ -47,10 +47,17 @@ PlayerView read_player_view(Context& c) {
       default: v.activity = input::Activity::Driving; break;
     }
   }
-  // Mouse look steers the camera that follows the player on foot; other
-  // modes (aiming, vehicles, cutscenes) get the mouse as a stick.
-  v.camera_turnable = v.activity == input::Activity::OnFoot && v.camera_mode == sc::kModeFollowPed &&
-                      mem::read<uint32_t>(c, cam + sc::kCamTargetEntity) == ped;
+  // Mouse look steers the camera that follows the player on foot or their
+  // vehicle (which swings back behind the vehicle by itself, as with the
+  // stick); other modes (aiming, cutscenes, fixed cameras) get the mouse as
+  // a stick.
+  const uint32_t target = mem::read<uint32_t>(c, cam + sc::kCamTargetEntity);
+  if (v.activity == input::Activity::OnFoot)
+    v.camera_turnable = v.camera_mode == sc::kModeFollowPed && target == ped;
+  else if (v.activity != input::Activity::Menu)
+    v.camera_turnable = (v.camera_mode == sc::kModeCamOnAString || v.camera_mode == sc::kModeBehindCar ||
+                         v.camera_mode == sc::kModeBehindBoat) &&
+                        target == vehicle;
   return v;
 }
 
@@ -64,7 +71,6 @@ void turn_camera(Context& c, float yaw) {
   if (beta < -kPi) beta += 2 * kPi;
   if (!std::isfinite(beta)) return;
   mem::write<float>(c, cam + sc::kCamBeta, beta);
-  mem::write<float>(c, cam + sc::kCamBetaSpeed, 0.0f);
 }
 
 }  // namespace ballas::game

@@ -49,7 +49,7 @@ constexpr uint32_t kCamBetaSpeed = 0xC0;
 constexpr uint32_t kCamTargetEntity = 0x21C;  // the ped on foot, the vehicle when driving
 enum CamMode : int16_t {
   kModeBehindCar = 3, kModeFollowPed = 4, kModeSniper = 7, kModeRocketLauncher = 8, kModeFirstPerson = 16,
-  kModeCamOnAString = 18,
+  kModeCamOnAString = 18, kModeBehindBoat = 22,
 };
 
 // Limits of the follow camera's vertical angle when the stick tilts it

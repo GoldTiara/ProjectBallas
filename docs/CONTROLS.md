@@ -19,12 +19,20 @@ does the same on the host:
 2. `input::PcControls` (`src/input/pc_controls.*`, no SDL, unit tested in
    `tests/test_input.cpp`) turns the keys and mouse into the pad buttons that
    do each job in that context.
-3. The mouse turns the camera. On foot, with the camera following the player,
-   sideways motion is written straight into the camera's horizontal angle, so
-   it turns exactly as far as the mouse moves, like on PC. Vertical motion,
-   and all mouse motion in vehicles and while aiming, pushes the right stick:
-   the follow camera eases its vertical angle back to the one the stick last
-   set (kept somewhere not found yet), so only the stick moves it for good.
+3. The mouse turns the camera. When the camera follows the player, on foot
+   (mode 4) or in their vehicle (modes 3, 18 and 22, aimed at the vehicle),
+   sideways motion is written straight into the camera's horizontal angle,
+   so it turns exactly as far as the mouse moves, like on PC, at the same
+   speed on foot and in vehicles; a vehicle camera then swings back behind
+   the vehicle by itself, as with the stick. Earlier the vehicle cameras got
+   the mouse as a stick push, which the game's dead zone and turn
+   acceleration made feel slower than on foot. Vertical motion, and all
+   mouse motion while aiming, pushes the right stick: the follow camera
+   eases its vertical angle back to the one the stick last set (kept
+   somewhere not found yet), so only the stick moves it for good. The
+   window's events are read every vblank, not only when a frame is shown,
+   so at a low frame rate the mouse still reaches the game on its next
+   frame.
 4. The window hides the pointer and uses relative mouse motion while the game
    runs; it lets the pointer go in the pause menu, in the developer menu (F1)
    and when the window loses focus.

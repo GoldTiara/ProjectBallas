@@ -142,7 +142,10 @@ static void test_player_view() {
   mem::write<uint32_t>(c, vehicle + sc::kVehicleSubclass, sc::kBmx);
   mem::write<int16_t>(c, cam + sc::kCamMode, sc::kModeCamOnAString);
   v = game::read_player_view(c);
-  CHECK(v.activity == Activity::Cycling && !v.camera_turnable);
+  CHECK(v.activity == Activity::Cycling && !v.camera_turnable);  // the camera still looks at the ped
+  mem::write<uint32_t>(c, cam + sc::kCamTargetEntity, vehicle);
+  v = game::read_player_view(c);
+  CHECK(v.activity == Activity::Cycling && v.camera_turnable);
   mem::write<uint32_t>(c, vehicle + sc::kVehicleSubclass, sc::kHeli);
   CHECK(game::read_player_view(c).activity == Activity::Flying);
   mem::write<uint32_t>(c, vehicle + sc::kVehicleSubclass, sc::kAutomobile);
@@ -158,7 +161,7 @@ static void test_player_view() {
   mem::write<float>(c, cam + sc::kCamBetaSpeed, 0.3f);
   game::turn_camera(c, 0.25f);
   CHECK(std::fabs(mem::read<float>(c, cam + sc::kCamBeta) - 0.75f) < 1e-6f);
-  CHECK(mem::read<float>(c, cam + sc::kCamBetaSpeed) == 0.0f);
+  CHECK(mem::read<float>(c, cam + sc::kCamBetaSpeed) == 0.3f);  // the game's own follow speed stays
   mem::write<float>(c, cam + sc::kCamBeta, -3.0f);
   game::turn_camera(c, 0.5f);
   CHECK(mem::read<float>(c, cam + sc::kCamBeta) > 2.5f);
