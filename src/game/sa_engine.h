@@ -31,6 +31,19 @@ constexpr uint32_t kVehicleColoursGp = 0x09E4;
 // draws it; the skin pipeline's light setup (0x3A98C0) reads them.
 constexpr uint32_t kAmbientLightGp = 0x00CC;
 constexpr uint32_t kDirectionalLightGp = 0x00D0;
+// More directional lights for the same entity (cutscenes light their actors
+// and props with a few): their count at gp + 0xD4, the RpLight pointers in
+// the array at kExtraLights. The light setup adds them after the first.
+constexpr uint32_t kExtraLightCountGp = 0x00D4;
+constexpr uint32_t kExtraLights = 0x00679BF0;
+// The light setup's two flags (bytes at gp - 0x3510 and gp - 0x350C). The
+// generic pipeline's setup (0x3A9B60) always uploads the lights and sets
+// them to 0 and to whether the geometry is lit. The skinned pipelines' setup
+// (0x3A9BA0) uploads them only when the first is set (0x3AAF60 sets it while
+// the game renders its entity lists) or the second is clear, then sets them
+// to 0 and 1; otherwise the vertex unit keeps the lights it last got.
+constexpr uint32_t kLightsChangedGp = 0xFFFFCAF0;
+constexpr uint32_t kLightsLoadedGp = 0xFFFFCAF4;
 // gp - 0x2C4C: the offset in an RpMaterial of the vehicle pipeline's
 // environment map plugin data (a pointer; 0 means the defaults at
 // kEnvMapDefaults). The vehicle mesh callback (0x5073C0) reads it.
@@ -123,7 +136,13 @@ namespace pipe {
 constexpr uint32_t kBuilding = 0x00C7A2FC;   // most world atomics; callbacks 0x4CF770 / 0x4CEF00 / 0x4CF760
 constexpr uint32_t kVehicle = 0x00C7A1C4;    // callbacks 0x392408 / 0x500310 / 0x5002D0
 constexpr uint32_t kSkinPed = 0x00C7A504;  // skinned peds: positions in 1/1024, normals, bone weights
-constexpr uint32_t kAtomicC7A294 = 0x00C7A294;
+// The building pipeline's twin (its mesh callback differs only in VU
+// addresses and sizes): interiors and some objects; colours as buildings.
+constexpr uint32_t kBuilding2 = 0x00C7A294;  // callbacks 0x4BFBC0 / 0x4BF380 / 0x4BFBB0
+// RenderWare's own lit pipelines: rigid (cutscene props, some objects) and
+// skinned (animated cutscene props). Both light with the lights at gp.
+constexpr uint32_t kGeneric = 0x00C79D18;     // object setup 0x3A9DA0
+constexpr uint32_t kSkinGeneric = 0x00C79CB0;  // object setup 0x3AA170
 constexpr uint32_t kIm2D = 0x00C79CE4;
 constexpr uint32_t kIm3DTriList = 0x00C79C48;
 constexpr uint32_t kIm3DLineList = 0x00C79C7C;

@@ -1108,10 +1108,28 @@ void test_collector() {
       std::memcpy(&r.bytes[dir + sa::off::kLightColour + 4 * k], &white, 4);
     }
     std::memcpy(&r.bytes[dir_frame + sa::off::kFrameLTM + 32 + 8], &down, 4);  // at = (0, 0, -1)
+    // The light setup reads the modelling matrix.
+    std::memcpy(&r.bytes[dir_frame + sa::off::kFrameModelling + 32 + 8], &down, 4);
     r.w32(geo + sa::off::kGeometryFlags, 0x01000020);
     CHECK(hlr::read_draw_item(r.guest(), ped, gp, item) && item.lighting.lit && item.lighting.ambient[1] == 0.25f &&
           item.lighting.count == 1 && item.lighting.directional[0].colour[2] == 1.0f &&
           item.lighting.directional[0].direction[2] == -1.0f);
+    // Cutscenes add directional lights from a list (their count at gp +
+    // 0xD4), lighting the actor whether or not they are flagged on.
+    {
+      const uint32_t extra = 0x9300, extra_frame = 0x9400;
+      r.bytes.resize(sa::var::kExtraLights + 0x10);  // the list is at a fixed address
+      r.w32(gp + sa::var::kExtraLightCountGp, 1);
+      r.w32(sa::var::kExtraLights, extra);
+      r.w32(extra, 0x00000103u);
+      r.w32(extra + sa::off::kLightFrame, extra_frame);
+      const float half = 0.5f, up = 1.0f;
+      for (int k = 0; k < 3; ++k) std::memcpy(&r.bytes[extra + sa::off::kLightColour + 4 * k], &half, 4);
+      std::memcpy(&r.bytes[extra_frame + sa::off::kFrameModelling + 32 + 8], &up, 4);
+      CHECK(hlr::read_draw_item(r.guest(), ped, gp, item) && item.lighting.count == 2 &&
+            item.lighting.directional[1].colour[0] == 0.5f && item.lighting.directional[1].direction[2] == 1.0f);
+      r.w32(gp + sa::var::kExtraLightCountGp, 0);
+    }
     // Other atomics use the world's lights that are on: here the same two,
     // and a third directional light that is off.
     const uint32_t world = 0x9400, off_light = 0x9300;

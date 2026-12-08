@@ -133,6 +133,15 @@ class FrameCollector {
   void begin_frame();
   // `gp` is the game's gp register (for the vehicle being drawn's paint).
   bool atomic(uint32_t addr, uint32_t gp = 0);
+  // When atomic() returns true for an atomic of a lit RenderWare pipeline,
+  // the light setup flags its pipeline would have left (sa::var::
+  // kLightsChangedGp, kLightsLoadedGp), for the hook to write: the game's
+  // next draws then decide as if it had drawn this one.
+  struct LightFlags {
+    bool set = false;
+    uint8_t changed = 0, loaded = 0;
+  };
+  const LightFlags& light_flags() const { return light_flags_; }
 
   // Immediate-mode drawing (see immediate.h). The game sets a render state;
   // starts the sky (the background phase, before the frame function);
@@ -184,6 +193,11 @@ class FrameCollector {
   std::vector<ImmediateVertex> im3d_vertices_;
   std::vector<ImmediateBatch> background_;  // drawn before the frame function: the next frame's
   PlantPlacer plants_;
+  // The lights the vertex unit last got from the lit pipelines' setup,
+  // which skinned atomics keep using until the game changes its lights.
+  Lighting loaded_lights_;
+  LightFlags light_flags_;
+  void light_setup(DrawItem& item, uint32_t gp);
   bool plants_failed_ = false;  // the plant program could not be loaded
   bool add_immediate(ImmediateBatch&& batch);
 };

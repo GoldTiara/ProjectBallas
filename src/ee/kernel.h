@@ -135,10 +135,12 @@ class Kernel : public Hooks {
   // time, so a run with the same input repeats exactly (for debugging).
   void set_deterministic(bool on) { deterministic_ = on; }
 
-  // Writes the displayed frame as a PPM image into `dir` every `every` vblanks.
-  void set_frame_dump(std::string dir, int every) {
+  // Writes the displayed frame as a PPM image into `dir` every `every` vblanks,
+  // from vblank `from` on.
+  void set_frame_dump(std::string dir, int every, uint64_t from = 0) {
     frame_dir_ = std::move(dir);
     frame_every_ = every;
+    frame_from_ = from;
   }
   gs::Gs& gs() { return gs_; }
 
@@ -266,6 +268,7 @@ class Kernel : public Hooks {
   vu::Vif::Config vif_config(int unit);
   std::string frame_dir_;
   int frame_every_ = 0;
+  uint64_t frame_from_ = 0;
   uint64_t frames_dumped_ = 0;
   std::function<bool(const uint32_t*, int, int)> frame_sink_;
   std::function<void()> vblank_hook_;

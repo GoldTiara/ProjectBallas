@@ -122,8 +122,9 @@ over.
 | `0xC7A2FC` | buildings and other static world atomics (1071 atomics, default render callback) | `0x4CF770` / `0x4CEF00` / `0x4CF760` |
 | `0xC7A1C4` | vehicles (render callbacks `0x291050`, `0x2911A0`, `0x290CB0`, `0x290E10`) | `0x392408` / `0x500310`, `0x5073C0` / `0x5002D0`, `0x507340` |
 | `0xC7A504` | skinned peds: render callback `0x291CA0`, drawn from entity render `0x19B990` (14 atomics) | `0x510440` / `0x50FAB0` / `0x5101A0` |
-| `0xC79D18` | 8 atomics (render callbacks `0x379218` and `0x291D80`); not drawn in the capture | |
-| `0xC7A294` | atomics drawn from `0x246EE0`, outside the scene | `0x4BFBC0` / `0x4BF380` / `0x4BFBB0` |
+| `0xC79D18` | RenderWare's lit pipeline: cutscene props and some objects (render callbacks `0x379218` and `0x291D80`) | `0x3A9DA0` / `0x3927F0` |
+| `0xC79CB0` | RenderWare's skinned pipeline: animated cutscene props (the suitcases at the airport) | `0x3AA170` / `0x3927F0` |
+| `0xC7A294` | the building pipeline's twin (its mesh callback differs only in VU addresses and sizes): interiors such as the airport, and atomics drawn from `0x246EE0` | `0x4BFBC0` / `0x4BF380` / `0x4BFBB0` |
 | `0xC79DE8`, `0xC7A058`, `0xC7A0C0` | immediate geometry through `0x3C5000`, not atomics | `0x3C4180`/`0x3C3A70`, `0x5A2590`/`0x5A1E40`, `0x3C6640`/`0x3C6060` |
 | `0xC79C48`, `0xC79C7C` | RwIm3D triangle and line lists (`0x369D28`) | `0x394438` / `0x3945D0` / `0x394F78` |
 | `0xC79CE4` | RwIm2D (`0x36A410`), node body `0x38DF00` | |
@@ -224,7 +225,20 @@ are read when the atomic is drawn. The skin pipeline's light setup
 (`0x3A98C0`) only lights geometry with flag 0x20 and writes the lights into
 a block at the pointer in gp + 0x11F0 for the microprogram. RenderWare's
 lighting (ambient plus directional times the clamped cosine) reproduces the
-player's shading at the reference frame.
+player's shading at the reference frame. When the directional light is on,
+the setup also adds the directional lights in the list at `0x679BF0`, as
+many as gp + 0xD4 says, whether or not they are flagged on: cutscenes light
+their actors and props with these (at the airport the actors are lit from
+the front by them, while the main light comes from behind), and free roam
+has none. The setup takes each light's direction from its frame's modelling
+matrix (+0x30), not the LTM. RenderWare's own lit pipelines (`0xC79D18`,
+rigid, and `0xC79CB0`, skinned) light with the same setup. Two flags guard
+the upload: gp - 0x3510 (set by `0x3AAF60`, which the entity list code
+calls when it changes the lights) and gp - 0x350C. The rigid pipeline's
+setup (`0x3A9B60`) always uploads and sets them to 0 and to whether the
+geometry is lit; the skinned pipelines' (`0x3A9BA0`) upload only when the
+first is set or the second clear, then set them to 0 and 1, and otherwise
+leave the vertex unit with the lights it last got.
 
 Vehicles (geometry flags 0x77: lit, not prelit) go through RenderWare's
 generic light setup (`0x392098`), which walks the world's light list

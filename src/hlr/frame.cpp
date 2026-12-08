@@ -7,6 +7,7 @@
 
 #include "game/sa_engine.h"
 #include "runtime/dispatch.h"
+#include "runtime/memory.h"
 
 namespace ballas::hlr {
 
@@ -88,6 +89,10 @@ bool on_atomic_render(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t atomic = c.gpr[4].uw[0];
   if (!g_collector->atomic(atomic, c.gpr[28].uw[0])) return false;
+  if (const auto& f = g_collector->light_flags(); f.set) {
+    mem::write<uint8_t>(c, c.gpr[28].uw[0] + sa::var::kLightsChangedGp, f.changed);
+    mem::write<uint8_t>(c, c.gpr[28].uw[0] + sa::var::kLightsLoadedGp, f.loaded);
+  }
   c.gpr[2].ud[0] = atomic;  // AtomicDefaultRenderCallBack returns its atomic
   return true;
 }
@@ -203,10 +208,33 @@ const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
   return nullptr;
 }
 
+// The light setup of RenderWare's lit pipelines and the skinned peds'
+// (sa::var::kLightsChangedGp): a skinned atomic drawn while the lights are
+// unchanged since the last upload is lit with those, not with the lights at
+// gp now (in cutscenes, the props' lights light the actors).
+void FrameCollector::light_setup(DrawItem& item, uint32_t gp) {
+  light_flags_ = LightFlags();
+  const uint32_t pipeline = item.atomic.pipeline;
+  const bool skinned = pipeline == sa::pipe::kSkinPed || pipeline == sa::pipe::kSkinGeneric;
+  if (!gp || (!skinned && pipeline != sa::pipe::kGeneric)) return;
+  const bool lit = g_.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20;
+  light_flags_.set = true;
+  if (skinned && g_.u8(gp + sa::var::kLightsChangedGp) == 0 && g_.u8(gp + sa::var::kLightsLoadedGp) == 1) {
+    if (lit) item.lighting = loaded_lights_;
+    light_flags_.changed = 0;
+    light_flags_.loaded = 1;
+    return;
+  }
+  if (lit) loaded_lights_ = item.lighting;
+  light_flags_.changed = 0;
+  light_flags_.loaded = skinned || lit ? 1 : 0;
+}
+
 bool FrameCollector::atomic(uint32_t addr, uint32_t gp) {
   if (!frames_) return false;  // before the first frame function call
   DrawItem item;
   if (!read_draw_item(g_, addr, gp, item)) return false;
+  light_setup(item, gp);
   std::string err;
   if (!building_.has_camera) building_.has_camera = read_camera(g_, 0, building_.camera, err);
   if (building_.items.empty()) {
@@ -292,14 +320,18 @@ bool FrameCollector::add_immediate(ImmediateBatch&& batch) {
 namespace {
 
 // Adds a directional light that is on (flag 1) to `out`.
-void add_directional(const Guest& g, uint32_t light, Lighting& out) {
+// `matrix`: the frame's LTM, or its modelling matrix (the same for the
+// game's lights, which have no parent frame, unless the LTM is stale).
+void add_directional(const Guest& g, uint32_t light, Lighting& out, uint32_t matrix = off::kFrameLTM,
+                     bool check_on = true) {
   const uint32_t frame = g.u32(light + off::kLightFrame);
-  if (!((g.u32(light) >> 16) & 1) || !g.valid(frame, off::kFrameLTM + 48) || out.count == Lighting::kMaxDirectional)
+  if ((check_on && !((g.u32(light) >> 16) & 1)) || !g.valid(frame, matrix + 48) ||
+      out.count == Lighting::kMaxDirectional)
     return;
   Lighting::Directional& d = out.directional[out.count++];
   for (int k = 0; k < 3; ++k) {
     d.colour[k] = g.f32(light + off::kLightColour + 4 * k);
-    d.direction[k] = g.f32(frame + off::kFrameLTM + 32 + 4 * k);
+    d.direction[k] = g.f32(frame + matrix + 32 + 4 * k);
   }
 }
 
@@ -317,8 +349,10 @@ bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) 
   }
   item.drawn = draws_pipeline(pipeline) && geometry_instanced(g, item.atomic.geometry);
   const bool lit = g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20;
-  if (pipeline == sa::pipe::kSkinPed) {
+  if (pipeline == sa::pipe::kSkinPed || pipeline == sa::pipe::kSkinGeneric) {
     if (!read_skin_bones(g, addr, item.bones, err)) item.drawn = false;
+    if (gp && lit) read_lighting(g, gp, item.lighting);
+  } else if (pipeline == sa::pipe::kGeneric) {
     if (gp && lit) read_lighting(g, gp, item.lighting);
   } else if (pipeline == sa::pipe::kVehicle && lit) {
     read_world_lighting(g, item.lighting);
@@ -335,7 +369,17 @@ bool read_lighting(const Guest& g, uint32_t gp, Lighting& out) {
   };
   if (!is_light(ambient, 2) || !is_light(direct, 1)) return false;
   for (int k = 0; k < 3; ++k) out.ambient[k] = g.f32(ambient + off::kLightColour + 4 * k);
-  add_directional(g, direct, out);
+  // As the light setup (0x3A98C0): without the directional light, ambient
+  // only; with it, the extra directional lights too. It takes each light's
+  // direction from its frame's modelling matrix.
+  if ((g.u32(direct) >> 16) & 1) {
+    add_directional(g, direct, out, off::kFrameModelling);
+    const int32_t extra = int32_t(g.u32(gp + sa::var::kExtraLightCountGp));
+    for (int32_t i = 0; i < extra && i < Lighting::kMaxDirectional - 1; ++i) {
+      const uint32_t l = g.u32(sa::var::kExtraLights + 4 * uint32_t(i));
+      if (g.valid(l, off::kLightColour + 12)) add_directional(g, l, out, off::kFrameModelling, /*check_on=*/false);
+    }
+  }
   out.lit = true;
   return true;
 }

@@ -454,7 +454,7 @@ void Kernel::poll_events(bool idle) {
     raise_intc(kIntcVblankStart);
     raise_intc(kIntcVblankEnd);
     GsClock gs_clock(*this);
-    if (frame_every_ > 0 && stats_.vblanks % uint64_t(frame_every_) == 0) dump_frame();
+    if (frame_every_ > 0 && stats_.vblanks >= frame_from_ && stats_.vblanks % uint64_t(frame_every_) == 0) dump_frame();
     if (frame_sink_ && stats_.vblanks % uint64_t(sink_every_) == 0) {
       int w = 0, h = 0;
       if (gs_.read_display(frame_rgba_, w, h, /*late=*/true)) {
@@ -1182,7 +1182,8 @@ void Kernel::dump_frame() {
   int w = 0, h = 0;
   if (!gs_.read_display(rgba, w, h)) return;
   char name[64];
-  std::snprintf(name, sizeof name, "/frame_%06llu.ppm", (unsigned long long)frames_dumped_++);
+  std::snprintf(name, sizeof name, "/frame_%06llu.ppm",
+                (unsigned long long)(frame_from_ ? stats_.vblanks : frames_dumped_++));
   FILE* f = std::fopen((frame_dir_ + name).c_str(), "wb");
   if (!f) return;
   std::fprintf(f, "P6\n%d %d\n255\n", w, h);

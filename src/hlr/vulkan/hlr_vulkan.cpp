@@ -1312,7 +1312,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
         }
       const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
       draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient,
-                       translucent, live ? item.materials[k].ambient : 1.0f, a.pipeline == game::sa::pipe::kBuilding});
+                       translucent, live ? item.materials[k].ambient : 1.0f,
+                       a.pipeline == game::sa::pipe::kBuilding || a.pipeline == game::sa::pipe::kBuilding2});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).

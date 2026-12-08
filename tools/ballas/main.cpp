@@ -95,7 +95,7 @@ void dump_state(int) {
 constexpr const char* kUsage =
     "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
     "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
-    "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--draw-distance 100-300] [--pc-textures <dir>] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>]]\n"
+    "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--draw-distance 100-300] [--pc-textures <dir>] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>] [--dump-from <vblank>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
     "              [--trace-frame <vblank>[+<count>] <dir>] [--dump-ram <vblank>,... <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
   std::string trace_dir;
   uint64_t trace_first = 0, trace_count = 2;
   int frame_every = 30;
+  uint64_t frame_from = 0;  // --dump-from: first vblank to dump; files are then named by vblank
   std::string pad_script_text;
   std::vector<uint64_t> ram_dump_at;  // --dump-ram: vblanks to write main memory at
   std::string ram_dump_dir;
@@ -207,6 +208,7 @@ int main(int argc, char** argv) {
     else if (a == "--list-mods") want_list_mods = true;
     else if (a == "--dump-frames" && i + 1 < argc) frame_dir = argv[++i];
     else if (a == "--dump-every" && i + 1 < argc) frame_every = std::atoi(argv[++i]);
+    else if (a == "--dump-from" && i + 1 < argc) frame_from = std::strtoull(argv[++i], nullptr, 10);
     else if (a == "--trace-frame" && i + 2 < argc) {
       const std::string when = argv[++i];
       trace_first = std::strtoull(when.c_str(), nullptr, 10);
@@ -342,7 +344,7 @@ int main(int argc, char** argv) {
   kernel.set_realtime(realtime);
   kernel.set_deterministic(deterministic);
   if (deterministic) iop::set_fixed_clock(1098792000);  // 2004-10-26 12:00 UTC
-  if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every);
+  if (!frame_dir.empty()) kernel.set_frame_dump(frame_dir, frame_every, frame_from);
 
   // --hlr: the high-level renderer (experimental) draws the game's world
   // natively, and its image is merged into the PS2 renderer's frame at the
