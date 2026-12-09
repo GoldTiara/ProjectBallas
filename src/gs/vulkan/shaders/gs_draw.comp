@@ -598,11 +598,15 @@ void main() {
     }
   }
 
+  // Depth that is only tested (ZMSK) keeps its shadow and stamp: the same
+  // memory may hold a colour buffer drawn earlier (the radiosity glow is
+  // drawn in the depth buffer), whose shadow stays valid.
+  bool zwrite = zslot != kNoSlot && bits(s0.zbuf, 32, 1) == 0u;
   if (native) {
     if (fslot != kNoSlot) stamp_write(fslot, fpsm, mem_read(fpsm, fbp, fbw, x, y), kKindColour);
-    if (zslot != kNoSlot) stamp_write(zslot, zpsm, mem_read(zpsm, zbp, fbw, x, y), kKindDepth);
+    if (zwrite) stamp_write(zslot, zpsm, mem_read(zpsm, zbp, fbw, x, y), kKindDepth);
   } else {
     hires[fslot * nn + si] = hc;
-    if (zslot != kNoSlot) hires[zslot * nn + si] = hz;
+    if (zwrite) hires[zslot * nn + si] = hz;
   }
 }
