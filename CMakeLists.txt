@@ -106,7 +106,7 @@ target_link_libraries(ballas_display PUBLIC ballas_gpu)
 
 # GS renderer on the GPU: compute shaders compiled to SPIR-V at build time.
 find_program(GLSLC glslc REQUIRED)
-set(BALLAS_GS_SHADERS gs_draw gs_upload gs_copy gs_clut gs_display gs_inject)
+set(BALLAS_GS_SHADERS gs_draw gs_upload gs_copy gs_clut gs_display gs_inject gs_snapshot)
 set(BALLAS_GS_SPV "")
 foreach(shader ${BALLAS_GS_SHADERS})
   set(src ${CMAKE_SOURCE_DIR}/src/gs/vulkan/shaders/${shader}.comp)

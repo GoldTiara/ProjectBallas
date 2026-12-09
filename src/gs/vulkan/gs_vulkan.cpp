@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,9 @@ const uint32_t kUploadSpv[] =
     ;
 const uint32_t kCopySpv[] =
 #include "gs_copy.spv.inc"
+    ;
+const uint32_t kSnapshotSpv[] =
+#include "gs_snapshot.spv.inc"
     ;
 const uint32_t kClutSpv[] =
 #include "gs_clut.spv.inc"
@@ -63,8 +67,18 @@ struct Cmd {
   ClutParams clut{};
   InjectParams inject{};
   DisplayParams display{};
-  uint32_t lo = 0, hi = 0;  // kSnapshot: its ranges in snap_ranges (first, count)
+  uint32_t lo = 0, hi = 0;  // kSnapshot: its block numbers in the upload data (offset, count)
   VkBuffer layer = VK_NULL_HANDLE;  // kInject: the layer on the device, or null (in the upload data)
+};
+
+// Blocks of local memory, one bit each: exact where block ranges are too
+// coarse (strips of a full-screen effect that share a snapshot write and
+// read the same pages, but not the same blocks).
+struct BlockMask {
+  std::array<uint64_t, kVramSize / 256 / 64> w{};
+  void clear() { w.fill(0); }
+  void set(uint32_t b) { w[(b >> 6) % w.size()] |= 1ull << (b & 63); }
+  bool test(uint32_t b) const { return (w[(b >> 6) % w.size()] >> (b & 63)) & 1; }
 };
 
 // A few block ranges: the buffers a run draws into, or the textures it reads.
@@ -162,7 +176,8 @@ struct VulkanBackend::Impl {
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline draw_pipe = VK_NULL_HANDLE, upload_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE,
-             clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE, inject_pipe = VK_NULL_HANDLE;
+             clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE, inject_pipe = VK_NULL_HANDLE,
+             snapshot_pipe = VK_NULL_HANDLE;
 
   // Work recorded since the last flush.
   std::vector<DrawPrim> prims;
@@ -182,8 +197,12 @@ struct VulkanBackend::Impl {
   // (read, so transfers must wait for it, but not a hazard for textures).
   RangeSet run_targets, run_textures, run_depth;
   std::vector<BlockRange> tex_ranges;   // the blocks the primitive being added reads
-  std::vector<BlockRange> snap_ranges;  // the blocks each snapshot copies
-  std::vector<VkBufferCopy> copy_regions[3];
+  // When the open run started with a snapshot: that command, and the blocks
+  // the run draws into.
+  static constexpr size_t kNoSnapshot = ~size_t(0);
+  size_t run_snapshot = kNoSnapshot;
+  BlockMask run_written;
+  BlockMask snap_mask;  // the blocks the last snapshot copies
 
   ~Impl() { destroy(); }
 
@@ -354,7 +373,8 @@ struct VulkanBackend::Impl {
     clut_pipe = make_pipeline(kClutSpv, sizeof kClutSpv);
     display_pipe = make_pipeline(kDisplaySpv, sizeof kDisplaySpv);
     inject_pipe = make_pipeline(kInjectSpv, sizeof kInjectSpv);
-    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe || !display_pipe || !inject_pipe)
+    snapshot_pipe = make_pipeline(kSnapshotSpv, sizeof kSnapshotSpv);
+    if (!draw_pipe || !upload_pipe || !copy_pipe || !clut_pipe || !display_pipe || !inject_pipe || !snapshot_pipe)
       return fail("compute pipeline creation failed");
 
     // Memory.
@@ -405,7 +425,7 @@ struct VulkanBackend::Impl {
         for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback, &s.shown}) free_buffer(*b);
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
-      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe})
+      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe, snapshot_pipe})
         if (p) vkDestroyPipeline(device, p, nullptr);
       if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
@@ -557,20 +577,26 @@ struct VulkanBackend::Impl {
     cmds.push_back(c);
   }
 
-  // The blocks a textured primitive can read, page by page: the texels its
-  // coordinates span (they are interpolated inside the hull of the
-  // vertices', perspective included), with a texel of margin for filtering
-  // and rounding, through the wrap modes. False when that cannot be bounded
-  // (mipmapping, a non-positive q):
-  // the caller then takes the whole texture. Full-screen effects draw strips
-  // that read their own frame; each strip then copies a few pages for its
-  // snapshot instead of the whole buffer.
-  static bool texture_footprint(const DrawState& s, const DrawPrim& p, std::vector<BlockRange>& out) {
+  // Texels one axis of a texture is read at, as up to two intervals (repeat
+  // can wrap).
+  struct Span {
+    int32_t a[2], b[2];
+    int n;
+  };
+  // The texels a textured primitive can read: its coordinates are
+  // interpolated inside the hull of the vertices' (perspective included, q
+  // being positive; a sprite divides by its second vertex's q), the filter
+  // reads floor(u - 0.5) and the next texel (nearest floor(u), inside that),
+  // and the wrap modes map the result into the texture. Sprites sample their
+  // ends exactly; triangles get a little slack for rounding. False when that
+  // cannot be bounded (mipmapping, a non-positive q).
+  static bool texture_texels(const DrawState& s, const DrawPrim& p, Span& us, Span& vs) {
     const uint64_t t1 = s.tex1;
     const uint32_t mmin = bits(t1, 6, 3);
     if (mmin >= 2 && mmin <= 5 && bits(t1, 2, 3) != 0) return false;
     const uint32_t w = 1u << std::min(bits(s.tex0, 26, 4), 10u), h = 1u << std::min(bits(s.tex0, 30, 4), 10u);
-    const int nv = p.type == DrawPrim::kTriangle ? 3 : p.type == DrawPrim::kSprite ? 2 : 1;
+    const bool sprite = p.type == DrawPrim::kSprite;
+    const int nv = p.type == DrawPrim::kTriangle ? 3 : sprite ? 2 : 1;
     float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
     for (int i = 0; i < nv; ++i) {
       float u, v;
@@ -578,7 +604,7 @@ struct VulkanBackend::Impl {
         u = p.v[i].u;
         v = p.v[i].v;
       } else {
-        const float q = p.v[i].q;
+        const float q = sprite ? p.v[1].q : p.v[i].q;
         if (!(q > 0.0f)) return false;
         u = p.v[i].s / q * float(w);
         v = p.v[i].t / q * float(h);
@@ -589,13 +615,10 @@ struct VulkanBackend::Impl {
       if (i == 0 || v < v0) v0 = v;
       if (i == 0 || v > v1) v1 = v;
     }
-    // Texels one axis reads, as up to two intervals (repeat can wrap): the
-    // filter's footprint (bilinear reads floor(u - 0.5) and the next one;
-    // nearest floor(u), inside that), with a little slack for rounding.
-    struct Span { int32_t a[2], b[2]; int n; };
-    auto span = [](float lo, float hi, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx) {
+    const float slack = sprite && (s.flags & kFlagFst) ? 0.0f : 1.0f / 32;
+    auto span = [slack](float lo, float hi, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx) {
       Span sp{{0, 0}, {0, 0}, 1};
-      int32_t a = int32_t(std::floor(lo - 0.5f - 1.0f / 32)), b = int32_t(std::floor(hi - 0.5f + 1.0f / 32)) + 1;
+      int32_t a = int32_t(std::floor(lo - 0.5f - slack)), b = int32_t(std::floor(hi - 0.5f + slack)) + 1;
       const int32_t n = int32_t(size);
       switch (mode) {
         case 0:  // repeat
@@ -626,8 +649,16 @@ struct VulkanBackend::Impl {
       sp.a[0] = a, sp.b[0] = b;
       return sp;
     };
-    const Span us = span(u0, u1, w, bits(s.clamp, 0, 2), bits(s.clamp, 4, 10), bits(s.clamp, 14, 10));
-    const Span vs = span(v0, v1, h, bits(s.clamp, 2, 2), bits(s.clamp, 24, 10), bits(s.clamp, 34, 10));
+    us = span(u0, u1, w, bits(s.clamp, 0, 2), bits(s.clamp, 4, 10), bits(s.clamp, 14, 10));
+    vs = span(v0, v1, h, bits(s.clamp, 2, 2), bits(s.clamp, 24, 10), bits(s.clamp, 34, 10));
+    return true;
+  }
+
+  // The blocks of those texels, page by page (block ranges, sorted and
+  // merged). Full-screen effects draw strips that read their own frame; each
+  // strip then copies a few pages for its snapshot instead of the whole
+  // buffer.
+  static bool texture_pages(const DrawState& s, const Span& us, const Span& vs, std::vector<BlockRange>& out) {
     const uint32_t psm = bits(s.tex0, 20, 6), bp = bits(s.tex0, 0, 14), bw = bits(s.tex0, 14, 6);
     uint32_t pw = 64, ph = 32, stride = bw;
     switch (psm) {
@@ -659,7 +690,75 @@ struct VulkanBackend::Impl {
       else out[++k] = out[i];
     }
     out.resize(k + 1);
-    return !out.empty();
+    return true;
+  }
+
+  // Calls f(block) for every block under texels [x0, x1] x [y0, y1] of a
+  // buffer, false when that is more than `limit` blocks.
+  template <typename F>
+  static bool for_blocks(uint32_t psm, uint32_t bp, uint32_t bw, int32_t x0, int32_t x1, int32_t y0, int32_t y1,
+                         uint32_t limit, F&& f) {
+    uint32_t bwid = 8, bhgt = 8;
+    switch (psm) {
+      case kPsmCt16: case kPsmCt16S: case kPsmZ16: case kPsmZ16S: bwid = 16; break;
+      case kPsmT8: bwid = 16; bhgt = 16; break;
+      case kPsmT4: bwid = 32; bhgt = 16; break;
+      default: break;
+    }
+    x0 = std::max(x0, 0), y0 = std::max(y0, 0);
+    x1 = std::min(x1, 2047), y1 = std::min(y1, 2047);
+    if (x0 > x1 || y0 > y1) return true;
+    const uint32_t bx0 = uint32_t(x0) / bwid, bx1 = uint32_t(x1) / bwid, by0 = uint32_t(y0) / bhgt, by1 = uint32_t(y1) / bhgt;
+    if ((bx1 - bx0 + 1) * (by1 - by0 + 1) > limit) return false;
+    for (uint32_t by = by0; by <= by1; ++by)
+      for (uint32_t bx = bx0; bx <= bx1; ++bx) {
+        const uint32_t x = bx * bwid, y = by * bhgt;
+        uint32_t block;
+        switch (psm) {
+          case kPsmCt16: case kPsmCt16S: case kPsmZ16: case kPsmZ16S: block = Memory::addr16(bp, bw, x, y, psm) >> 8; break;
+          case kPsmT8: block = Memory::addr8(bp, bw, x, y) >> 8; break;
+          case kPsmT4: block = Memory::nibble4(bp, bw, x, y) >> 9; break;
+          case kPsmZ32: case kPsmZ24: block = Memory::addr32(bp, bw, x, y, psm) >> 8; break;
+          default: block = Memory::addr32(bp, bw, x, y) >> 8; break;
+        }
+        f(block);
+      }
+    return true;
+  }
+  // Marks the blocks a primitive draws into (its pixels, and the row and
+  // column before them whose sub-samples it can reach).
+  void mark_writes(const DrawState& s, const DrawPrim& p, BlockMask& m) {
+    const int32_t g = sx * sy > 1 ? 1 : 0;
+    const uint32_t fbw = bits(s.frame, 16, 6);
+    for_blocks(bits(s.frame, 24, 6), bits(s.frame, 0, 9) * 32, fbw, p.minx - g, p.maxx, p.miny - g, p.maxy, ~0u,
+               [&](uint32_t b) { m.set(b); });
+    if (!bits(s.zbuf, 32, 1))
+      for_blocks(bits(s.zbuf, 24, 4) | 0x30, bits(s.zbuf, 0, 9) * 32, fbw, p.minx - g, p.maxx, p.miny - g, p.maxy,
+                 ~0u, [&](uint32_t b) { m.set(b); });
+  }
+  // Whether the texels of spans us, vs miss every block of m (false when
+  // there are too many to check).
+  static bool texels_miss(const DrawState& s, const Span& us, const Span& vs, const BlockMask& m) {
+    bool miss = true;
+    for (int vi = 0; vi < vs.n && miss; ++vi)
+      for (int ui = 0; ui < us.n && miss; ++ui)
+        if (!for_blocks(bits(s.tex0, 20, 6), bits(s.tex0, 0, 14), bits(s.tex0, 14, 6), us.a[ui], us.b[ui], vs.a[vi],
+                        vs.b[vi], 4096, [&](uint32_t b) { miss = miss && !m.test(b); }))
+          return false;
+    return miss;
+  }
+
+  void open_run(uint32_t frame, uint32_t zbuf, const DrawPrim& p) {
+    run_open = true;
+    run_frame = frame;
+    run_zbuf = zbuf;
+    run_first = uint32_t(prims.size());
+    run_minx = p.minx; run_miny = p.miny; run_maxx = p.maxx; run_maxy = p.maxy;
+    run_targets.clear();
+    run_textures.clear();
+    run_depth.clear();
+    run_zused = false;
+    run_snapshot = kNoSnapshot;
   }
 
   void draw(const DrawState& state, DrawPrim p) {
@@ -675,18 +774,15 @@ struct VulkanBackend::Impl {
     // The blocks the texture can be read from: the pages under the texels
     // the primitive's coordinates reach when they can be bounded, else the
     // whole texture.
-    BlockRange tex;
     tex_ranges.clear();
+    Span us{}, vs{};
+    bool bounded = false;  // us, vs hold the texels it reads
     if (s.flags & kFlagTme) {
-      const uint32_t psm = bits(s.tex0, 20, 6);
-      tex = buffer_blocks(bits(s.tex0, 0, 14), bits(s.tex0, 14, 6), psm, 1u << std::min(bits(s.tex0, 26, 4), 10u),
-                          1u << std::min(bits(s.tex0, 30, 4), 10u));
-      if (texture_footprint(s, p, tex_ranges)) {
-        tex = {};
-        for (const BlockRange& r : tex_ranges) tex.add(r);
-      } else {
-        tex_ranges.assign(1, tex);
-      }
+      bounded = texture_texels(s, p, us, vs) && texture_pages(s, us, vs, tex_ranges);
+      if (!bounded)
+        tex_ranges.assign(1, buffer_blocks(bits(s.tex0, 0, 14), bits(s.tex0, 14, 6), bits(s.tex0, 20, 6),
+                                           1u << std::min(bits(s.tex0, 26, 4), 10u),
+                                           1u << std::min(bits(s.tex0, 30, 4), 10u)));
     }
     auto reads = [&](const BlockRange& target) {
       for (const BlockRange& r : tex_ranges)
@@ -700,17 +796,47 @@ struct VulkanBackend::Impl {
     };
 
     // A primitive that samples its own target reads a snapshot taken just
-    // before it. The run rule below gives it a run of its own. A depth
-    // buffer it only tests is read, not written, so it needs none.
+    // before it. A depth buffer it only tests is read, not written, so it
+    // needs none. It joins the open run when that run started with a
+    // snapshot, nothing was recorded since, and none of the blocks it reads
+    // has been drawn by the run: its pages are then added to that snapshot,
+    // which still holds them as they are now. Otherwise it starts a run of
+    // its own.
     if (reads(fb) || reads(zw)) {
-      close_run();
-      Cmd c{Cmd::kSnapshot};
-      c.lo = uint32_t(snap_ranges.size());
-      for (const BlockRange& r : tex_ranges)
-        snap_ranges.push_back({std::min<uint32_t>(r.lo, kVramSize / 256), std::min<uint32_t>(r.hi, kVramSize / 256)});
-      c.hi = uint32_t(tex_ranges.size());
-      cmds.push_back(c);
+      const bool join = run_open && run_snapshot == cmds.size() - 1 && bounded && frame == run_frame &&
+                        zbuf == run_zbuf && uint32_t(prims.size()) - run_first < kMaxRunPrims &&
+                        !run_textures.overlaps(fb) && !run_textures.overlaps(zw) && texels_miss(s, us, vs, run_written);
+      if (!join) {
+        close_run();
+        Cmd c{Cmd::kSnapshot};
+        c.lo = uint32_t(data.size());
+        cmds.push_back(c);
+        snap_mask.clear();
+      }
+      // The blocks it reads (the snapshot's are the last thing in the data,
+      // since nothing was recorded after it), each once.
+      Cmd& c = cmds[join ? run_snapshot : cmds.size() - 1];
+      auto add = [&](uint32_t b) {
+        b %= kVramSize / 256;
+        if (snap_mask.test(b)) return;
+        snap_mask.set(b);
+        data.push_back(b);
+      };
+      bool listed = bounded;
+      for (int vi = 0; vi < vs.n && listed; ++vi)
+        for (int ui = 0; ui < us.n && listed; ++ui)
+          listed = for_blocks(bits(s.tex0, 20, 6), bits(s.tex0, 0, 14), bits(s.tex0, 14, 6), us.a[ui], us.b[ui],
+                              vs.a[vi], vs.b[vi], kVramSize / 256, add);
+      if (!listed)
+        for (const BlockRange& r : tex_ranges)
+          for (uint32_t b = r.lo; b < std::min<uint32_t>(r.hi, r.lo + kVramSize / 256); ++b) add(b);
+      c.hi = uint32_t(data.size()) - c.lo;
       s.flags |= kFlagSnapshot;
+      if (!join) {
+        open_run(frame, zbuf, p);
+        run_snapshot = cmds.size() - 1;
+        run_written.clear();
+      }
     }
 
     if (run_open) {
@@ -722,17 +848,8 @@ struct VulkanBackend::Impl {
           run_textures.overlaps(fb) || run_textures.overlaps(zw))
         close_run();
     }
-    if (!run_open) {
-      run_open = true;
-      run_frame = frame;
-      run_zbuf = zbuf;
-      run_first = uint32_t(prims.size());
-      run_minx = p.minx; run_miny = p.miny; run_maxx = p.maxx; run_maxy = p.maxy;
-      run_targets.clear();
-      run_textures.clear();
-      run_depth.clear();
-      run_zused = false;
-    }
+    if (!run_open) open_run(frame, zbuf, p);
+    if (run_snapshot != kNoSnapshot) mark_writes(s, p, run_written);
     run_zused = run_zused || ztest_or_write;
     run_targets.add(fb);
     run_targets.add(zw);
@@ -898,7 +1015,6 @@ struct VulkanBackend::Impl {
         !ensure_input(s, s.data, std::max<size_t>(1, data.size()) * 4, 3)) {
       std::fprintf(stderr, "[gs] out of host-visible memory, dropping %zu commands\n", cmds.size());
       cmds.clear();
-      snap_ranges.clear();
       return shown;
     }
     DisplayRequest req;
@@ -967,34 +1083,15 @@ struct VulkanBackend::Impl {
           break;
         }
         case Cmd::kSnapshot: {
-          barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-          // Only the blocks the texture can read: its memory, then their
+          // Only the blocks the textures can read: their memory, then their
           // shadow (128 slots a block, and sx * sy sub-samples a slot).
-          copy_regions[0].clear();
-          copy_regions[1].clear();
-          copy_regions[2].clear();
-          const VkDeviceSize nn = VkDeviceSize(sx) * sy;
-          for (uint32_t i = 0; i < c.hi; ++i) {
-            const BlockRange& r = snap_ranges[c.lo + i];
-            if (r.empty()) continue;
-            const VkDeviceSize first = VkDeviceSize(r.lo) * 128, count = VkDeviceSize(r.hi - r.lo) * 128;
-            copy_regions[0].push_back({VkDeviceSize(r.lo) * 256, VkDeviceSize(r.lo) * 256, VkDeviceSize(r.hi - r.lo) * 256});
-            copy_regions[1].push_back({first * 4, first * 4, count * 4});
-            copy_regions[2].push_back({first * nn * 4, first * nn * 4, count * nn * 4});
-          }
-          if (!copy_regions[0].empty()) {
-            vkCmdCopyBuffer(cmd, vram.buf, temp.buf, uint32_t(copy_regions[0].size()), copy_regions[0].data());
-            vkCmdCopyBuffer(cmd, stamps.buf, stamps_snap.buf, uint32_t(copy_regions[1].size()), copy_regions[1].data());
-            vkCmdCopyBuffer(cmd, hires.buf, hires_snap.buf, uint32_t(copy_regions[2].size()), copy_regions[2].data());
-          }
-          barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-          {
-            uint32_t blocks = 0;
-            for (uint32_t i = 0; i < c.hi; ++i) blocks += snap_ranges[c.lo + i].hi - snap_ranges[c.lo + i].lo;
-            stamp(4, blocks, 0, 0);
-          }
+          if (!c.hi) continue;
+          use(snapshot_pipe);
+          const uint32_t sp[3] = {c.lo, c.hi, sx * sy};
+          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, sp);
+          vkCmdDispatch(cmd, c.hi, 1, 1);
+          compute_barrier();
+          stamp(4, c.hi, 0, 0);
           continue;
         }
         case Cmd::kInject:
@@ -1053,7 +1150,6 @@ struct VulkanBackend::Impl {
     states.clear();
     data.clear();
     cmds.clear();
-    snap_ranges.clear();
     clut_loads = 0;
     return shown;
   }

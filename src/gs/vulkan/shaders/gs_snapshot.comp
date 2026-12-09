@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Snapshot of local memory for primitives that sample what they draw into:
+// copies a list of blocks (their 64 words, and the stamps and sub-samples of
+// their 128 slots in the high-resolution shadow) into the snapshot buffers,
+// one workgroup a block. A list of exact blocks in one dispatch, where a
+// buffer copy per range of blocks cost more in regions than in bytes.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gs_common.glsl"
+#include "gs_hires.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 3) readonly buffer Data { uint data[]; };
+layout(std430, set = 0, binding = 5) buffer Snapshot { uint snapshot[]; };
+layout(std430, set = 0, binding = 8) buffer StampsSnap { uint stamps_snap[]; };
+layout(std430, set = 0, binding = 9) buffer HiresSnap { uint hires_snap[]; };
+
+layout(push_constant) uniform Params {
+  uint offset;  // of the first block number in data[]
+  uint count;   // blocks
+  uint nn;      // sub-samples a slot
+} pc;
+
+void main() {
+  uint block = data[pc.offset + gl_WorkGroupID.x] & 0x3FFFu;
+  uint t = gl_LocalInvocationID.x;
+  snapshot[block * 64u + t] = vram[block * 64u + t];
+  uint slot = block * 128u;
+  stamps_snap[slot + t] = stamps[slot + t];
+  stamps_snap[slot + 64u + t] = stamps[slot + 64u + t];
+  uint first = slot * pc.nn, n = 128u * pc.nn;
+  for (uint i = t; i < n; i += 64u) hires_snap[first + i] = hires[first + i];
+}
