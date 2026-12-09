@@ -31,8 +31,13 @@ inline uint8_t* host_ptr(Context& c, uint32_t addr) {
   return nullptr;
 }
 
+// The accesses themselves. The game's own addresses are almost all in the
+// first 32 MB (RDRAM through kuseg), so generated code inlines only that
+// case, one comparison, and calls out of line for the rest (mirrors, the
+// scratchpad, hardware registers): this keeps the hot path short and the
+// generated code small.
 template <typename T>
-inline T read(Context& c, uint32_t addr) {
+[[gnu::noinline]] T read_slow(Context& c, uint32_t addr) {
   if (uint8_t* p = host_ptr(c, addr)) {
     T v;
     std::memcpy(&v, p, sizeof(T));
@@ -42,7 +47,7 @@ inline T read(Context& c, uint32_t addr) {
 }
 
 template <typename T>
-inline void write(Context& c, uint32_t addr, T v) {
+[[gnu::noinline]] void write_slow(Context& c, uint32_t addr, T v) {
   if (uint8_t* p = host_ptr(c, addr)) {
     std::memcpy(p, &v, sizeof(T));
     return;
@@ -50,8 +55,7 @@ inline void write(Context& c, uint32_t addr, T v) {
   c.hooks->mmio_write(c, phys_addr(addr), static_cast<uint64_t>(v), int(sizeof(T)));
 }
 
-inline void read128(Context& c, uint32_t addr, Reg128& out) {
-  addr &= ~15u;
+[[gnu::noinline]] inline void read128_slow(Context& c, uint32_t addr, Reg128& out) {
   if (uint8_t* p = host_ptr(c, addr)) {
     std::memcpy(&out, p, 16);
     return;
@@ -59,13 +63,49 @@ inline void read128(Context& c, uint32_t addr, Reg128& out) {
   c.hooks->mmio_read128(c, phys_addr(addr), out);
 }
 
-inline void write128(Context& c, uint32_t addr, const Reg128& v) {
-  addr &= ~15u;
+[[gnu::noinline]] inline void write128_slow(Context& c, uint32_t addr, const Reg128& v) {
   if (uint8_t* p = host_ptr(c, addr)) {
     std::memcpy(p, &v, 16);
     return;
   }
   c.hooks->mmio_write128(c, phys_addr(addr), v);
+}
+
+template <typename T>
+inline T read(Context& c, uint32_t addr) {
+  if (addr < kRdramSize) [[likely]] {
+    T v;
+    std::memcpy(&v, c.rdram + addr, sizeof(T));
+    return v;
+  }
+  return read_slow<T>(c, addr);
+}
+
+template <typename T>
+inline void write(Context& c, uint32_t addr, T v) {
+  if (addr < kRdramSize) [[likely]] {
+    std::memcpy(c.rdram + addr, &v, sizeof(T));
+    return;
+  }
+  write_slow<T>(c, addr, v);
+}
+
+inline void read128(Context& c, uint32_t addr, Reg128& out) {
+  addr &= ~15u;
+  if (addr < kRdramSize) [[likely]] {
+    std::memcpy(&out, c.rdram + addr, 16);
+    return;
+  }
+  read128_slow(c, addr, out);
+}
+
+inline void write128(Context& c, uint32_t addr, const Reg128& v) {
+  addr &= ~15u;
+  if (addr < kRdramSize) [[likely]] {
+    std::memcpy(c.rdram + addr, &v, 16);
+    return;
+  }
+  write128_slow(c, addr, v);
 }
 
 }  // namespace ballas::mem
