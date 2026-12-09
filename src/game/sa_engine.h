@@ -26,6 +26,20 @@ constexpr uint32_t kPacketWriteGp = 0x1080;
 // callback (0x500310) puts them in place of the materials' marker colours.
 constexpr uint32_t kVehicleColourTable = 0x007B7EB0;
 constexpr uint32_t kVehicleColoursGp = 0x09E4;
+// Vehicle lights, in the same callback: materials whose texture is the
+// lights texture (RwTexture* at gp + kVehicleLightsOffGp) carry marker
+// colours for the front left, front right, rear left and rear right light
+// (RGB FFAF00, 00FFC8, B9FF00, FF3C00). The callback makes them white, and
+// for each light whose byte at gp + kVehicleLightsOnGp + i is set it uses
+// the lit texture (gp + kVehicleLightsOnTextureGp) and surface properties
+// with an ambient coefficient of 16 and no diffuse (kLitLightSurface), so
+// the light shows at full brightness. A paint job texture (gp +
+// kVehiclePaintJobGp) first replaces textures whose name starts with '#'.
+constexpr uint32_t kVehicleLightsOffGp = 0x09CC;
+constexpr uint32_t kVehicleLightsOnTextureGp = 0x09D0;
+constexpr uint32_t kVehicleLightsOnGp = 0x09F0;
+constexpr uint32_t kVehiclePaintJobGp = 0x09E8;
+constexpr float kLitLightAmbient = 16.0f;
 // The lights atomics are lit with (RpLight*, at gp + these): one ambient and
 // one directional. The game sets their colours for each entity before it
 // draws it; the skin pipeline's light setup (0x3A98C0) reads them.

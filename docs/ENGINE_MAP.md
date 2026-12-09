@@ -196,9 +196,15 @@ secondary, 00FFFF tertiary, FF00FF quaternary) that stay in the RpMaterial.
 The vehicle pipeline's mesh callback (`0x500310`) swaps them for the paint
 of the vehicle being drawn while it builds the DMA packet: the four bytes
 at gp + 0x9E4 are indices into the colour table at `0x7B7EB0` (RwRGBA
-entries), and only RGB is replaced. Near them, gp + 0x9CC/0x9D0/0x9E8/0x9F0
-drive the light textures (on or off per light) and paint jobs, not yet
-mapped in detail.
+entries), and only RGB is replaced. The same callback does the lights and
+paint jobs. A texture whose name starts with `#` is first replaced by the
+paint job texture at gp + 0x9E8 (when set). Materials whose texture is the
+lights texture (gp + 0x9CC) carry marker colours for the front left, front
+right, rear left and rear right light (RGB FFAF00, 00FFC8, B9FF00, FF3C00):
+the callback turns them white, and for each light whose byte at gp + 0x9F0
++ i is set it uses the lit texture at gp + 0x9D0 and surface properties at
+`0x5FC370` (ambient 16, no diffuse), so a light that is on shows at full
+brightness.
 
 ## Skinned peds
 

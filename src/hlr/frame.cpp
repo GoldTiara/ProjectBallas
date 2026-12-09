@@ -452,7 +452,27 @@ void apply_vehicle_env(const Guest& g, uint32_t gp, std::vector<MaterialState>& 
 
 void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>& materials) {
   static constexpr uint32_t kMarkers[4] = {0x00FF3Cu, 0xAF00FFu, 0xFFFF00u, 0xFF00FFu};  // RGB, R low
-  for (MaterialState& m : materials)
+  static constexpr uint32_t kLights[4] = {0x00AFFFu, 0xC8FF00u, 0x00FFB9u, 0x003CFFu};   // RGB, R low
+  const uint32_t paint_job = g.u32(gp + sa::var::kVehiclePaintJobGp);
+  const uint32_t lights = g.u32(gp + sa::var::kVehicleLightsOffGp);
+  auto raster_of = [&](uint32_t tex) { return tex && g.valid(tex, 4) ? g.u32(tex + off::kTextureRaster) : 0u; };
+  for (MaterialState& m : materials) {
+    if (!m.material) continue;
+    uint32_t tex = g.u32(m.material + off::kMaterialTexture);
+    if (paint_job && tex && g.valid(tex, 0x11) && g.u8(tex + 0x10) == '#') {
+      tex = paint_job;
+      m.raster = raster_of(tex);
+    }
+    if (lights && tex == lights) {
+      const uint32_t rgb = m.colour & 0xFFFFFFu;
+      m.colour |= 0xFFFFFFu;
+      for (uint32_t i = 0; i < 4; ++i)
+        if (rgb == kLights[i] && g.u8(gp + sa::var::kVehicleLightsOnGp + i)) {
+          m.raster = raster_of(g.u32(gp + sa::var::kVehicleLightsOnTextureGp));
+          m.ambient = sa::var::kLitLightAmbient;
+        }
+      continue;
+    }
     for (uint32_t i = 0; i < 4; ++i) {
       if ((m.colour & 0xFFFFFFu) != kMarkers[i]) continue;
       const uint32_t index = g.u32(gp + sa::var::kVehicleColoursGp) >> (8 * i) & 0xFF;
@@ -460,6 +480,7 @@ void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>
       m.colour = (m.colour & 0xFF000000u) | (paint & 0xFFFFFFu);
       break;
     }
+  }
 }
 
 bool draws_pipeline(uint32_t) { return true; }
