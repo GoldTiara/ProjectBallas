@@ -316,7 +316,14 @@ is faint. The scroll terms are taken modulo 50 units of the vehicle's
 position (`0x507924` on), which moves the map as the car drives. The
 high-level renderer multiplies the MatFX coefficient by the shininess and
 uses a camera-space sphere map; the exact coordinates the microprogram
-computes are not mapped.
+computes are not mapped. The reflection also follows the light on the
+surface: in a street in shade at 10:16 (ambient 0.19, directional 0.23),
+the cars the PS2 renderer draws match the high-level renderer's without
+any reflection, and the reflection scaled by the vertex's light brings the
+lit ones in line too. The light block the vehicle pipeline sends the
+microprogram (written through gp + 0x11F0 by `0x391B78`) holds the inverse
+of the atomic's matrix, then each light's colour (w: kind, 1 directional,
+2 ambient) and a directional light's world direction.
 
 Translucent atomics (vehicle bodies with windows among them) are drawn from
 an alpha-sorted list (`0x292340` from `0x2701D8`, walking the list at

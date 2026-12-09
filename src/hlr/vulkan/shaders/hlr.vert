@@ -53,6 +53,7 @@ layout(location = 1) out vec4 out_colour;
 layout(location = 2) out vec3 out_view_normal;  // for environment maps
 layout(location = 3) out vec4 out_fog;          // the fog colour, and how much of the fragment is kept (a)
 layout(location = 4) out vec4 out_debug;        // the developer views computed per vertex
+layout(location = 5) out vec3 out_light;        // the light on a lit vertex (1 when unlit), which scales reflections
 
 // Developer views computed here (DebugView in hlr_vulkan.h).
 const int kViewLighting = 3, kViewPrelight = 4, kViewNight = 5, kViewPipelines = 14;
@@ -115,6 +116,7 @@ void main() {
       light += items.data[item + 4u + 2u * i].rgb * max(0.0, -dot(unit, items.data[item + 5u + 2u * i].xyz));
     c.rgb = min(light, vec3(1.0));
   }
+  out_light = ambient.w > 0.5 ? c.rgb : vec3(1.0);
   out_colour = c * material;
 
   const int view = int(p.fog.w + 0.5);

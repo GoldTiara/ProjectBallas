@@ -21,6 +21,7 @@ layout(location = 1) in vec4 in_colour;
 layout(location = 2) in vec3 in_view_normal;
 layout(location = 3) in vec4 in_fog;
 layout(location = 4) in vec4 in_debug;
+layout(location = 5) in vec3 in_light;
 layout(location = 0) out vec4 out_colour;
 layout(location = 1) out uint out_gs_depth;
 
@@ -85,8 +86,9 @@ void main() {
   if (p.flags.z > 0.0 ? c.a < p.flags.z : (p.flags.z < 0.0 && c.a >= -p.flags.z)) discard;
   if (p.depth.z > 0.0) {
     // RenderWare's environment map: a sphere map looked up with the
-    // normal in camera space, added in proportion to the coefficient.
-    c.rgb = min(c.rgb + texture(env, sphere_map_uv()).rgb * p.depth.z, vec3(1.0));
+    // normal in camera space, added in proportion to the coefficient and
+    // to the light on the surface, so cars in shade barely reflect.
+    c.rgb = min(c.rgb + texture(env, sphere_map_uv()).rgb * p.depth.z * in_light, vec3(1.0));
   }
   c.rgb = mix(in_fog.rgb, c.rgb, in_fog.a);
   const int view = int(p.fog.w + 0.5);
