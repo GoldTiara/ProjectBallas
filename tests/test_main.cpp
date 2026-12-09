@@ -1030,6 +1030,26 @@ void test_collector() {
   CHECK(mats[0].colour == 0xFF1020C0u && mats[1].colour == 0x80336699u && mats[2].colour == 0xFF808080u &&
         mats[3].colour == 0xFFFFFFFFu);
 
+  // Vehicle lights: materials with the lights texture turn white, and the
+  // lights that are on take the lit texture and full brightness.
+  {
+    const uint32_t off_tex = 0x3000, on_tex = 0x3100, mat_a = 0x3200, mat_b = 0x3300;
+    r.w32(off_tex + sa::off::kTextureRaster, 0x4000);
+    r.w32(on_tex + sa::off::kTextureRaster, 0x4100);
+    r.w32(gp + sa::var::kVehicleLightsOffGp, off_tex);
+    r.w32(gp + sa::var::kVehicleLightsOnTextureGp, on_tex);
+    r.w32(gp + sa::var::kVehicleLightsOnGp, 0x00000100u);  // front right on, front left off
+    r.w32(mat_a + sa::off::kMaterialTexture, off_tex);
+    r.w32(mat_b + sa::off::kMaterialTexture, off_tex);
+    std::vector<hlr::MaterialState> lights(2);
+    lights[0].material = mat_a, lights[0].colour = 0xFF00AFFFu, lights[0].raster = 0x4000;  // front left
+    lights[1].material = mat_b, lights[1].colour = 0xFFC8FF00u, lights[1].raster = 0x4000;  // front right
+    hlr::apply_vehicle_paint(r.guest(), gp, lights);
+    CHECK(lights[0].colour == 0xFFFFFFFFu && lights[0].raster == 0x4000 && lights[0].ambient == 1.0f);
+    CHECK(lights[1].colour == 0xFFFFFFFFu && lights[1].raster == 0x4100 &&
+          lights[1].ambient == sa::var::kLitLightAmbient);
+  }
+
   // Vehicle reflections: the environment map coefficient is scaled by the
   // shininess in the vehicle pipeline's plugin data, at the offset in
   // gp + kEnvMapPluginGp of each material.

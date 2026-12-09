@@ -457,13 +457,12 @@ void apply_vehicle_paint(const Guest& g, uint32_t gp, std::vector<MaterialState>
   const uint32_t lights = g.u32(gp + sa::var::kVehicleLightsOffGp);
   auto raster_of = [&](uint32_t tex) { return tex && g.valid(tex, 4) ? g.u32(tex + off::kTextureRaster) : 0u; };
   for (MaterialState& m : materials) {
-    if (!m.material) continue;
-    uint32_t tex = g.u32(m.material + off::kMaterialTexture);
+    uint32_t tex = m.material ? g.u32(m.material + off::kMaterialTexture) : 0u;
     if (paint_job && tex && g.valid(tex, 0x11) && g.u8(tex + 0x10) == '#') {
       tex = paint_job;
       m.raster = raster_of(tex);
     }
-    if (lights && tex == lights) {
+    if (tex && tex == lights) {
       const uint32_t rgb = m.colour & 0xFFFFFFu;
       m.colour |= 0xFFFFFFu;
       for (uint32_t i = 0; i < 4; ++i)
