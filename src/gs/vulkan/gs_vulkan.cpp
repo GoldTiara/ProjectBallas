@@ -178,7 +178,9 @@ struct VulkanBackend::Impl {
   uint32_t clut_loads = 0;  // loads recorded since the last flush
   int32_t run_minx = 0, run_miny = 0, run_maxx = 0, run_maxy = 0;
   uint32_t run_first = 0;
-  RangeSet run_targets, run_textures;
+  // What the open run writes, reads as textures, and depth it only tests
+  // (read, so transfers must wait for it, but not a hazard for textures).
+  RangeSet run_targets, run_textures, run_depth;
   std::vector<BlockRange> tex_ranges;   // the blocks the primitive being added reads
   std::vector<BlockRange> snap_ranges;  // the blocks each snapshot copies
   std::vector<VkBufferCopy> copy_regions[3];
@@ -669,6 +671,7 @@ struct VulkanBackend::Impl {
     BlockRange zb;
     if (ztest_or_write)
       zb = buffer_blocks(bits(s.zbuf, 0, 9) * 32, fbw, bits(s.zbuf, 24, 4) | 0x30, 0, uint32_t(p.maxy) + 1);
+    const BlockRange zw = bits(s.zbuf, 32, 1) ? BlockRange{} : zb;  // the depth it writes
     // The blocks the texture can be read from: the pages under the texels
     // the primitive's coordinates reach when they can be bounded, else the
     // whole texture.
@@ -699,7 +702,7 @@ struct VulkanBackend::Impl {
     // A primitive that samples its own target reads a snapshot taken just
     // before it. The run rule below gives it a run of its own. A depth
     // buffer it only tests is read, not written, so it needs none.
-    if (reads(fb) || (!bits(s.zbuf, 32, 1) && reads(zb))) {
+    if (reads(fb) || reads(zw)) {
       close_run();
       Cmd c{Cmd::kSnapshot};
       c.lo = uint32_t(snap_ranges.size());
@@ -716,7 +719,7 @@ struct VulkanBackend::Impl {
       const uint32_t count = uint32_t(prims.size()) - run_first;
       const bool snap = s.flags & kFlagSnapshot;
       if (frame != run_frame || zbuf != run_zbuf || count >= kMaxRunPrims || (!snap && reads_any(run_targets)) ||
-          run_textures.overlaps(fb) || run_textures.overlaps(zb))
+          run_textures.overlaps(fb) || run_textures.overlaps(zw))
         close_run();
     }
     if (!run_open) {
@@ -727,11 +730,13 @@ struct VulkanBackend::Impl {
       run_minx = p.minx; run_miny = p.miny; run_maxx = p.maxx; run_maxy = p.maxy;
       run_targets.clear();
       run_textures.clear();
+      run_depth.clear();
       run_zused = false;
     }
     run_zused = run_zused || ztest_or_write;
     run_targets.add(fb);
-    run_targets.add(zb);
+    run_targets.add(zw);
+    if (zw.empty()) run_depth.add(zb);
     // A primitive that reads a snapshot reads nothing the run writes.
     if (!(s.flags & kFlagSnapshot))
       for (const BlockRange& r : tex_ranges) run_textures.add(r);
@@ -754,7 +759,7 @@ struct VulkanBackend::Impl {
     const BlockRange dst = buffer_blocks(bits(bitbltbuf, 32, 14), bits(bitbltbuf, 48, 6), bits(bitbltbuf, 56, 6),
                                          bits(trxpos, 32, 11) + bits(trxreg, 0, 12),
                                          bits(trxpos, 48, 11) + bits(trxreg, 32, 12));
-    if (run_targets.overlaps(dst) || run_textures.overlaps(dst)) close_run();
+    if (run_targets.overlaps(dst) || run_textures.overlaps(dst) || run_depth.overlaps(dst)) close_run();
     Cmd c{Cmd::kUpload};
     c.upload.dbp = bits(bitbltbuf, 32, 14);
     c.upload.dbw = bits(bitbltbuf, 48, 6);
