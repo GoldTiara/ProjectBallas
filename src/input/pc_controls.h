@@ -66,18 +66,16 @@ class PcControls {
 
   struct Output {
     PadInput pad;
-    // Horizontal camera turn the mouse asks for this frame, in radians
-    // (positive to the right). Only set when the caller said the camera can
-    // be turned directly; otherwise the mouse is in pad.rx. Vertical motion
-    // always goes through the right stick (pad.ry): the follow camera eases
-    // back to the angle the stick last set, so only the stick moves it for
-    // good.
+    // Camera turn the mouse asks for this frame, in radians: yaw positive to
+    // the right, pitch positive looking up. Only set when the caller said the
+    // camera can be turned directly; otherwise the mouse is in pad.rx / ry.
     float yaw = 0;
+    float pitch = 0;
   };
 
-  // One frame (vblank). direct_camera: the camera follows the player on foot
-  // and the caller can turn it itself; the mouse then turns it directly
-  // sideways, and up / down the way the PC version does (mouse up looks up).
+  // One frame (vblank). direct_camera: the camera follows the player (on foot
+  // or in their vehicle) and the caller can turn it itself; the mouse then
+  // turns it directly, the way the PC version does (mouse up looks up).
   Output update(const HostInput& in, Activity activity, bool direct_camera);
 
  private:

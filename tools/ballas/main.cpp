@@ -707,11 +707,13 @@ int main(int argc, char** argv) {
           pc_controls->update(display.take_host_input(), view.activity, view.camera_turnable);
       // The turn waits for the game's next frame (game/player_view.h).
       if (!camera_turn_hooked) camera_turn_hooked = game::install_camera_turn_hook();
-      if (view.camera_turnable) {
-        if (camera_turn_hooked) game::queue_camera_turn(out.yaw);
-        else game::turn_camera(c, out.yaw);
-      }
       in = merge(in, merge(out.pad, display.gamepad_pad()));
+      if (view.camera_turnable) {
+        if (camera_turn_hooked) game::queue_camera_turn(out.yaw, out.pitch);
+        else game::turn_camera(c, out.yaw, out.pitch);
+      }
+      // A stick (keys or gamepad) turning the camera takes over from the mouse.
+      game::set_camera_stick(std::abs(int(in.rx) - 0x80) > 0x20 || std::abs(int(in.ry) - 0x80) > 0x20);
       display.set_mouse_captured(view.activity != input::Activity::Menu);
     } else if (have_window) {
       in = merge(in, display.pad());

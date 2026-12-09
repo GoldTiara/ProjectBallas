@@ -33,7 +33,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | GS on the GPU (Vulkan compute shaders on emulated GS memory) | `src/gs/vulkan/` | works; experimental 2x-4x resolution and anti-aliasing (slow) |
 | High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-4 of 7 done and 5-7 under way; `--hlr` draws the world natively, lit and fogged as the game does, and merges it into the game's frame under the effects, colour filter and HUD, with the sea and the grass; widescreen, draw distance and optional PC textures from your own copy |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
-| PC controls: keys per job and context, mouse camera | `src/input/`, `src/game/player_view.*`, `docs/CONTROLS.md` | done; the mouse turns the camera sideways directly, up / down through the right stick |
+| PC controls: keys per job and context, mouse camera | `src/input/`, `src/game/player_view.*`, `docs/CONTROLS.md` | done; the mouse turns the camera directly, both ways |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks, software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |

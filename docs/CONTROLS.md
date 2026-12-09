@@ -21,26 +21,27 @@ does the same on the host:
    do each job in that context.
 3. The mouse turns the camera. When the camera follows the player, on foot
    (mode 4) or in their vehicle (modes 3, 18 and 22, aimed at the vehicle),
-   sideways motion is written straight into the camera's horizontal angle,
-   so it turns exactly as far as the mouse moves, like on PC, at the same
-   speed on foot and in vehicles; a vehicle camera then swings back behind
-   the vehicle by itself, as with the stick. Earlier the vehicle cameras got
-   the mouse as a stick push, which the game's dead zone and turn
-   acceleration made feel slower than on foot. On foot the camera works its
-   angle out again every frame from where it stands around the player, so
-   the turn also rotates the camera's position points (+0x19C, +0x1A8,
-   +0x1D8, +0x1E4) and the horizontal part of its view direction (+0x190)
-   about the player; with only the angle written, the camera eased back
-   each frame and jumped as the next turn came, more so while walking. The
-   turn is applied once per game frame, at the start of its drawing
-   (`kRenderFrame`, after that frame's logic), with everything the mouse
-   moved since the last frame. Vertical motion, and all
-   mouse motion while aiming, pushes the right stick: the follow camera
-   eases its vertical angle back to the one the stick last set (kept
-   somewhere not found yet), so only the stick moves it for good. The
-   window's events are read every vblank, not only when a frame is shown,
-   so at a low frame rate the mouse still reaches the game on its next
-   frame.
+   mouse motion is written straight into the camera's angles, both ways, so
+   it turns exactly as far as the mouse moves, like on PC, at the same speed
+   on foot and in vehicles (mouse up looks up unless `invert_mouse_y`).
+   These cameras work their angles out again every frame from where they
+   stand around the target, so the turn also moves the camera's position
+   points (+0x19C, +0x1A8, +0x1D8, +0x1E4) and its view direction (+0x190):
+   sideways it rotates them about the target, up and down it moves them on
+   the sphere about the point the camera looks at. With only the angles
+   written, the camera eased back each frame and jumped as the next turn
+   came. The turn is applied once per game frame, at the start of its
+   drawing (`kRenderFrame`, after that frame's logic), with everything the
+   mouse moved since the last frame. After a turn the camera is held where
+   the mouse left it, by undoing each frame what the game did to the angles:
+   on foot until the mouse moves it again (the game would level it and swing
+   it behind CJ while walking; on PC it stays), in a vehicle for 1.5 seconds
+   (its horizontal angle kept relative to the vehicle's heading), after
+   which the game swings it back behind the vehicle as it drives. Pushing
+   the right stick (I J K L or a gamepad) lets the stick take over. Mouse
+   motion while aiming pushes the right stick. The window's events are read
+   every vblank, not only when a frame is shown, so at a low frame rate the
+   mouse still reaches the game on its next frame.
 4. The window hides the pointer and uses relative mouse motion while the game
    runs; it lets the pointer go in the pause menu, in the developer menu (F1)
    and when the window loses focus.
@@ -79,7 +80,7 @@ pixel) and `invert_mouse_y`. The scheme needs the known executable
 | driving | R / mouse wheel | radio station (d-pad up / down) |
 | driving | 2 | sub-mission (R3) |
 | driving | F / Enter | get out (Triangle) |
-| driving | Mouse | look around (right stick) |
+| driving | Mouse | look around |
 | cycling | W | pedal, tap to go faster (Cross) |
 | cycling | Left Shift / Left mouse | bunnyhop (Circle) |
 | cycling | S, Space, A D, Q E, 2, F | as when driving |
@@ -128,9 +129,8 @@ noted. Names follow the PC build where the layout matches it.
 | `CVehicle` subclass | +0x5D0 | 10 on the BMX (model 481 at +0x22), with 9 (bike) at +0x5CC: the PC numbering (+0x594 / +0x590 there). Other vehicle kinds are assumed to follow the PC numbers. |
 | `CTimer::m_UserPause` | gp + 0x94C (`0x66C1BC`) | Byte set while the pause menu is open; written only in `0x27B4B4`-`0x27B994` and read by the audio code to pause sound. |
 
-Not found yet: where the follow camera keeps the vertical angle the stick set
-(writing alpha, true alpha at +0xA4, the copies at `0x665A04`, gp + 0x554 and
-the camera's front vector does not last; moving the camera's position points
-up or down with it, as for the horizontal turn, is the next thing to try; the game eases back within about 20
-vblanks). Finding it would let the mouse move the camera vertically directly
-too.
+The vertical angle the follow camera eases back to is not stored anywhere
+on its own: like the horizontal one, it comes from the camera's position
+about its target. Moving the position points with the angle (above) makes a
+mouse turn last, so alpha, true alpha (+0xA4, minus alpha) and the view
+direction are written together with them.

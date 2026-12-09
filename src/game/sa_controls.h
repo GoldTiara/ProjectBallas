@@ -38,9 +38,8 @@ constexpr uint32_t kCameraCams = 0x174;
 constexpr uint32_t kCamSize = 0x238;
 // CCam.
 constexpr uint32_t kCamMode = 0x0C;          // int16, the PC build's mode numbers
-// Minus the vertical angle, wrapped to [0, 2 pi). Writing the angle (here
-// or at kCamAlpha) does not last: the follow camera eases back to the angle
-// the stick last set, which is kept elsewhere (not found yet).
+// Minus the vertical angle. Writing the angles alone does not last: the
+// follow cameras work them out again from their position (kCamFollowPoints).
 constexpr uint32_t kCamTrueAlpha = 0xA4;
 // kCamBeta again, in [0, 2 pi): the angle the camera ended its last frame at.
 constexpr uint32_t kCamTrueBeta = 0xA0;
@@ -56,6 +55,7 @@ constexpr uint32_t kCamFront = 0x190;
 constexpr uint32_t kCamFollowPoints[] = {0x19C, 0x1A8, 0x1D8, 0x1E4};
 constexpr uint32_t kCamTargetEntity = 0x21C;  // the ped on foot, the vehicle when driving
 constexpr uint32_t kPlaceableMatrix = 0x14;   // CEntity: CMatrix*
+constexpr uint32_t kMatrixForward = 0x10;     // CMatrix: forward axis (x, y, z)
 constexpr uint32_t kMatrixPos = 0x30;         // CMatrix: position (x, y, z)
 enum CamMode : int16_t {
   kModeBehindCar = 3, kModeFollowPed = 4, kModeSniper = 7, kModeRocketLauncher = 8, kModeFirstPerson = 16,

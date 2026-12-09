@@ -86,16 +86,16 @@ static void test_mouse() {
   m.mouse_dx = 100;
   m.mouse_dy = -40;  // moved up
   auto out = pc.update(m, Activity::OnFoot, true);
-  // Sideways directly; mouse up pushes the stick down (the follow camera
-  // looks up with it).
-  CHECK(out.yaw > 0 && out.pad.rx == 0x80 && out.pad.ry > 0x80);
-  // Twice the sensitivity, twice the turn; inverted Y flips the stick.
+  // Directly, both ways: mouse right turns right, mouse up looks up; the
+  // stick stays centred.
+  CHECK(out.yaw > 0 && out.pitch > 0 && out.pad.rx == 0x80 && out.pad.ry == 0x80);
+  // Twice the sensitivity, twice the turn; inverted Y flips the pitch.
   input::PcControls fast({2.0f, true});
   auto out2 = fast.update(m, Activity::OnFoot, true);
-  CHECK(std::fabs(out2.yaw - 2 * out.yaw) < 1e-6f && out2.pad.ry < 0x80);
+  CHECK(std::fabs(out2.yaw - 2 * out.yaw) < 1e-6f && std::fabs(out2.pitch + 2 * out.pitch) < 1e-6f);
   // Without direct camera control the mouse pushes the right stick.
   out = pc.update(m, Activity::Driving, false);
-  CHECK(out.yaw == 0 && out.pad.rx > 0x80 && out.pad.ry < 0x80);
+  CHECK(out.yaw == 0 && out.pitch == 0 && out.pad.rx > 0x80 && out.pad.ry < 0x80);
   // ... and lets go once the mouse stops.
   for (int i = 0; i < 20; ++i) out = pc.update(HostInput{}, Activity::Driving, false);
   CHECK(out.pad.rx == 0x80 && out.pad.ry == 0x80);
@@ -156,15 +156,32 @@ static void test_player_view() {
   // Paused.
   mem::write<uint8_t>(c, sc::kGp + sc::kUserPauseGp, 1);
   CHECK(game::read_player_view(c).activity == Activity::Menu);
-  // Turning right lowers beta and clears the stick's turn speed; it wraps.
+  // Turning right lowers beta, keeps the game's own turn speed, and swings
+  // the camera's position about the target; it wraps.
+  const uint32_t matrix = 0x00F10000;
+  mem::write<uint32_t>(c, vehicle + sc::kPlaceableMatrix, matrix);
+  mem::write<float>(c, matrix + sc::kMatrixPos, 10.0f);
+  mem::write<float>(c, matrix + sc::kMatrixPos + 4, 20.0f);
+  const uint32_t src = cam + sc::kCamFollowPoints[0];
+  mem::write<float>(c, src, 10.0f - 4.0f);  // 4 units behind along -x, looking along +x
+  mem::write<float>(c, src + 4, 20.0f);
+  mem::write<float>(c, cam + sc::kCamFront, 1.0f);
   mem::write<float>(c, cam + sc::kCamBeta, 1.0f);
   mem::write<float>(c, cam + sc::kCamBetaSpeed, 0.3f);
   game::turn_camera(c, 0.25f);
   CHECK(std::fabs(mem::read<float>(c, cam + sc::kCamBeta) - 0.75f) < 1e-6f);
-  CHECK(mem::read<float>(c, cam + sc::kCamBetaSpeed) == 0.3f);  // the game's own follow speed stays
+  CHECK(mem::read<float>(c, cam + sc::kCamBetaSpeed) == 0.3f);
+  const float sx = mem::read<float>(c, src) - 10.0f, sy = mem::read<float>(c, src + 4) - 20.0f;
+  CHECK(std::fabs(std::hypot(sx, sy) - 4.0f) < 1e-4f && std::fabs(std::atan2(sy, sx) - (3.14159265f - 0.25f)) < 1e-4f);
   mem::write<float>(c, cam + sc::kCamBeta, -3.0f);
   game::turn_camera(c, 0.5f);
   CHECK(mem::read<float>(c, cam + sc::kCamBeta) > 2.5f);
+  // Looking up raises alpha, within the game's limits.
+  mem::write<float>(c, cam + sc::kCamAlpha, 0.0f);
+  game::turn_camera(c, 0.0f, 0.1f);
+  CHECK(std::fabs(mem::read<float>(c, cam + sc::kCamAlpha) - 0.1f) < 1e-6f);
+  game::turn_camera(c, 0.0f, 5.0f);
+  CHECK(mem::read<float>(c, cam + sc::kCamAlpha) == sc::kCamAlphaMax);
 }
 
 // Esc closes the pause menu (Triangle at its top level); still held when

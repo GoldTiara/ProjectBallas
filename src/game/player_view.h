@@ -24,21 +24,24 @@ struct PlayerView {
 
 PlayerView read_player_view(Context& c);
 
-// Turns the active camera sideways by yaw (radians, positive to the right),
-// when read_player_view() said it can. The game keeps its own turn speed,
-// so a vehicle camera goes on following the vehicle. (The vertical
-// angle is left to the stick: the game eases it back to the angle the stick
-// last set.)
-void turn_camera(Context& c, float yaw);
+// Turns the active camera by yaw (radians, positive to the right) and pitch
+// (positive looking up), when read_player_view() said it can. The follow
+// cameras work their angles out again each frame from where they stand
+// around the target, so the camera's position is moved with the angles.
+void turn_camera(Context& c, float yaw, float pitch = 0);
 
 // Mouse look applied once per game frame: queue_camera_turn() adds to a
 // pending turn that a hook at the start of the frame's drawing (after the
 // game logic of that frame) hands to turn_camera(), so a frame gets the
-// whole turn since the last one, whatever the frame rate.
-// install_camera_turn_hook() needs the
-// recompiled code registered (call it once the game runs); without it, turn
-// at the vblank instead.
-void queue_camera_turn(float yaw);
+// whole turn since the last one, whatever the frame rate. The hook then
+// holds the camera where the mouse left it: on foot until the mouse moves it
+// again, in a vehicle for a moment before the game swings it back behind.
+// set_camera_stick(true) while the right stick turns the camera lets the
+// stick take over. install_camera_turn_hook() needs the recompiled code
+// registered (call it once the game runs); without it, turn at the vblank
+// instead.
+void queue_camera_turn(float yaw, float pitch = 0);
+void set_camera_stick(bool active);
 bool install_camera_turn_hook();
 
 }  // namespace ballas::game

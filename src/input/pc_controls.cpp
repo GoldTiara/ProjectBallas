@@ -218,14 +218,17 @@ PcControls::Output PcControls::update(const HostInput& raw, Activity activity, b
   pad.rx = axis(in, key::kJ, key::kL);
   pad.ry = axis(in, key::kI, key::kK);
   const float dx = in.mouse_dx * options_.mouse_sensitivity;
-  float dy = (options_.invert_mouse_y ? -in.mouse_dy : in.mouse_dy) * options_.mouse_sensitivity;
-  // The PS2 follow camera rises (looks down) with the stick pushed up; the
-  // PC one looks up with the mouse pushed up.
-  if (direct_camera) dy = -dy;
-  // Mouse speed, smoothed over a few vblanks, as a stick push.
-  stick_vx_ = direct_camera ? 0.0f : 0.5f * stick_vx_ + 0.5f * dx;
-  stick_vy_ = 0.5f * stick_vy_ + 0.5f * dy;
-  if (direct_camera) out.yaw = dx * kRadiansPerPixel;
+  const float dy = (options_.invert_mouse_y ? -in.mouse_dy : in.mouse_dy) * options_.mouse_sensitivity;
+  if (direct_camera) {
+    // Turned directly, as on PC: mouse up looks up.
+    out.yaw = dx * kRadiansPerPixel;
+    out.pitch = -dy * kRadiansPerPixel;
+    stick_vx_ = stick_vy_ = 0;
+  } else {
+    // Mouse speed, smoothed over a few vblanks, as a stick push.
+    stick_vx_ = 0.5f * stick_vx_ + 0.5f * dx;
+    stick_vy_ = 0.5f * stick_vy_ + 0.5f * dy;
+  }
   auto to_stick = [](float v) {
     const float s = std::clamp(v / kStickFullSpeed, -1.0f, 1.0f);
     return uint8_t(std::lround(128.0f + s * (s < 0 ? 128.0f : 127.0f)));
