@@ -45,6 +45,8 @@ class VulkanBackend final : public Backend {
   void sync(Memory& mem) override;
   bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba, int& width,
                int& height) override;
+  bool display_on_device(const DisplayRegs& regs, bool full_colour, uint64_t& buffer, int& width,
+                         int& height) override;
   // The displayed image's height as a multiple of the PS2's.
   int scale() const;
   // The sub-samples a pixel gets along x and y with these options (also the

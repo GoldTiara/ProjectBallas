@@ -133,6 +133,16 @@ class Backend {
   // there was none). Returns false when there is nothing to show.
   virtual bool display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba,
                        int& width, int& height) = 0;
+  // The same image left on the GPU for a window on the backend's device to
+  // present: `buffer` is the backend's handle of it (a VkBuffer, RGBA8 row
+  // by row), valid for work submitted after this call and until the next
+  // one. Nothing is read back. False when there is nothing to show or the
+  // backend has no device.
+  virtual bool display_on_device(const DisplayRegs& regs, bool full_colour, uint64_t& buffer, int& width,
+                                 int& height) {
+    (void)regs, (void)full_colour, (void)buffer, (void)width, (void)height;
+    return false;
+  }
 };
 
 }  // namespace ballas::gs

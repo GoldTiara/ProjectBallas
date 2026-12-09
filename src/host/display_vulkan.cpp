@@ -71,6 +71,9 @@ struct Display::Impl {
   input::HostInput host;
   bool want_mouse_captured = false;
   float aspect = 4.0f / 3.0f;  // of the picture on screen, width over height
+  // On the renderers' device (attach()), the instance, surface and device
+  // are that device's; otherwise (open()) the display's own.
+  std::shared_ptr<gpu::VulkanDevice> shared;
   VkInstance instance = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
@@ -126,7 +129,8 @@ struct Display::Impl {
     return UINT32_MAX;
   }
 
-  bool init(const std::string& title, int width, int height, std::string* error) {
+  bool open_window(const std::string& title, int width, int height, std::string* error) {
+    if (window) return true;
     auto fail = [error](const std::string& what) {
       if (error) *error = what;
       return false;
@@ -134,6 +138,48 @@ struct Display::Impl {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return fail(std::string("SDL_Init: ") + SDL_GetError());
     window = SDL_CreateWindow(title.c_str(), width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!window) return fail(std::string("SDL_CreateWindow: ") + SDL_GetError());
+    return true;
+  }
+
+  bool vulkan_target(gpu::VulkanDevice::Window& out, std::string* error) {
+    Uint32 ext_count = 0;
+    const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+    if (!exts) {
+      if (error) *error = std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError();
+      return false;
+    }
+    out.instance_extensions.assign(exts, exts + ext_count);
+    SDL_Window* w = window;
+    out.make_surface = [w](VkInstance inst) {
+      VkSurfaceKHR s = VK_NULL_HANDLE;
+      if (!SDL_Vulkan_CreateSurface(w, inst, nullptr, &s)) return VkSurfaceKHR(VK_NULL_HANDLE);
+      return s;
+    };
+    return true;
+  }
+
+  bool attach(std::shared_ptr<gpu::VulkanDevice> dev, std::string* error) {
+    if (!dev || !dev->surface()) {
+      if (error) *error = "the device has no surface for this window";
+      return false;
+    }
+    shared = std::move(dev);
+    instance = shared->instance();
+    surface = shared->surface();
+    gpu = shared->gpu();
+    device = shared->device();
+    queue_family = shared->queue_family();
+    queue = shared->queue();
+    std::fprintf(stderr, "[display] presenting from the renderers' Vulkan device\n");
+    return setup(error);
+  }
+
+  bool init(const std::string& title, int width, int height, std::string* error) {
+    auto fail = [error](const std::string& what) {
+      if (error) *error = what;
+      return false;
+    };
+    if (!open_window(title, width, height, error)) return false;
 
     Uint32 ext_count = 0;
     const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
@@ -200,7 +246,15 @@ struct Display::Impl {
     dci.ppEnabledExtensionNames = &dev_ext;
     if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) return fail("vkCreateDevice failed");
     vkGetDeviceQueue(device, queue_family, 0, &queue);
+    return setup(error);
+  }
 
+  // Command buffers, sync objects and the swapchain, on whichever device.
+  bool setup(std::string* error) {
+    auto fail = [error](const std::string& what) {
+      if (error) *error = what;
+      return false;
+    };
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = queue_family;
@@ -478,42 +532,69 @@ struct Display::Impl {
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
   }
 
+  // A frame from host memory: copied into this frame's staging buffer.
   bool present(const uint32_t* rgba, int w, int h) {
+    return show(w, h, [&](Frame& f) -> VkBuffer {
+      const VkDeviceSize bytes = VkDeviceSize(w) * VkDeviceSize(h) * 4;
+      if (!ensure_staging(f, bytes)) return VK_NULL_HANDLE;
+      std::memcpy(f.staging_ptr, rgba, size_t(bytes));
+      return f.staging;
+    });
+  }
+
+  // A frame the renderers left in a buffer on the shared device (RGBA8, row
+  // by row). The queue runs it after the work that wrote it: the copy only
+  // needs a barrier, and one at the end keeps later work from overwriting
+  // the buffer before the copy has read it.
+  bool present_buffer(VkBuffer buffer, int w, int h) {
+    if (!shared) return pump();
+    return show(w, h, [&](Frame&) { return buffer; });
+  }
+
+  template <typename Source>
+  bool show(int w, int h, Source source) {
     if (closed) return false;
     if (swap_dirty || !swapchain) {
       vkDeviceWaitIdle(device);
-      if (!create_swapchain()) return true;
+      if (!create_swapchain()) return pump();
     }
-    if (swap_extent.width == 0 || swap_extent.height == 0 || !swapchain) return true;
-    if (!ensure_source(w, h)) return true;
+    if (swap_extent.width == 0 || swap_extent.height == 0 || !swapchain) return pump();
+    if (!ensure_source(w, h)) return pump();
 
     Frame& f = frames[frame_index];
     vkWaitForFences(device, 1, &f.done, VK_TRUE, UINT64_MAX);
-    const VkDeviceSize bytes = VkDeviceSize(w) * VkDeviceSize(h) * 4;
-    if (!ensure_staging(f, bytes)) return true;
 
     uint32_t image = 0;
     VkResult r = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &image);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
       swap_dirty = true;
-      return true;
+      return pump();
     }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return true;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return pump();
+    // Without a source the acquired image is still presented, cleared.
+    const VkBuffer from = source(f);
     vkResetFences(device, 1, &f.done);
-    std::memcpy(f.staging_ptr, rgba, size_t(bytes));
 
     VkCommandBuffer cmd = f.cmd;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
+    if (shared) {
+      // After the renderers' writes to the buffer, submitted before.
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
 
     barrier(cmd, src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {uint32_t(w), uint32_t(h), 1};
-    vkCmdCopyBufferToImage(cmd, f.staging, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (from) vkCmdCopyBufferToImage(cmd, from, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     barrier(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -563,6 +644,12 @@ struct Display::Impl {
     } else {
       barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
               VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
+    if (shared) {
+      // Later work on the queue may overwrite the buffer: only after the copy.
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 0, nullptr);
     }
     vkEndCommandBuffer(cmd);
 
@@ -709,8 +796,14 @@ struct Display::Impl {
       if (src_mem) vkFreeMemory(device, src_mem, nullptr);
       if (pool) vkDestroyCommandPool(device, pool, nullptr);
       if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
-      vkDestroyDevice(device, nullptr);
+      if (!shared) vkDestroyDevice(device, nullptr);
       device = VK_NULL_HANDLE;
+    }
+    if (shared) {
+      // The device, surface and instance are the shared device's.
+      surface = VK_NULL_HANDLE;
+      instance = VK_NULL_HANDLE;
+      shared.reset();
     }
     if (surface) {
       SDL_Vulkan_DestroySurface(instance, surface, nullptr);
@@ -740,6 +833,22 @@ bool Display::open(const std::string& title, int width, int height, std::string*
 }
 
 bool Display::present(const uint32_t* rgba, int width, int height) { return impl_->present(rgba, width, height); }
+
+bool Display::open_window(const std::string& title, int width, int height, std::string* error) {
+  return impl_->open_window(title, width, height, error);
+}
+
+bool Display::vulkan_target(gpu::VulkanDevice::Window& out, std::string* error) {
+  return impl_->vulkan_target(out, error);
+}
+
+bool Display::attach(std::shared_ptr<gpu::VulkanDevice> device, std::string* error) {
+  return impl_->attach(std::move(device), error);
+}
+
+bool Display::present_buffer(VkBuffer buffer, int width, int height) {
+  return impl_->present_buffer(buffer, width, height);
+}
 
 bool Display::pump_events() { return impl_->pump(); }
 

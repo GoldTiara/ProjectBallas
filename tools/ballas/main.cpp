@@ -362,11 +362,24 @@ int main(int argc, char** argv) {
   const bool hlr_merge = hlr_on && !hlr_view;
   // One Vulkan device for the GS backend and the high-level renderer, so the
   // merged world never leaves the GPU.
+  // The window is opened first so the device can present to it too: frames
+  // then go from the GS to the screen without leaving the GPU.
+  host::Display display;
+  gpu::VulkanDevice::Window window_target;
+  bool window_made = false;
+  std::string window_error;
+  if (!headless)
+    window_made = display.open_window("ProjectBallas", settings.window_width, settings.window_height, &window_error) &&
+                  display.vulkan_target(window_target, &window_error);
   std::shared_ptr<gpu::VulkanDevice> vk_device;
   std::unique_ptr<gs::VulkanBackend> gs_gpu;  // created below
   if (settings.renderer == "vulkan" || hlr_on) {
     std::string verr;
-    vk_device = gpu::VulkanDevice::create(&verr);
+    vk_device = gpu::VulkanDevice::create(&verr, window_made ? &window_target : nullptr);
+    if (!vk_device && window_made) {
+      std::fprintf(stderr, "[ballas] the renderers' Vulkan device cannot present (%s)\n", verr.c_str());
+      vk_device = gpu::VulkanDevice::create(&verr);
+    }
     if (!vk_device) std::fprintf(stderr, "[ballas] no Vulkan device (%s)\n", verr.c_str());
   }
   bool hlr_replace = hlr_merge && hlr_start;
@@ -448,36 +461,53 @@ int main(int argc, char** argv) {
   };
 
   // The window shows every second vblank (30 updates per second of game time).
-  host::Display display;
   bool display_open = false;
+  bool display_on_device = false;  // presenting from vk_device
   if (!headless) {
-    std::string derr;
-    display_open = display.open("ProjectBallas", settings.window_width, settings.window_height, &derr);
+    std::string derr = window_error;
+    if (window_made && vk_device && vk_device->surface())
+      display_on_device = display_open = display.attach(vk_device, &derr);
+    if (!display_open && window_made)
+      display_open = display.open("ProjectBallas", settings.window_width, settings.window_height, &derr);
     if (display_open) {
+      auto window_keys = [&] {
+        if (hlr_frames && display.take_function_key(2)) {
+          if (hlr_merge) {
+            hlr_replace = !hlr_replace;
+            hlr_frames->set_replace(hlr_replace);
+            std::fprintf(stderr, "[hlr] world drawn by the %s renderer\n", hlr_replace ? "high-level" : "PS2");
+          } else {
+            hlr_view = !hlr_view;
+            std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
+          }
+        }
+        display.set_aspect(widescreen.aspect());
+      };
       kernel.set_frame_sink(
-          [&](const uint32_t* rgba, int w, int h) {
-            if (hlr_frames && display.take_function_key(2)) {
-              if (hlr_merge) {
-                hlr_replace = !hlr_replace;
-                hlr_frames->set_replace(hlr_replace);
-                std::fprintf(stderr, "[hlr] world drawn by the %s renderer\n", hlr_replace ? "high-level" : "PS2");
-              } else {
-                hlr_view = !hlr_view;
-                std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
-              }
-            }
-            display.set_aspect(widescreen.aspect());
+          [&, window_keys](const uint32_t* rgba, int w, int h) {
+            window_keys();
             int hw = 0, hh = 0;
             if (hlr_view && hlr_render(hw, hh)) return display.present(hlr_image.data(), hw, hh);
             return display.present(rgba, w, h);
           },
           2);
+      // The Vulkan GS's frame, straight from the GPU (the high-level
+      // renderer's debug view still goes through host memory).
+      if (display_on_device)
+        kernel.set_device_frame_sink([&, window_keys](uint64_t buffer, int w, int h) {
+          if (hlr_view) return -1;
+          window_keys();
+          return display.present_buffer(VkBuffer(buffer), w, h) ? 1 : 0;
+        });
     } else {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
     }
   }
   // A headless run still builds every frame the window would show (the GPU
-  // renderer's cost depends on it), and drops it.
+  // renderer's cost depends on it), and drops it; like the window, on the
+  // GPU when the GS runs there.
+  if (headless)
+    kernel.set_device_frame_sink([&](uint64_t, int, int) { return hlr_view ? -1 : 1; });
   if (headless)
     kernel.set_frame_sink(
         [&](const uint32_t*, int, int) {

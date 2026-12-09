@@ -101,6 +101,8 @@ target_compile_options(ballas_display PRIVATE -Wno-missing-field-initializers)
 add_library(ballas_gpu STATIC src/gpu/vulkan_device.cpp)
 target_include_directories(ballas_gpu PUBLIC src)
 target_link_libraries(ballas_gpu PUBLIC Vulkan::Vulkan)
+# The window presents from that device when the renderers run on it.
+target_link_libraries(ballas_display PUBLIC ballas_gpu)
 
 # GS renderer on the GPU: compute shaders compiled to SPIR-V at build time.
 find_program(GLSLC glslc REQUIRED)

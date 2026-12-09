@@ -980,6 +980,12 @@ bool Gs::read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool
   return decode_display(display_regs(), rgba, width, height);
 }
 
+bool Gs::display_on_device(uint64_t& buffer, int& width, int& height) {
+  if (!backend_) return false;
+  flush_upload();
+  return backend_->display_on_device(display_regs(), full_colour_, buffer, width, height);
+}
+
 bool Gs::decode_display(const DisplayRegs& r, std::vector<uint32_t>& rgba, int& width, int& height) {
   DisplayFrame f;
   if (!display_frame(r, f)) return false;

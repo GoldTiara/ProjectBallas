@@ -7,7 +7,7 @@
 
 namespace ballas::gpu {
 
-std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
+std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error, const Window* window) {
   auto fail = [error](const char* what) {
     if (error) *error = what;
     return std::shared_ptr<VulkanDevice>();
@@ -18,12 +18,20 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
   app.apiVersion = VK_API_VERSION_1_1;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo = &app;
+  if (window) {
+    ici.enabledExtensionCount = uint32_t(window->instance_extensions.size());
+    ici.ppEnabledExtensionNames = window->instance_extensions.data();
+  }
   const char* layer = "VK_LAYER_KHRONOS_validation";
   if (std::getenv("BALLAS_VK_VALIDATION")) {
     ici.enabledLayerCount = 1;
     ici.ppEnabledLayerNames = &layer;
   }
   if (vkCreateInstance(&ici, nullptr, &d->instance_) != VK_SUCCESS) return fail("vkCreateInstance failed");
+  if (window) {
+    d->surface_ = window->make_surface(d->instance_);
+    if (!d->surface_) return fail("the window's Vulkan surface could not be made");
+  }
 
   uint32_t n = 0;
   vkEnumeratePhysicalDevices(d->instance_, &n, nullptr);
@@ -41,6 +49,11 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
     for (uint32_t i = 0; i < qn; ++i) {
       const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
       if ((qs[i].queueFlags & want) != want) continue;
+      if (d->surface_) {
+        VkBool32 present = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(g, i, d->surface_, &present);
+        if (!present) continue;
+      }
       VkPhysicalDeviceProperties props;
       vkGetPhysicalDeviceProperties(g, &props);
       const int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
@@ -52,7 +65,9 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
       break;
     }
   }
-  if (!d->gpu_) return fail("no Vulkan device with graphics, compute, shaderInt64 and shaderFloat64");
+  if (!d->gpu_)
+    return fail(window ? "no Vulkan device with graphics, compute, shaderInt64, shaderFloat64 and presenting to the window"
+                       : "no Vulkan device with graphics, compute, shaderInt64 and shaderFloat64");
   vkGetPhysicalDeviceProperties(d->gpu_, &d->props_);
   vkGetPhysicalDeviceMemoryProperties(d->gpu_, &d->mem_props_);
   VkPhysicalDeviceFeatures have;
@@ -76,6 +91,11 @@ std::shared_ptr<VulkanDevice> VulkanDevice::create(std::string* error) {
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
   dci.pEnabledFeatures = &feats;
+  const char* swapchain = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+  if (window) {
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = &swapchain;
+  }
   if (vkCreateDevice(d->gpu_, &dci, nullptr, &d->device_) != VK_SUCCESS) return fail("vkCreateDevice failed");
   vkGetDeviceQueue(d->device_, d->queue_family_, 0, &d->queue_);
   std::fprintf(stderr, "[gpu] Vulkan device: %s\n", d->props_.deviceName);
@@ -87,6 +107,7 @@ VulkanDevice::~VulkanDevice() {
     vkDeviceWaitIdle(device_);
     vkDestroyDevice(device_, nullptr);
   }
+  if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
   if (instance_) vkDestroyInstance(instance_, nullptr);
 }
 

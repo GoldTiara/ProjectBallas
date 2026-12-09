@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Host window: an SDL3 window presenting frames through Vulkan. For now it
-// shows the GS display output produced by the reference rasterizer: each
-// frame is uploaded as an image and blitted (scaled) to the swapchain.
+// Host window: an SDL3 window presenting frames through Vulkan. A frame is
+// copied into an image and blitted (scaled) to the swapchain: from host
+// memory (the software GS), or, on the renderers' own device, straight from
+// the buffer the Vulkan GS built it in.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <string>
 
 #include "common/pad_input.h"
+#include "gpu/vulkan_device.h"
 #include "input/pc_controls.h"
 
 namespace ballas::host {
@@ -24,9 +26,20 @@ class Display {
   // Opens the window. On failure returns false and fills *error.
   bool open(const std::string& title, int width, int height, std::string* error);
 
+  // Or presents from the renderers' device, so frames they leave on the GPU
+  // reach the screen without a copy through host memory: open_window(), then
+  // vulkan_target() for creating the device, then attach() it.
+  bool open_window(const std::string& title, int width, int height, std::string* error);
+  bool vulkan_target(gpu::VulkanDevice::Window& out, std::string* error);
+  bool attach(std::shared_ptr<gpu::VulkanDevice> device, std::string* error);
+
   // Shows a width x height RGBA8 frame (R in the low byte). Returns false
   // once the window has been closed.
   bool present(const uint32_t* rgba, int width, int height);
+  // Shows a width x height RGBA8 frame from a buffer on the attached device,
+  // written by work already submitted to its queue. Returns false once the
+  // window has been closed.
+  bool present_buffer(VkBuffer buffer, int width, int height);
 
   // The shape the frame is shown at, width over height: 4:3 by default, 16:9
   // when the game draws for a widescreen TV (squeezed horizontally, as the

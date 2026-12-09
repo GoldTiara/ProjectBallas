@@ -150,6 +150,13 @@ class Kernel : public Hooks {
     frame_sink_ = std::move(sink);
     sink_every_ = every;
   }
+  // Tried first at the same vblanks when set: the displayed frame left on the
+  // GS backend's GPU (Gs::display_on_device), for a window on that device.
+  // Returns 1 once shown, 0 to end the program, and -1 for the frame
+  // sink's copy in host memory instead.
+  void set_device_frame_sink(std::function<int(uint64_t buffer, int width, int height)> sink) {
+    device_sink_ = std::move(sink);
+  }
 
   // Called when the game starts a DMA transfer, before it runs: channel,
   // CHCR as written, and the channel's MADR, QWC and TADR (for tracing).
@@ -271,6 +278,7 @@ class Kernel : public Hooks {
   uint64_t frame_from_ = 0;
   uint64_t frames_dumped_ = 0;
   std::function<bool(const uint32_t*, int, int)> frame_sink_;
+  std::function<int(uint64_t, int, int)> device_sink_;
   std::function<void()> vblank_hook_;
   std::function<void(int, uint32_t, uint32_t, uint32_t, uint32_t)> dma_observer_;
   std::function<void(uint32_t)> vif1_tag_observer_;

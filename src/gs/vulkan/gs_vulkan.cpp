@@ -656,7 +656,7 @@ struct VulkanBackend::Impl {
 
   // Records building the image of `f` and copying it to the current slot.
   // The slot must be idle. Returns false when out of memory.
-  bool record_display(Slot& s, const DisplayFrame& f, bool full, DisplayRequest& req) {
+  bool record_display(Slot& s, const DisplayFrame& f, bool full, DisplayRequest& req, bool on_device) {
     // aa sub-samples a pixel along each axis are averaged into one.
     req.params = {f.fbp, f.fbw, f.psm, f.dbx, f.dby, uint32_t(f.width), uint32_t(f.height), sx, sy,
                   (uint32_t(f.width) * sx + aa - 1) / aa, uint32_t(f.height) * sy / aa, aa, full ? 1u : 0u};
@@ -670,7 +670,7 @@ struct VulkanBackend::Impl {
         return false;
       for (Slot& o : slots) bind(o.set, 10, disp);
     }
-    if (s.shown.size < bytes) {
+    if (!on_device && s.shown.size < bytes) {
       free_buffer(s.shown);
       if (!make_readback(s.shown, bytes)) return false;
     }
@@ -689,8 +689,11 @@ struct VulkanBackend::Impl {
   // With `frame`, also builds the displayed image of it: with `late` it is
   // only started, and `rgba` gets the image the last late flush started
   // instead (returns whether there was one); otherwise `rgba` gets this one.
+  // With `on_device`, the image is only built, in `disp`, for later work on
+  // the queue to read (nothing is copied back or waited for).
   bool flush(Memory* mem, const DisplayFrame* frame = nullptr, bool full = true, bool late = false,
-             std::vector<uint32_t>* rgba = nullptr, int* width = nullptr, int* height = nullptr) {
+             std::vector<uint32_t>* rgba = nullptr, int* width = nullptr, int* height = nullptr,
+             bool on_device = false) {
     close_run();
     bool shown = false;
     if (late) {
@@ -712,7 +715,7 @@ struct VulkanBackend::Impl {
       return shown;
     }
     DisplayRequest req;
-    if (frame && !record_display(s, *frame, full, req))
+    if (frame && !record_display(s, *frame, full, req, on_device))
       std::fprintf(stderr, "[gs] out of memory for a %dx%d display image\n", frame->width, frame->height);
     // A layer on the device is bound for this batch (inject() ends the batch
     // after one, so each batch has at most one).
@@ -802,10 +805,12 @@ struct VulkanBackend::Impl {
       use(display_pipe);
       vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof req.params, &req.params);
       vkCmdDispatch(cmd, (req.params.out_w + 15) / 16, (req.params.out_h + 15) / 16, 1);
-      barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-              VK_ACCESS_TRANSFER_READ_BIT);
-      VkBufferCopy region{0, 0, VkDeviceSize(req.params.out_w) * req.params.out_h * 4};
-      vkCmdCopyBuffer(cmd, disp.buf, s.shown.buf, 1, &region);
+      if (!on_device) {
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy region{0, 0, VkDeviceSize(req.params.out_w) * req.params.out_h * 4};
+        vkCmdCopyBuffer(cmd, disp.buf, s.shown.buf, 1, &region);
+      }
       s.shown_w = int(req.params.out_w);
       s.shown_h = int(req.params.out_h);
     }
@@ -816,15 +821,19 @@ struct VulkanBackend::Impl {
       VkBufferCopy region{0, 0, kVramSize};
       vkCmdCopyBuffer(cmd, vram.buf, s.readback.buf, 1, &region);
     }
-    if (mem || req.on)
+    if (mem || (req.on && !on_device))
       barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               VK_ACCESS_HOST_READ_BIT);
     end_barrier();
-    const bool wait_now = mem || (req.on && !late);
+    const bool wait_now = mem || (req.on && !late && !on_device);
     submit(wait_now);
-    s.display_pending = req.on && late;
+    s.display_pending = req.on && late && !on_device;
     if (mem) std::memcpy(mem->data(), s.readback.ptr, kVramSize);
-    if (req.on && !late) {
+    if (req.on && on_device) {
+      *width = s.shown_w;
+      *height = s.shown_h;
+      shown = true;
+    } else if (req.on && !late) {
       take_display(s, *rgba, *width, *height);
       shown = true;
     }
@@ -882,6 +891,15 @@ bool VulkanBackend::display(const DisplayRegs& regs, bool full_colour, bool late
   const bool on = display_frame(regs, f);
   // Late: the image the previous call started, even when nothing is shown now.
   return impl_->flush(nullptr, on ? &f : nullptr, full_colour, late, &rgba, &width, &height);
+}
+
+bool VulkanBackend::display_on_device(const DisplayRegs& regs, bool full_colour, uint64_t& buffer, int& width,
+                                      int& height) {
+  DisplayFrame f;
+  if (!display_frame(regs, f)) return false;
+  if (!impl_->flush(nullptr, &f, full_colour, false, nullptr, &width, &height, true)) return false;
+  buffer = uint64_t(impl_->disp.buf);
+  return buffer != 0;
 }
 
 int VulkanBackend::scale() const { return int(impl_->sy / impl_->aa); }

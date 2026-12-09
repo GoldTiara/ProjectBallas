@@ -90,6 +90,8 @@ class Gs {
   // its work first: the frame may be the one displayed at the previous late
   // call.
   bool read_display(std::vector<uint32_t>& rgba, int& width, int& height, bool late = false);
+  // The displayed image left on the backend's device (Backend::display_on_device).
+  bool display_on_device(uint64_t& buffer, int& width, int& height);
   // Shows 16-bit frames in the full colour they were drawn with, where the
   // backend keeps it (on by default), instead of the PS2's 16-bit output.
   void set_full_colour(bool on) { full_colour_ = on; }
