@@ -129,7 +129,11 @@ bool on_print_char(Context& c, uint32_t addr) {
   const float delta = (squeeze(anchor).b - squeeze(Anchor::kCentre).b) / g_squeeze;
   const uint32_t batch = sa::var::kBatch;
   const int32_t before = int32_t(mem::read<uint32_t>(c, batch + sa::off::kBatchCount));
+  // Button icons in the text (gp + 0xAFC set) are drawn here through Im2D.
+  const Anchor saved = g_anchor;
+  g_anchor = anchor;
   rt::call_unhooked(c, addr);
+  g_anchor = saved;
   const int32_t after = int32_t(mem::read<uint32_t>(c, batch + sa::off::kBatchCount));
   if (mem::read<uint8_t>(c, batch + sa::off::kBatchType) != 0) return true;
   for (int32_t i = std::max(before, 0); i < std::min(after, 256); ++i) {

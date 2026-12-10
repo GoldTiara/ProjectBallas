@@ -579,7 +579,7 @@ the cards in world space to a few millimetres.
 | `0x3C4840` | Adds a sprite to the 2D batch at `0x836CF0` |
 | `0x3C5000` | Draws and empties a batch (`a0`), called when the type changes or it is full |
 | `0x2A6090` | Draws the font's queue (read pointer in `s3`) and empties it |
-| `0x2A5A30` | `CFont::PrintChar(f12 x, f13 y, ...)`: one glyph into the 2D batch; drops glyphs off the 640x448 screen |
+| `0x2A5A30` | `CFont::PrintChar(f12 x, f13 y, ...)`: one glyph into the 2D batch; drops glyphs off the 640x448 screen. With a button set (gp + 0xAFC, from a `~` tag) it draws that button's sprite (`0x7C2F10` + 4 x index) through `CSprite2d::Draw` (`0x2B0A70`, Im2D) instead |
 | `0x2AB410` | HUD, top right: weapon, clock, health and money |
 | `0x2AA3E0` | HUD, top right: the wanted level's stars |
 | `0x2AC870` | HUD, bottom left: the radar and its blips |
