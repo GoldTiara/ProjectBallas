@@ -215,6 +215,14 @@ const Frame* FrameCollector::vif1_tag(uint32_t tadr) {
   return find(number);
 }
 
+uint32_t FrameCollector::point_after(uint32_t addr) const {
+  addr &= 0x1FFFFFF0u;
+  uint32_t best = 0;
+  for (const Marker& m : resolved_)
+    if (m.addr > addr && m.addr - addr < 0x4000 && (!best || m.addr < best)) best = m.addr;
+  return best;
+}
+
 // The light setup of RenderWare's lit pipelines and the skinned peds'
 // (sa::var::kLightsChangedGp): a skinned atomic drawn while the lights are
 // unchanged since the last upload is lit with those, not with the lights at

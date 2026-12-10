@@ -177,6 +177,11 @@ class FrameCollector {
   void world_marker(uint32_t packet_write);
   void scratch_copied(uint32_t spr_offset, uint32_t madr, uint32_t qwc);
   const Frame* vif1_tag(uint32_t tadr);
+  // The nearest world point past `addr` within a tag's reach of it, or 0: one
+  // inside a tag's data (when nothing the game draws ends a tag there, as in
+  // some cutscenes with only the post effects after the world), for vif1_tag()
+  // when the DMA gets there.
+  uint32_t point_after(uint32_t addr) const;
 
  private:
   static constexpr size_t kKeep = 4;  // complete frames kept for find()

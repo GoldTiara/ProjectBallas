@@ -644,22 +644,23 @@ int main(int argc, char** argv) {
     // and merge the world in when the GS gets there.
     kernel.set_spr_copy_observer(
         [&](uint32_t spr, uint32_t madr, uint32_t qwc) { hlr_frames->scratch_copied(spr, madr, qwc); });
-    kernel.set_vif1_tag_observer([&](uint32_t tadr) {
+    kernel.set_vif1_tag_observer([&](uint32_t tadr) -> uint32_t {
       const hlr::Frame* f = hlr_frames->vif1_tag(tadr);
-      if (!f) return;
+      if (!f) return hlr_frames->point_after(tadr);
       if (gs_gpu) {
         // Same device: the image stays on the GPU.
-        if (!hlr_renderer->render_layer(guest, *f, hlr_cache)) return;
+        if (!hlr_renderer->render_layer(guest, *f, hlr_cache)) return hlr_frames->point_after(tadr);
         gs::Layer layer;
         layer.width = hlr_renderer->width();
         layer.height = hlr_renderer->height();
         layer.device_buffer = hlr_renderer->layer_buffer();
         kernel.gs().inject(0, layer);
-        return;
+        return hlr_frames->point_after(tadr);
       }
       int w = 0, h = 0;
-      if (!hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h, &hlr_depth)) return;
-      kernel.gs().inject(0, gs::Layer{uint32_t(w), uint32_t(h), hlr_image.data(), hlr_depth.data()});
+      if (hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h, &hlr_depth))
+        kernel.gs().inject(0, gs::Layer{uint32_t(w), uint32_t(h), hlr_image.data(), hlr_depth.data()});
+      return hlr_frames->point_after(tadr);
     });
   }
   kernel.set_vblank_hook([&] {

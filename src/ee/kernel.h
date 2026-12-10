@@ -165,8 +165,11 @@ class Kernel : public Hooks {
   }
 
   // Called before each DMA tag of a VIF1 source chain is processed, with the
-  // tag's address: everything before it has reached VIF1 (and the GS).
-  void set_vif1_tag_observer(std::function<void(uint32_t)> observer) { vif1_tag_observer_ = std::move(observer); }
+  // tag's address: everything before it has reached VIF1 (and the GS). It
+  // returns an address it wants to see within the data still to come (or 0):
+  // when a tag's data runs over that address, the observer is called again
+  // with it, once everything before it has been sent.
+  void set_vif1_tag_observer(std::function<uint32_t(uint32_t)> observer) { vif1_tag_observer_ = std::move(observer); }
 
   // Called for each run of quadwords DMA copies from the scratchpad to main
   // memory: scratchpad offset, destination address, quadword count.
@@ -281,7 +284,7 @@ class Kernel : public Hooks {
   std::function<int(uint64_t, int, int)> device_sink_;
   std::function<void()> vblank_hook_;
   std::function<void(int, uint32_t, uint32_t, uint32_t, uint32_t)> dma_observer_;
-  std::function<void(uint32_t)> vif1_tag_observer_;
+  std::function<uint32_t(uint32_t)> vif1_tag_observer_;
   std::function<void(uint32_t, uint32_t, uint32_t)> spr_copy_observer_;
   int sink_every_ = 1;
   bool quit_requested_ = false;

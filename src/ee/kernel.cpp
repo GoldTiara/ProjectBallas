@@ -1058,8 +1058,12 @@ uint32_t Kernel::dma_qword_addr(uint32_t addr) const {
 template <typename Sink>
 uint64_t Kernel::dma_walk(uint32_t base, uint32_t chcr, Sink sink, bool whole_tag) {
   uint64_t moved = 0;
+  const bool observe = base == 0x10009000u && vif1_tag_observer_;  // VIF1
+  uint32_t watch = 0;  // the address the VIF1 observer wants to see in the data
   auto data = [&](uint32_t addr, uint32_t qwc) {
     for (uint32_t i = 0; i < qwc; ++i) {
+      if (observe && watch && !(addr & 0x80000000u) && (addr & 0x01FFFFF0u) + i * 16 == watch)
+        watch = vif1_tag_observer_(watch);
       uint32_t q[4];
       const uint32_t a = dma_qword_addr(addr) + i * 16;
       for (int k = 0; k < 4; ++k) q[k] = mem::read<uint32_t>(c_, a + uint32_t(k) * 4);
@@ -1082,9 +1086,8 @@ uint64_t Kernel::dma_walk(uint32_t base, uint32_t chcr, Sink sink, bool whole_ta
   uint32_t tadr = uint32_t(hw_regs_[base + 0x30]);
   uint32_t asr[2];
   int asp = 0;
-  const bool observe = base == 0x10009000u && vif1_tag_observer_;  // VIF1
   for (int guard = 0; guard < 1 << 20; ++guard) {
-    if (observe) vif1_tag_observer_(tadr);
+    if (observe) watch = vif1_tag_observer_(tadr);
     const uint32_t ta = dma_qword_addr(tadr);
     uint32_t tag[4];
     for (int k = 0; k < 4; ++k) tag[k] = mem::read<uint32_t>(c_, ta + uint32_t(k) * 4);

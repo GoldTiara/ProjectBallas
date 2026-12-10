@@ -83,6 +83,17 @@ the next frame into the other one. A frame's point is only taken once the
 frame function has returned (`0x246ED0`), and then the newest frame with a
 point there.
 
+A point can also fall inside a tag's data rather than at a tag. In the intro
+cutscene's top-down shot of the taxi, with the world taken over, nothing the
+game draws after the point ends a tag before the post effects: one `cnt` tag
+carries the depth clear, the point and the colour filter's passes, which use
+the Z buffer's memory as scratch. Merged at the next tag, the world landed
+after the filter, failed its depth test against the filter's leftovers and
+the filter brightened the previous frame again each time, until the screen
+was white. The DMA walk now stops inside a tag's data at an address the VIF1
+observer asks for (the next point past the tag), so the world is merged at
+the point itself.
+
 Snapshots of the 3D frame buffer (FBP 0x8C0, CT32; Z at 0x1A40, Z24) taken
 that way, with the world's atomics skipped, show the order:
 
