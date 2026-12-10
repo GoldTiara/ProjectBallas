@@ -578,6 +578,13 @@ the cards in world space to a few millimetres.
 | `0x2A6090` | Renders the font buffer: each string's settings, then a `0x2A5A30` (PrintChar) per glyph |
 | `0x3C4840` | Adds a sprite to the 2D batch at `0x836CF0` |
 | `0x3C5000` | Draws and empties a batch (`a0`), called when the type changes or it is full |
+| `0x2A6090` | Draws the font's queue (read pointer in `s3`) and empties it |
+| `0x2A5A30` | `CFont::PrintChar(f12 x, f13 y, ...)`: one glyph into the 2D batch; drops glyphs off the 640x448 screen |
+| `0x2AB410` | HUD, top right: weapon, clock, health and money |
+| `0x2AA3E0` | HUD, top right: the wanted level's stars |
+| `0x2AC870` | HUD, bottom left: the radar and its blips |
+| `0x2ADF70` | HUD, top left: the help message box (draws the font's queue itself) |
+| `0x2ACEB0` | HUD, bottom right: zone and vehicle names (from `0x2B0340`) |
 
 Im2D vertices are 64 bytes, with x at +0 and y at +4 in 640x448 screen
 pixels. CSprite2d builds its quads in the buffer at `0x7C3E80`; the HUD's
@@ -585,10 +592,14 @@ radar, icons and bars come through Im2D a quad at a time. Text does not:
 its glyphs go into the 2D batch at `0x836CF0` (count at +0, 40-byte
 elements from +0x10, at most 256, type at +0x6810), and a type 0 element
 holds x (+0), y (+4), z (+8), w (+0xC), h (+0x10), UVs (+0x14 to +0x1A) and
-RGBA (+0x1C). One flush can hold many strings.
+RGBA (+0x1C). One flush can hold many strings. The font's queue is a buffer from
+`0x7C3100` (write pointer at gp + 0xB08): each string is a 0x30-byte
+header of settings and its text, and it is drawn at the end of the HUD, or
+earlier by a part that draws it itself.
 
 The game's 16:9 mode (`0x7004EF`) changes none of these, so the HUD is
-stretched on a 16:9 screen. The widescreen fix squeezes them (see
+stretched on a 16:9 screen. The widescreen fix squeezes them about the
+centre, and the parts above that sit at an edge toward that edge (see
 `src/game/widescreen.cpp`).
 
 ## Not yet mapped

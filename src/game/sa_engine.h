@@ -75,6 +75,9 @@ constexpr uint32_t kDayAlphaGp = 0x0C4C;
 constexpr uint32_t kBuildingAmbientGp = 0xFFFFD080u;
 // The game's primitive batch (sprites, triangles; flushed by fn::kBatchFlush).
 constexpr uint32_t kBatch = 0x00836CF0;
+// The font's queue of strings (from 0x7C3100): the write pointer, which
+// fn::kFontRender's read pointer (its s3) walks up to.
+constexpr uint32_t kFontQueueWriteGp = 0xB08;
 // The water's quad batch (ENGINE_MAP.md, "Water and plants"), drawn by
 // fn::kQuadBatchRender.
 constexpr uint32_t kWaterBatch = 0x0083D510;
@@ -139,6 +142,14 @@ constexpr uint32_t kRwCameraSetFarClipPlane = 0x0033DD98;  // (camera, f12 dista
 constexpr uint32_t kDrawHudAndText = 0x00246FC0;  // after the post effects: the HUD (0x2B00B0) and text
 constexpr uint32_t kDrawHudAfterFade = 0x002472D0;  // later: 0x2B0340 (zone and vehicle names) and its text
 constexpr uint32_t kIm2DRender = 0x00365540;       // (?, 0, vertices, count): 64-byte vertices, x and y in pixels
+constexpr uint32_t kFontRender = 0x002A6090;  // draws the font's queue (read pointer in s3)
+constexpr uint32_t kPrintChar = 0x002A5A30;   // (f12 x, f13 y, ...): adds a glyph to the 2D batch, culled off screen
+// Parts of the HUD (called from 0x2B00B0 and 0x2B0340) that sit at a screen edge.
+constexpr uint32_t kHudPlayerInfo = 0x002AB410;  // top right: weapon, clock, health, money
+constexpr uint32_t kHudWanted = 0x002AA3E0;      // top right: the wanted level's stars
+constexpr uint32_t kHudRadar = 0x002AC870;       // bottom left: the radar and its blips
+constexpr uint32_t kHudHelpBox = 0x002ADF70;     // top left: the help message box
+constexpr uint32_t kHudAreaName = 0x002ACEB0;    // bottom right: zone and vehicle names
 constexpr uint32_t kCameraSize = 0x00111F50;  // (camera, rect, f12 tan of half the x view, f13 aspect)
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)

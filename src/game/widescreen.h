@@ -12,11 +12,13 @@
 //
 // The game does not squeeze its HUD in that mode, so the radar and text
 // would come out stretched. While the HUD and text are drawn (0x246FC0, and
-// 0x2472D0 for the zone names), each 2D draw (Im2D) and each line of text
-// (found in the 2D batch when it is flushed) is squeezed by 4:3 / aspect
-// around an anchor picked by where it sits: the left third keeps its left
-// edge, the right third its right edge, the middle its centre. Draws that
-// cover most of the screen (fades, letterbox bars) are left as they are.
+// 0x2472D0 for the zone names), every 2D draw (Im2D) and every sprite of the
+// 2D batch (the text's glyphs) is squeezed by 4:3 / aspect about the
+// screen's centre, so menus and boxes keep their layout; the HUD parts the
+// game puts at an edge (the radar and help box at the left; the weapon,
+// clock, money, wanted stars and zone name at the right) are squeezed toward
+// that edge, their text included. Draws that cover most of the screen
+// (fades, letterbox bars) are left as they are.
 #pragma once
 #include <cstdint>
 
