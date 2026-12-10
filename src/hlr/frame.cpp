@@ -361,6 +361,10 @@ bool read_draw_item(const Guest& g, uint32_t addr, uint32_t gp, DrawItem& item) 
   if (pipeline == sa::pipe::kVehicle && gp) {
     apply_vehicle_paint(g, gp, item.materials);
     apply_vehicle_env(g, gp, item.materials);
+  } else if (pipeline == sa::pipe::kGeneric || pipeline == sa::pipe::kSkinGeneric) {
+    // RenderWare's own pipelines have no MatFX: a vehicle drawn through them
+    // (the taxi in the intro cutscene) shows no reflection.
+    for (MaterialState& m : item.materials) m.env_coefficient = 0;
   }
   item.drawn = draws_pipeline(pipeline) && geometry_instanced(g, item.atomic.geometry);
   const bool lit = g.u32(item.atomic.geometry + off::kGeometryFlags) & 0x20;

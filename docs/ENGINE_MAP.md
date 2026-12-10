@@ -266,6 +266,11 @@ geometry is lit; the skinned pipelines' (`0x3A9BA0`) upload only when the
 first is set or the second clear, then set them to 0 and 1, and otherwise
 leave the vertex unit with the lights it last got.
 
+Cutscene vehicles (the taxi in the intro) are drawn through the rigid
+pipeline `0xC79D18` with geometry that carries skin weights and no bones:
+the pipeline ignores the weights, and, having no MatFX, adds no environment
+map, so the paint shows plain.
+
 Vehicles (geometry flags 0x77: lit, not prelit) go through RenderWare's
 generic light setup (`0x392098`), which walks the world's light list
 (`RpWorld` + 0x3C, linked through each light's +0x34; `0x389988` calls

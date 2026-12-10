@@ -1130,6 +1130,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     bool translucent;  // blended (material alpha below 255)
     float ambient;     // the material's ambient coefficient
     bool building;     // drawn by the building pipeline (its own colour formula)
+    bool skinned;      // with the item's bones (a skinned geometry may be drawn rigid)
   };
   std::vector<Draw> draws;
   // Per item: ambient (w: 0 unlit, else 1 + the directional light count),
@@ -1244,9 +1245,11 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       it = d.geometries.emplace(e.id, std::move(gg)).first;
     }
     it->second.last_used = d.frame;
-    // A skinned geometry's bones put its vertices in world space.
-    const bool skinned = it->second.skinned;
-    if (skinned != !item.bones.empty()) {
+    // A skinned geometry's bones put its vertices in world space. Without
+    // bones it is drawn rigid, as the game's rigid pipelines draw skinned
+    // geometry (the taxi in the intro cutscene, through 0xC79D18).
+    const bool skinned = !item.bones.empty();
+    if (skinned && !it->second.skinned) {
       ++stats_.skipped;
       continue;
     }
@@ -1313,7 +1316,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
       draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient,
                        translucent, live ? item.materials[k].ambient : 1.0f,
-                       a.pipeline == game::sa::pipe::kBuilding || a.pipeline == game::sa::pipe::kBuilding2});
+                       a.pipeline == game::sa::pipe::kBuilding || a.pipeline == game::sa::pipe::kBuilding2, skinned});
     }
   }
   // The per-draw data: the frame before is done with the buffer (begin waited).
@@ -1414,7 +1417,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     // without depth writes); translucent (blended, no depth writes).
     enum class Pass { kOpaque, kCutout, kFringe, kTranslucent };
     auto draw_one = [&](const Draw& dr, Pass pass) {
-      const bool skinned = dr.geo->skinned;
+      const bool skinned = dr.skinned;
       VkPipeline want = skinned ? d.skin_pipeline : d.pipeline;
       if (pass == Pass::kCutout && d.cutout_pipeline) want = skinned ? d.cutout_skin_pipeline : d.cutout_pipeline;
       if (pass == Pass::kFringe || pass == Pass::kTranslucent) want = skinned ? d.blend_skin_pipeline : d.blend_pipeline;
@@ -1426,7 +1429,7 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
       if (dr.geo != bound) {
         const VkBuffer bufs[2] = {dr.geo->vertices.buffer, dr.geo->vertices.buffer};
         const VkDeviceSize offs[2] = {0, dr.geo->skin_offset};
-        vkCmdBindVertexBuffers(d.cmd, 0, skinned ? 2 : 1, bufs, offs);
+        vkCmdBindVertexBuffers(d.cmd, 0, dr.geo->skinned ? 2 : 1, bufs, offs);
         vkCmdBindIndexBuffer(d.cmd, dr.geo->indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         bound = dr.geo;
       }
