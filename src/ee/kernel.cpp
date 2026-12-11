@@ -138,7 +138,6 @@ Kernel::~Kernel() = default;
 
 int Kernel::run(uint32_t entry, const std::string& boot_path) {
   start_time_ = std::chrono::steady_clock::now();
-  vblank_wall_ = start_time_;
   next_vblank_ = kHsyncPerFrame;
   home_ = host::Fiber::from_current_thread();
 
@@ -299,19 +298,12 @@ uint64_t Kernel::now_hsync() const {
   return us * kHsyncPerSecond / 1000000 + idle_hsync_;
 }
 
-// The clock the game's timers read. The game measures each frame with
-// them (CTimer's time step) right after it waits for the vblank. Host time
-// alone made that measure jitter by a few milliseconds (when the host gets
-// to the vblank, and back to the game, varies), so time steps went from 1.4
-// to 2.0 instead of a steady 1.67 at 30 fps and everything moved in uneven
-// steps. So the clock is the time of the last vblank, at which the game
-// wakes, plus the host time since the host raised it (at most a frame).
 uint64_t Kernel::now_cycles() const {
   if (in_interrupt_) return handler_cycles_;
   if (deterministic_) return virt_cycles_ + idle_hsync_ * kCyclesPerHsync;
-  const auto dt = std::chrono::steady_clock::now() - vblank_wall_;
-  const uint64_t us = uint64_t(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(dt).count()));
-  return vblank_cycles_ + std::min(us * (kBusClock / 1000000), kHsyncPerFrame * kCyclesPerHsync - 1);
+  const auto dt = std::chrono::steady_clock::now() - start_time_ - gs_time_;
+  const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
+  return us * (kBusClock / 1000000) + idle_hsync_ * kCyclesPerHsync;
 }
 
 // ---------------------------------------------------------------------------
@@ -446,10 +438,6 @@ void Kernel::poll_events(bool idle) {
     }
   }
   while (now >= next_vblank_) {
-    if (!deterministic_) {
-      vblank_cycles_ = std::max(vblank_cycles_, next_vblank_ * kCyclesPerHsync);
-      vblank_wall_ = std::chrono::steady_clock::now();
-    }
     next_vblank_ += kHsyncPerFrame;
     ++stats_.vblanks;
     // Loading screens run a few hundred VU1 pairs a frame; a 3D frame runs
