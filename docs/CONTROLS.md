@@ -39,7 +39,17 @@ does the same on the host:
    (its horizontal angle kept relative to the vehicle's heading), after
    which the game swings it back behind the vehicle as it drives. Pushing
    the right stick (I J K L or a gamepad) lets the stick take over. Mouse
-   motion while aiming pushes the right stick. The window's events are read
+   motion while aiming (and with any other camera) pushes the right stick,
+   mouse up pulling it down so the view looks up. The game ignores pushes
+   under 52 out of 127 (its dead zone) and turns faster than the push past
+   it, so the mouse's speed is turned into the push that turns the camera
+   about as fast as the mouse moved, from a curve measured with the follow
+   camera (push 56, 64, 80 and 127 turned it 0.00097, 0.0025, 0.0076 and
+   0.0385 radians a vblank); with a plain proportional push, slow and small
+   mouse moves stayed in the dead zone and did not move the aim at all. In
+   a deterministic run, 0.5, 1, 2 and 8 pixels a vblank for 100 vblanks
+   turned the camera 0.12, 0.26, 0.49 and 1.85 radians against 0.125, 0.25,
+   0.5 and 2 asked. The window's events are read
    every vblank, not only when a frame is shown, so at a low frame rate the
    mouse still reaches the game on its next frame.
 4. The window hides the pointer and uses relative mouse motion while the game

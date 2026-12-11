@@ -95,7 +95,13 @@ static void test_mouse() {
   CHECK(std::fabs(out2.yaw - 2 * out.yaw) < 1e-6f && std::fabs(out2.pitch + 2 * out.pitch) < 1e-6f);
   // Without direct camera control the mouse pushes the right stick.
   out = pc.update(m, Activity::Driving, false);
-  CHECK(out.yaw == 0 && out.pitch == 0 && out.pad.rx > 0x80 && out.pad.ry < 0x80);
+  CHECK(out.yaw == 0 && out.pitch == 0 && out.pad.rx > 0x80 && out.pad.ry > 0x80);  // mouse up: stick down
+  // A one-pixel move still gets past the game's dead zone (52).
+  input::PcControls slow;
+  HostInput tiny;
+  tiny.mouse_dx = 1;
+  out = slow.update(tiny, Activity::OnFoot, false);
+  CHECK(out.pad.rx > 0x80 + 52 && out.pad.rx < 0x80 + 64);
   // ... and lets go once the mouse stops.
   for (int i = 0; i < 20; ++i) out = pc.update(HostInput{}, Activity::Driving, false);
   CHECK(out.pad.rx == 0x80 && out.pad.ry == 0x80);

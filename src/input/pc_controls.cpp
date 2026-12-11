@@ -2,6 +2,7 @@
 #include "input/pc_controls.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 
 namespace ballas::input {
@@ -109,8 +110,34 @@ uint8_t axis_any(uint8_t a, uint8_t b) { return a != 0x80 ? a : b; }
 // Radians the camera turns per pixel of mouse motion at sensitivity 1 (the
 // PC version's default speed is close to this).
 constexpr float kRadiansPerPixel = 0.0025f;
-// Pixels per vblank that push the right stick all the way.
-constexpr float kStickFullSpeed = 12.0f;
+// The right stick as the game reads it: how far it is pushed (from the
+// centre, out of 127) against how fast it turns the camera (radians per
+// vblank), measured with the follow camera. Pushes under 52 are the game's
+// dead zone, and the speed grows faster than the push past it.
+struct StickPoint {
+  float push, speed;
+};
+constexpr StickPoint kStickCurve[] = {
+    {52, 0.0f}, {56, 0.00097f}, {64, 0.0025f}, {80, 0.0076f}, {127, 0.0385f},
+};
+
+// The push that turns the camera at `speed` radians per vblank (signed):
+// just past the dead zone for the slowest motion, so small mouse moves
+// still move the camera.
+uint8_t stick_for_speed(float speed) {
+  const float v = std::fabs(speed);
+  float push = 127;
+  for (size_t i = 1; i < std::size(kStickCurve); ++i) {
+    const StickPoint& a = kStickCurve[i - 1];
+    const StickPoint& b = kStickCurve[i];
+    if (v <= b.speed) {
+      push = a.push + (b.push - a.push) * (v - a.speed) / (b.speed - a.speed);
+      break;
+    }
+  }
+  push = std::max(push, kStickCurve[0].push + 1);
+  return uint8_t(std::lround(128.0f + (speed < 0 ? -std::min(push, 128.0f) : std::min(push, 127.0f))));
+}
 
 }  // namespace
 
@@ -225,16 +252,14 @@ PcControls::Output PcControls::update(const HostInput& raw, Activity activity, b
     out.pitch = -dy * kRadiansPerPixel;
     stick_vx_ = stick_vy_ = 0;
   } else {
-    // Mouse speed, smoothed over a few vblanks, as a stick push.
+    // Mouse speed, smoothed over a few vblanks, as a stick push that turns
+    // the camera about as fast as the mouse moves. Mouse up looks up: the
+    // PS2 cameras look up with the stick pulled down.
     stick_vx_ = 0.5f * stick_vx_ + 0.5f * dx;
-    stick_vy_ = 0.5f * stick_vy_ + 0.5f * dy;
+    stick_vy_ = 0.5f * stick_vy_ - 0.5f * dy;
   }
-  auto to_stick = [](float v) {
-    const float s = std::clamp(v / kStickFullSpeed, -1.0f, 1.0f);
-    return uint8_t(std::lround(128.0f + s * (s < 0 ? 128.0f : 127.0f)));
-  };
-  if (pad.rx == 0x80 && std::fabs(stick_vx_) > 0.05f) pad.rx = to_stick(stick_vx_);
-  if (pad.ry == 0x80 && std::fabs(stick_vy_) > 0.05f) pad.ry = to_stick(stick_vy_);
+  if (pad.rx == 0x80 && std::fabs(stick_vx_) > 0.05f) pad.rx = stick_for_speed(stick_vx_ * kRadiansPerPixel);
+  if (pad.ry == 0x80 && std::fabs(stick_vy_) > 0.05f) pad.ry = stick_for_speed(stick_vy_ * kRadiansPerPixel);
   return out;
 }
 
