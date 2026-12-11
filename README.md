@@ -34,13 +34,13 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | High-level renderer: engine map, data bridge (native PS2 geometry and textures to host buffers) | `src/hlr/`, `src/game/sa_engine.h`, `docs/ENGINE_MAP.md` | in progress: stages 1-4 of 7 done and 5-7 under way; `--hlr` draws the world natively, lit and fogged as the game does, and merges it into the game's frame under the effects, colour filter and HUD, with the sea and the grass; widescreen, draw distance and optional PC textures from your own copy |
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | PC controls: keys per job and context, mouse camera | `src/input/`, `src/game/player_view.*`, `docs/CONTROLS.md` | done; the mouse turns the camera directly, both ways |
-| IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
+| IOP services in HLE (disc, module loading, pads, memory card) | `src/iop/hle_servers.*`, `src/iop/memcard.*` | partial |
 | Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks (every channel of a track, so the car radio plays), software mixer with band-limited resampling | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
 | Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
 | In-game developer menu (F1): time, weather, vehicles, teleport, missions, cutscenes, weapons, cheats, console | `src/devmenu/`, `src/game/dev_tools.*`, `src/game/script_bridge.*`, `docs/GAMEPLAY_MAP.md` | done; runs its actions as scripts in the game's own script engine |
 | Video playback (IPU) | | not started (intro movies are skipped) |
-| Saves (memory cards) | | not started |
+| Saves (memory card in slot 1, a folder on the PC) | `src/iop/memcard.*` | done |
 
 ## Building
 
@@ -124,7 +124,8 @@ at those vblanks, for finding game variables by comparing runs.
 **Developer menu.** F1 (or the gamepad's guide button) opens a menu over the
 game; while it is open the game gets no input. Its tabs:
 
-- Player: health, armour, vehicle repair, god mode, money, wanted level,
+- Player: health, armour, vehicle repair, saving the game anywhere outside a
+  mission (opens the game's own save screen), god mode, money, wanted level,
   never wanted, weapon packs, single weapons, jetpack, parachute.
 - World: time of day (and freezing the clock), weather, game speed.
 - Vehicles: every vehicle on the disc, with the game's names; double-click
@@ -159,6 +160,7 @@ Other options:
 
 - `--no-launcher`: start the ISO saved in the settings without showing the launcher (also the case with `--headless`).
 - `--config <file>`: read settings from another file.
+- `--memcard <dir>`: use that folder as the memory card in slot 1; `--no-memcard` runs without one. By default the card is `~/.local/share/projectballas/memcard1` (`$XDG_DATA_HOME`), except in `--deterministic` runs, which start without a card unless `--memcard` names one. Each save is a folder in it (`BASLUS-20946GTA50000`, with the save file, its icons and `icon.sys`), so saves can be backed up or copied as plain files. At start the game loads the newest save on the card by itself, as on the PS2.
 - `--list-fixes`: list the fixes and whether each is on; `--fix <id>=on|off` sets one for this run.
 - `--list-mods`, `--mods-dir <dir>`: list installed mods (by default in `~/.local/share/projectballas/mods`).
 - `--headless`: no window or sound output.

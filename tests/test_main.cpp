@@ -18,6 +18,7 @@
 #include "config/ini.h"
 #include "config/settings.h"
 #include "mods/mods.h"
+#include "iop/memcard.h"
 #include "iop/pad.h"
 #include "launcher/model.h"
 #include "elf/mwo3.h"
@@ -1652,6 +1653,67 @@ struct TestCpu {
   }
 };
 
+// The memory card as the game uses it: find the card, make a save's folder,
+// write a file, list and read it back, rename and delete it.
+static void test_memory_card() {
+  namespace fs = std::filesystem;
+  TestCpu t;
+  const fs::path root = fs::temp_directory_path() / ("ballas_mc_test_" + std::to_string(std::random_device{}()));
+  fs::remove_all(root);
+  iop::MemoryCards mc(root);
+  auto call = [&](uint32_t fn, std::vector<uint32_t> words, const std::string& name = {}) {
+    ee::Sif::Call c{0x80000400, fn, {}, 4};
+    c.data.resize(name.empty() ? std::max<size_t>(words.size() * 4, 48) : 0x414, 0);
+    std::memcpy(c.data.data(), words.data(), words.size() * 4);
+    if (!name.empty()) std::memcpy(c.data.data() + 20, name.c_str(), name.size());
+    const auto r = mc.call(c, t.c);
+    int32_t v = 0;
+    std::memcpy(&v, r.data(), 4);
+    return v;
+  };
+  const uint32_t param = 0x10000, buf = 0x20000, table = 0x30000;
+  // GetInfo: a new formatted PS2 card in slot 1, the same card after; none in slot 2.
+  CHECK(call(0x01, {0, 0, 0, 1, 1, 1, 0, param}) == -1);
+  CHECK(mem::read<uint32_t>(t.c, param) == 2 && mem::read<uint32_t>(t.c, param + 144) == 1);
+  CHECK(mem::read<uint32_t>(t.c, param + 4) > 8000);
+  CHECK(call(0x01, {0, 0, 0, 1, 1, 1, 0, param}) == 0);
+  CHECK(call(0x01, {0, 1, 0, 1, 1, 1, 0, param}) == -10 && mem::read<uint32_t>(t.c, param) == 0);
+  // A folder, then a file in it through the current directory.
+  CHECK(call(0x0C, {0, 0, 0, 0, 0}, "/SAVE") == -4);
+  CHECK(call(0x02, {0, 0, 0x40}, "/SAVE") == 0);
+  CHECK(call(0x0C, {0, 0, 0, 0, table}, "/SAVE") == 0);
+  CHECK(mem::read<uint8_t>(t.c, table) == '/');
+  CHECK(call(0x02, {0, 0, 1}, "game.b") == -4);  // missing, no create flag
+  const int fd = call(0x02, {0, 0, 0x203}, "game.b");
+  CHECK(fd >= 0);
+  for (uint32_t i = 0; i < 100; ++i) mem::write<uint8_t>(t.c, buf + i, uint8_t(i));
+  CHECK(call(0x06, {uint32_t(fd), 0, 0, 100, 0, 3, buf, 0, 0xAA, 0xBB}) == 103);  // 3 head bytes + 100
+  CHECK(call(0x03, {uint32_t(fd)}) == 0);
+  CHECK(fs::file_size(root / "SAVE" / "game.b") == 103);
+  // List it, read it back.
+  CHECK(call(0x0D, {0, 0, 0, 8, table}, "/SAVE/*") == 3);  // ".", "..", "game.b"
+  CHECK(std::string(reinterpret_cast<const char*>(t.ram.data() + table + 2 * 64 + 32)) == "game.b");
+  CHECK(mem::read<uint32_t>(t.c, table + 2 * 64 + 16) == 103);
+  CHECK(call(0x0D, {0, 0, 0, 8, table}, "*.b") == 1);
+  CHECK(call(0x0D, {0, 0, 1, 8, table}, "*.b") == 0);  // the listing goes on: nothing left
+  const int rd = call(0x02, {0, 0, 1}, "/SAVE/game.b");
+  CHECK(rd >= 0 && call(0x04, {uint32_t(rd), 0, 0, 0, 3, 0}) == 3);
+  CHECK(call(0x05, {uint32_t(rd), 0, 0, 200, 0, 0, buf + 0x1000, param}) == 100);
+  CHECK(mem::read<uint8_t>(t.c, buf + 0x1000 + 42) == 42 && mem::read<uint32_t>(t.c, param) == 0);
+  CHECK(call(0x03, {uint32_t(rd)}) == 0);
+  // Paths cannot leave the card.
+  CHECK(mc.host_path("/../../etc/passwd") == root / "etc" / "passwd");
+  // Rename (SetFileInfo with a new name), then delete the file and its folder.
+  std::memset(t.ram.data() + table, 0, 64);
+  std::strcpy(reinterpret_cast<char*>(t.ram.data() + table + 32), "other.b");
+  CHECK(call(0x0E, {0, 0, 0x10, 0, table}, "/SAVE/game.b") == 0);
+  CHECK(fs::exists(root / "SAVE" / "other.b"));
+  CHECK(call(0x0F, {0, 0}, "/SAVE") == -6);  // not empty
+  CHECK(call(0x0F, {0, 0}, "/SAVE/other.b") == 0);
+  CHECK(call(0x0F, {0, 0}, "/SAVE") == 0 && !fs::exists(root / "SAVE"));
+  fs::remove_all(root);
+}
+
 static void test_semantics_integer() {
   TestCpu t;
   auto& g = t.c.gpr;
@@ -2087,6 +2149,7 @@ int main() {
   test_vu_fast_matches_reference();
   test_vu_simd_matches_scalar();
   test_memory_mirrors();
+  test_memory_card();
   test_vu0_micro();
   test_vif_unpack();
   test_hlr();

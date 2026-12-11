@@ -103,5 +103,6 @@ bool save_settings(const std::string& path, const Settings& settings, Ini& ini, 
 std::string default_settings_path() { return xdg_dir("XDG_CONFIG_HOME", "/.config") + "/projectballas/settings.ini"; }
 
 std::string default_mods_dir() { return xdg_dir("XDG_DATA_HOME", "/.local/share") + "/projectballas/mods"; }
+std::string default_memcard_dir() { return xdg_dir("XDG_DATA_HOME", "/.local/share") + "/projectballas/memcard1"; }
 
 }  // namespace ballas::config

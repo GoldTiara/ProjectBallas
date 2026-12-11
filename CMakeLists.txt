@@ -62,6 +62,7 @@ add_library(ballas_core STATIC
   src/ee/kernel.cpp
   src/ee/sif.cpp
   src/iop/hle_servers.cpp
+  src/iop/memcard.cpp
   src/iop/audio_driver.cpp
   src/audio/mixer.cpp
   src/iop/pad.cpp

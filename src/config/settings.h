@@ -55,5 +55,8 @@ bool save_settings(const std::string& path, const Settings& settings, Ini& ini, 
 std::string default_settings_path();
 // $XDG_DATA_HOME/projectballas/mods (~/.local/share/... by default).
 std::string default_mods_dir();
+// $XDG_DATA_HOME/projectballas/memcard1: the memory card in slot 1, a
+// folder per save.
+std::string default_memcard_dir();
 
 }  // namespace ballas::config

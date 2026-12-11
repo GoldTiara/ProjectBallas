@@ -13,6 +13,7 @@
 #include <string>
 
 #include "iop/audio_driver.h"
+#include "iop/memcard.h"
 #include "iop/pad.h"
 #include "runtime/memory.h"
 
@@ -84,7 +85,8 @@ long long g_fixed_clock = 0;
 
 void set_fixed_clock(long long unix_time) { g_fixed_clock = unix_time; }
 
-void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock, audio::Mixer* mixer) {
+void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uint64_t()> clock, audio::Mixer* mixer,
+                         const std::filesystem::path& memcard_dir) {
   auto cd = std::make_shared<CdState>();
   cd->disc = &disc;
   cd->sif = &sif;
@@ -327,15 +329,9 @@ void install_hle_servers(ee::Sif& sif, const iso::Image& disc, std::function<uin
     return words({1});
   });
 
-  // MCSERV (memory cards). Only the version handshake for now; every other
-  // request reports "no card" until memory cards are emulated.
-  sif.add_server(0x80000400, "mcserv", [](Call& c) -> Bytes {
-    if (c.function == 0xFE) return words({0, 0x216, 0x238});  // result, mcserv and mcman versions (v2.16 / v2.38)
-    static std::set<uint32_t> logged;
-    if (logged.insert(c.function).second)
-      std::fprintf(stderr, "[mc] function 0x%x not implemented (no memory card)\n", c.function);
-    return words({uint32_t(-1), 0, 0, 0});
-  });
+  // MCSERV: the memory card, a folder on the host (see MemoryCards).
+  auto cards = std::make_shared<MemoryCards>(memcard_dir);
+  sif.add_server(0x80000400, "mcserv", [cards, cd](Call& c) -> Bytes { return cards->call(c, cd->sif->ee()); });
 
   // Sound drivers. Audio is not emulated yet: calls succeed with zeroed
   // replies (0 is "done/ok" for the status queries the game polls).

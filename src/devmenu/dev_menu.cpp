@@ -132,6 +132,9 @@ void DevMenu::tab_player(const game::GameStatus&) {
   if (ImGui::Button("Full armour")) run("armour");
   ImGui::SameLine();
   if (ImGui::Button("Repair vehicle")) run("fixcar");
+  ImGui::SameLine();
+  if (ImGui::Button("Save game")) run("save");
+  help_marker("Opens the game's save screen here, as a safehouse's save point does (not during a mission).");
   bool god = tools_.god_mode();
   if (ImGui::Checkbox("God mode", &god)) run(god ? "god on" : "god off");
   help_marker("Bullet, fire, explosion, collision and melee proof. Falls and drowning still hurt.");

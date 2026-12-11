@@ -94,7 +94,7 @@ void dump_state(int) {
 
 constexpr const char* kUsage =
     "usage: ballas [game.iso] [--no-launcher] [--config <file>] [--fix <id>=on|off] [--list-fixes] [--mods-dir <dir>] [--list-mods]\n"
-    "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--audio-wav <file>]\n"
+    "              [--trace-syscalls] [--trace-sif] [--play-movies] [--headless] [--no-audio] [--memcard <dir>|--no-memcard] [--audio-wav <file>]\n"
     "              [--gs vulkan|software] [--scale 1-4] [--aa|--no-aa] [--draw-distance 100-300] [--pc-textures <dir>] [--ps2-colour] [--ps2-radiosity] [--dump-frames <dir> [--dump-every <vblanks>] [--dump-from <vblank>]]\n"
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
@@ -167,6 +167,10 @@ int main(int argc, char** argv) {
   bool hlr_ab = false;  // --hlr-ab: the world alternates between the renderers every --dump-every vblanks
   bool no_audio = false;
   std::string audio_wav;
+  // The memory card's folder: the default one, except in deterministic runs
+  // (which start without saves unless --memcard names one).
+  std::string memcard_dir;
+  bool memcard_set = false;
   // --dev <vblank>:<command>: developer menu commands run at a given vblank
   // (the menu's console language; see game/dev_tools.h).
   std::vector<std::pair<uint64_t, std::string>> dev_commands;
@@ -182,6 +186,8 @@ int main(int argc, char** argv) {
     else if (a == "--hlr-debug" && i + 1 < argc) hlr_on = true, hlr_debug = argv[++i];
     else if (a == "--hlr-wireframe") hlr_on = hlr_wireframe = true;
     else if (a == "--no-audio") no_audio = true;
+    else if (a == "--memcard" && i + 1 < argc) memcard_dir = argv[++i], memcard_set = true;
+    else if (a == "--no-memcard") memcard_dir.clear(), memcard_set = true;
     else if (a == "--ps2-colour") fix_overrides.emplace_back(config::fix_id::kFullColour, false);
     else if (a == "--ps2-radiosity") fix_overrides.emplace_back(config::fix_id::kRemoveRadiosityHalo, false);
     else if (a == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
@@ -808,8 +814,10 @@ int main(int argc, char** argv) {
   kernel.gs().set_radiosity(!settings.fix(config::fix_id::kRemoveRadiosityHalo));
   kernel.gs().set_radiosity_aligned(settings.fix(config::fix_id::kAlignRadiosity));
 
+  if (!memcard_set && !deterministic) memcard_dir = config::default_memcard_dir();
+  if (!memcard_dir.empty()) std::fprintf(stderr, "[ballas] memory card in slot 1: %s\n", memcard_dir.c_str());
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
-                           audio_open || wav ? &mixer : nullptr);
+                           audio_open || wav ? &mixer : nullptr, memcard_dir);
   game::install_patches(patches);
   c.hooks = &kernel;
 

@@ -117,6 +117,7 @@ constexpr uint16_t kAddArmourToChar = 0x035F;    // (char, amount)
 constexpr uint16_t kSetCameraBehindPlayer = 0x0373;
 constexpr uint16_t kLoadAllModelsNow = 0x038B;
 constexpr uint16_t kStoreCarCharIsInNoSave = 0x03C0;  // (char) -> car
+constexpr uint16_t kActivateSaveMenu = 0x03D8;   // opens the save screen, as a safehouse's save point does
 constexpr uint16_t kLoadScene = 0x03CB;          // (x, y, z)
 constexpr uint16_t kLaunchMission = 0x0417;      // (mission index): load_and_launch_mission_internal
 constexpr uint16_t kFailCurrentMission = 0x045C;

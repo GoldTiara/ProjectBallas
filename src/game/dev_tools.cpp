@@ -150,7 +150,7 @@ const char* DevTools::help() {
   return "time <h> <m> | freeze on|off | weather <0-22>|release | speed <scale>\n"
          "tp <x> <y> [z] | place <n|name> | car <model id|name> | weapon <type> [ammo] | weapons <1-3>\n"
          "health | armour | money <amount> | wanted <0-6> | neverwanted on|off | god on|off\n"
-         "jetpack | fixcar | mission <n|script|title> | failmission | cutscene <name> | where | help";
+         "jetpack | fixcar | mission <n|script|title> | failmission | cutscene <name> | save | where | help";
 }
 
 GameStatus DevTools::status() const {
@@ -307,6 +307,8 @@ std::optional<std::vector<uint8_t>> DevTools::compile(std::string_view line, std
     const MissionInfo* m = catalog_.find_mission(join(w, 1));
     if (!m) return fail("unknown mission (see the Missions tab)");
     s.op(sa::op::kLaunchMission).i(m->index);
+  } else if (cmd == "save") {
+    s.op(sa::op::kActivateSaveMenu);
   } else if (cmd == "failmission") {
     s.op(sa::op::kFailCurrentMission);
   } else if (cmd == "cutscene") {
@@ -363,6 +365,7 @@ bool DevTools::execute(std::string_view line, std::string* message) {
   if (!st.in_game) return reply(false, "not in the game yet: start or load a game first");
   if (cmd == "mission" && st.on_mission) return reply(false, "a mission is running: fail it first (failmission)");
   if (cmd == "cutscene" && st.on_mission) return reply(false, "a mission is running: cutscenes would clash with it");
+  if (cmd == "save" && st.on_mission) return reply(false, "a mission is running: the game saves only outside missions");
   if ((cmd == "mission" || cmd == "cutscene") && bridge_.running(kCutsceneScriptName))
     return reply(false, "a cutscene is still playing: wait for it to end");
 
