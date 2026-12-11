@@ -521,8 +521,11 @@ have other layouts, did not occur at the pier and stay with the GS. Both water
 types hold the same quad: x, y, width and height (floats) at +0x00; u and
 v at the (x, y) corner and the change in u and v across the quad at +0x10;
 an RGBA8 colour at +0x20; and four corner heights at +0x30, for the
-corners (x, y), (x, y + h), (x + w, y + h) and (x + w, y). Type 3 also
-fills +0x40 to +0x5F, which is never uploaded. `0x3C58F0` flushes the
+corners (x, y), (x, y + h), (x + w, y + h) and (x + w, y). Type 3, the
+pieces nearest the camera, differs: `0x3C5590` stores half the width and
+height, and the change in u and v across the quad divided by those
+halves, so a type 3 quad spans 2w by 2h; it also fills +0x40 to +0x5F
+(zeros on calm water), which is never uploaded. `0x3C58F0` flushes the
 batch through `0x3C5900` (and `0x3C5AC0` and `0x3C5BA0` when the type
 changes or it fills up), which all call `0x3C6860` (elements, count, 0,
 primitive). That runs pipeline `0xC7A0C0` (object setup `0x3C6640`, mesh

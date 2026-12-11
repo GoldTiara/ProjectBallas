@@ -182,9 +182,18 @@ bool read_water_batch(const Guest& g, uint32_t batch, uint32_t count, ImmediateB
   out.indices.reserve(count * 6);
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t e = batch + off::kWaterBatchElements + i * off::kWaterQuadSize;
-    const float x = g.f32(e), y = g.f32(e + 4), w = g.f32(e + 8), h = g.f32(e + 12);
+    const float x = g.f32(e), y = g.f32(e + 4);
+    float w = g.f32(e + 8), h = g.f32(e + 12);
     const float u = g.f32(e + off::kWaterQuadUV), v = g.f32(e + off::kWaterQuadUV + 4);
-    const float du = g.f32(e + off::kWaterQuadUV + 8), dv = g.f32(e + off::kWaterQuadUV + 12);
+    float du = g.f32(e + off::kWaterQuadUV + 8), dv = g.f32(e + off::kWaterQuadUV + 12);
+    if (type == 3) {
+      // 0x3C5590 stores half the size and the change in u and v over the
+      // quad divided by that half (the pieces near the camera).
+      du *= w;
+      dv *= h;
+      w *= 2.0f;
+      h *= 2.0f;
+    }
     const uint32_t colour = g.u32(e + off::kWaterQuadColour);
     // The corners in the order of the heights: (x, y), (x, y + h),
     // (x + w, y + h), (x + w, y).
