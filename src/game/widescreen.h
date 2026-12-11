@@ -8,7 +8,8 @@
 // shows the frame at 16:9 (see aspect()), and the camera's horizontal view
 // is widened instead (the vertical one stays as at 4:3), as PC widescreen
 // fixes do. Every renderer (the GS, the high-level one) follows the
-// camera, so nothing else changes.
+// camera. The game's own culling of entities uses side planes from the 4:3
+// view (0x21EE10), so they are moved out to the wider view too.
 //
 // The game does not squeeze its HUD in that mode, so the radar and text
 // would come out stretched. While the HUD and text are drawn (0x246FC0, and

@@ -151,6 +151,9 @@ constexpr uint32_t kHudRadar = 0x002AC870;       // bottom left: the radar and i
 constexpr uint32_t kHudHelpBox = 0x002ADF70;     // top left: the help message box
 constexpr uint32_t kHudAreaName = 0x002ACEB0;    // bottom right: zone and vehicle names
 constexpr uint32_t kCameraSize = 0x00111F50;  // (camera, rect, f12 tan of half the x view, f13 aspect)
+// CCamera::CalculateDerivedValues(camera, mirrored): the frustum normals the
+// game culls entities with (off::kCamFrustumNormals), from its field of view.
+constexpr uint32_t kCameraDerivedValues = 0x0021EE10;
 // Visibility-plugin render callbacks the game puts in RpAtomic::renderCallBack.
 constexpr uint32_t kAtomicRenderVehicle = 0x00291050;   // probable (vehicles' pipeline)
 constexpr uint32_t kAtomicRenderOther = 0x00291CA0;
@@ -175,6 +178,22 @@ constexpr uint32_t kIm3DLineList = 0x00C79C7C;
 
 // Offsets into RenderWare objects in guest memory (RW 3.x PS2 layout).
 namespace off {
+// CCamera (TheCamera at 0x6FF090; its IsSphereVisible is at 0x115350): the
+// placeable's position at +0x04 (or its matrix at the pointer at +0x14, the
+// position at +0x30 of it), the view matrix at +0x980 (right, up, at), and
+// the frustum's four normals in camera space at +0xB00 (x right, y ahead,
+// z up; 16 bytes each: left, right, bottom, top, the side ones
+// (+-cos, -sin, 0) for half the horizontal field of view). They are
+// rotated to world space at +0xB40 (+0xB80 for the mirror's view), with
+// their distances (normal . position) at +0xBC0 (+0xBD0).
+constexpr uint32_t kCamPosition = 0x04;
+constexpr uint32_t kCamMatrixPtr = 0x14;
+constexpr uint32_t kCamViewMatrix = 0x980;
+constexpr uint32_t kCamFrustumNormals = 0xB00;
+constexpr uint32_t kCamFrustumWorld = 0xB40;
+constexpr uint32_t kCamFrustumWorldMirror = 0xB80;
+constexpr uint32_t kCamFrustumDist = 0xBC0;
+constexpr uint32_t kCamFrustumDistMirror = 0xBD0;
 // RwObject header: type in the low byte of the first word (1 atomic, 2 clump, 0 frame).
 // RpAtomic.
 constexpr uint32_t kAtomicFrame = 0x04;            // RwFrame*

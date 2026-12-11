@@ -31,6 +31,55 @@ bool on_camera_size(Context& c, uint32_t) {
   return false;
 }
 
+// The game culls entities (buildings, props, cars, peds) with its own
+// frustum, whose side planes come from the field of view at 4:3: with the
+// view widened, things at the sides of the wider view would vanish. After
+// the camera works its frustum out, its side planes are moved out to the
+// widened half view, tan(half') = tan(half) x aspect / normal, and rotated
+// to world space again as the game does.
+float widened(Context& c) {
+  const float aspect = mem::read<float>(c, sa::var::kGp + sa::var::kAspectRatioGp);
+  if (!mem::read<uint8_t>(c, sa::var::kWidescreenFlag) || !std::isfinite(aspect) || aspect <= kFourThirds + 0.01f ||
+      aspect >= 4.0f)
+    return 1.0f;
+  return aspect / (mem::read<uint8_t>(c, sa::var::kNarrowAspectFlag) ? 1.25f : kFourThirds);
+}
+
+bool on_camera_derived_values(Context& c, uint32_t addr) {
+  const uint32_t cam = c.gpr[4].uw[0];
+  const bool mirrored = c.gpr[5].uw[0] != 0;
+  rt::call_unhooked(c, addr);
+  const float k = widened(c);
+  if (k <= 1.0f) return true;
+  auto rd = [&](uint32_t a) { return mem::read<float>(c, a); };
+  auto wr = [&](uint32_t a, float v) { mem::write<float>(c, a, v); };
+  const uint32_t normals = cam + sa::off::kCamFrustumNormals;
+  const float cos_h = rd(normals), sin_h = -rd(normals + 4);
+  if (!(cos_h > 0.0f && sin_h > 0.0f)) return true;
+  const float half = std::atan(sin_h / cos_h * k);
+  const float cw = std::cos(half), sw = std::sin(half);
+  wr(normals + 0x00, cw);
+  wr(normals + 0x04, -sw);
+  wr(normals + 0x10, -cw);
+  wr(normals + 0x14, -sw);
+  const uint32_t m = cam + sa::off::kCamViewMatrix;
+  const uint32_t mp = mem::read<uint32_t>(c, cam + sa::off::kCamMatrixPtr);
+  const uint32_t pos = mp ? mp + 0x30 : cam + sa::off::kCamPosition;
+  const uint32_t world = cam + (mirrored ? sa::off::kCamFrustumWorldMirror : sa::off::kCamFrustumWorld);
+  const uint32_t dist = cam + (mirrored ? sa::off::kCamFrustumDistMirror : sa::off::kCamFrustumDist);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const float x = rd(normals + i * 16), y = rd(normals + i * 16 + 4), z = rd(normals + i * 16 + 8);
+    float d = 0.0f;
+    for (uint32_t j = 0; j < 3; ++j) {
+      const float w = rd(m + j * 4) * x + rd(m + 0x10 + j * 4) * y + rd(m + 0x20 + j * 4) * z;
+      wr(world + i * 16 + j * 4, w);
+      d += w * rd(pos + j * 4);
+    }
+    wr(dist + i * 4, d);
+  }
+  return true;
+}
+
 // The HUD in widescreen. The game draws it for a 4:3 screen and lets the TV
 // stretch it, so the radar comes out as an ellipse and text too wide. While
 // it draws the HUD and text, everything 2D (Im2D primitives, and the 2D
@@ -193,6 +242,7 @@ bool on_batch_flush(Context& c, uint32_t) {
 bool Widescreen::install() {
   if (!installed_)
     installed_ = rt::add_entry_hook(0, sa::fn::kCameraSize, on_camera_size) &&
+                 rt::add_entry_hook(0, sa::fn::kCameraDerivedValues, on_camera_derived_values) &&
                  rt::add_entry_hook(0, sa::fn::kDrawHudAndText, on_draw_hud) &&
                  rt::add_entry_hook(0, sa::fn::kDrawHudAfterFade, on_draw_hud) &&
                  rt::add_entry_hook(0, sa::fn::kIm2DRender, on_im2d) &&

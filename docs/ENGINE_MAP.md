@@ -467,6 +467,18 @@ horizontal view and narrows the vertical one. In that mode it still draws
 640x448, for a TV that stretches the picture, and squeezes the weapon icon,
 clock and money to match, but not the radar or the zone names.
 
+The game does not cull entities with that view window but with frustum
+normals of its own: `CCamera::CalculateDerivedValues` (`0x21EE10`, camera
+and a mirror flag) works them out from the field of view at gp - 0x6570
+into the camera (`TheCamera` is at `0x6FF090`) at +0xB00, in camera space
+(x right, y ahead, z up): left and right (+-cos, -sin, 0) for half the
+horizontal view, then bottom and top. It rotates them to world space at
++0xB40 (+0xB80 for the mirror) with the view matrix at +0x980, and their
+distances to the camera's position at +0xBC0 (+0xBD0).
+`CCamera::IsSphereVisible` (`0x115350`) tests against the ones at +0xB00.
+With a wider view window the side planes have to move out too, or props
+at the sides vanish in both renderers; the widescreen fix does that.
+
 Fog is RenderWare's: with the fog render state on (`RwRenderStateSet`
 state 14), a vertex keeps all of its colour up to the camera's fog distance
 and none of it at the far plane, linearly between, and the rest is the fog
