@@ -338,6 +338,10 @@ class Kernel : public Hooks {
   bool realtime_ = false;        // idle time is waited for, not skipped
   bool deterministic_ = false;
   uint64_t virt_cycles_ = 0;     // deterministic clock
+  // The guest clock outside deterministic runs (now_cycles): the last
+  // vblank's time, plus the host time since it was raised, up to a frame.
+  uint64_t vblank_cycles_ = 0;
+  std::chrono::steady_clock::time_point vblank_wall_;
   // Nested scopes count once: only the outermost one adds its time.
   struct GsClock {
     explicit GsClock(Kernel& k) : k_(k), t0_(std::chrono::steady_clock::now()) { ++k_.gs_clock_depth_; }
