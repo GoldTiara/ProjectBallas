@@ -433,8 +433,14 @@ So per channel the filter is about frame * (pass1 + pass2 * alpha2 / 128) /
 copied to page 0xD2 again, halved twice (sprites reading it from texel 2),
 darkened by a fixed colour with ALPHA (Cd - Cs) * 1 + Cd on the quarter-size
 copy, and added back over the frame with FIX 0x11 from a quarter-size
-texture (`Gs::is_radiosity_glow` recognises these sprites for the fix that
-drops them). The HUD is drawn after both, by `0x2B00B0` from `0x246FC0`.
+texture (`Gs::radiosity_pass` recognises these sprites for the fixes). The
+passes sample off centre: the halvings read from texel 2.5 (sprites over
+321x225, then 161x113, with UVs 2.5 to 640.5 and 2.5 to 320.5) and the
+upscale from texel 0.5 (each 32-pixel strip reads 8 texels from 0.5), so the
+glow comes back about 4 pixels up and left of what it came from, a dark
+ghost beside edges against the sky. Fix `align_radiosity` moves each halving
+back a texel and the upscale a quarter texel, which centres it (measured
+against frames without the glow). The HUD is drawn after both, by `0x2B00B0` from `0x246FC0`.
 
 ## Camera
 

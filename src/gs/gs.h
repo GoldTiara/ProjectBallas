@@ -100,6 +100,9 @@ class Gs {
   // reads as a dark halo. Off by default here: the glow is dropped, as PCSX2's
   // patch for this game does.
   void set_radiosity(bool on) { radiosity_ = on; }
+  // Centres the glow on what it came from (on by default): the game samples
+  // its passes off centre, which puts the glow up and left of every edge.
+  void set_radiosity_aligned(bool on) { radiosity_aligned_ = on; }
 
   Memory& mem() { ++mem_gen_; return mem_; }
   // Read-only view of local memory (call sync() first with a backend).
@@ -122,7 +125,9 @@ class Gs {
   void draw_line(const Vertex& a, const Vertex& b);
   void draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c);
   void draw_sprite(const Vertex& a, const Vertex& b);
-  bool is_radiosity_glow(const Context& c, const Vertex& a, const Vertex& b);
+  enum class RadiosityPass { kNone, kDownsample, kUpscale };
+  RadiosityPass radiosity_pass(const Context& c, const Vertex& a, const Vertex& b);
+  void draw_sprite_at(const Vertex& v0, const Vertex& v1);
   Prim current_prim() const;
 
   // Pixel pipeline. Colour/alpha are 0-255 (alpha 0x80 = 1.0).
@@ -165,6 +170,7 @@ class Gs {
   float packed_q_ = 1.0f;
   bool full_colour_ = true;
   bool radiosity_ = false;
+  bool radiosity_aligned_ = true;
   uint32_t radiosity_tbp_ = ~0u;  // buffer of the last radiosity downsample
 
   Vertex queue_[3];

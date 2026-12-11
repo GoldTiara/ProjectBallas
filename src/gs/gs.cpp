@@ -895,24 +895,50 @@ void Gs::draw_triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
   }
 }
 
-// Recognises the 4x upscale that adds the radiosity glow back: it samples
-// the buffer of an in-place 2:1 downsample whose first texel is at 2.5.
-bool Gs::is_radiosity_glow(const Context& c, const Vertex& a, const Vertex& b) {
+// Recognises the sprites of the radiosity glow: the in-place 2:1
+// downsamples of a copy of the frame (their first texel is at 2.5) and the
+// 4x upscale that adds the result back (it samples the downsampled buffer).
+Gs::RadiosityPass Gs::radiosity_pass(const Context& c, const Vertex& a, const Vertex& b) {
   const uint32_t tbp = bits(c.tex0, 0, 14), fbp = bits(c.frame, 0, 9) * 32;
   const int dx = std::abs(b.x - a.x), du = std::abs(int(b.u) - int(a.u));
-  if (dx == 0) return false;
+  if (dx == 0) return RadiosityPass::kNone;
   if (tbp == fbp && bits(c.tex0, 20, 6) == bits(c.frame, 24, 6) && (a.x <= b.x ? a : b).u == 40 &&
       (a.y <= b.y ? a : b).v == 40 && std::abs(du - 2 * dx) <= dx / 16) {
     radiosity_tbp_ = tbp;
-    return false;
+    return RadiosityPass::kDownsample;
   }
-  return tbp == radiosity_tbp_ && tbp != fbp && std::abs(4 * du - dx) <= dx / 16;
+  if (tbp == radiosity_tbp_ && tbp != fbp && std::abs(4 * du - dx) <= dx / 16) return RadiosityPass::kUpscale;
+  return RadiosityPass::kNone;
 }
 
 void Gs::draw_sprite(const Vertex& v0, const Vertex& v1) {
   const Prim p = current_prim();
   const Context& c = ctx_[p.ctxt];
-  if (p.tme && p.fst && is_radiosity_glow(c, v0, v1) && !radiosity_) return;
+  if (p.tme && p.fst) {
+    const RadiosityPass pass = radiosity_pass(c, v0, v1);
+    if (pass == RadiosityPass::kUpscale && !radiosity_) return;
+    // The game samples its downsamples from texel 2.5 and its upscale from
+    // texel 0.5, off the centre of the pixels they stand for, so the glow
+    // comes back about 4 pixels (of 640) up and left of what it came from:
+    // a dark ghost beside every edge against the sky. A texel less in each
+    // downsample and a quarter less in the upscale (a pixel of the frame
+    // each) centres it, as measured against frames without the glow.
+    if (pass != RadiosityPass::kNone && radiosity_aligned_) {
+      const uint32_t shift = pass == RadiosityPass::kDownsample ? 16 : 4;  // in 1/16 texels
+      Vertex a = v0, b = v1;
+      for (Vertex* v : {&a, &b}) {
+        v->u = v->u >= shift ? v->u - shift : 0;
+        v->v = v->v >= shift ? v->v - shift : 0;
+      }
+      return draw_sprite_at(a, b);
+    }
+  }
+  draw_sprite_at(v0, v1);
+}
+
+void Gs::draw_sprite_at(const Vertex& v0, const Vertex& v1) {
+  const Prim p = current_prim();
+  const Context& c = ctx_[p.ctxt];
   const Vertex& lo_x = v0.x <= v1.x ? v0 : v1;
   const Vertex& hi_x = v0.x <= v1.x ? v1 : v0;
   const Vertex& lo_y = v0.y <= v1.y ? v0 : v1;

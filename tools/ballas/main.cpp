@@ -543,6 +543,7 @@ int main(int argc, char** argv) {
   game::DevTools dev_tools(c, dev_bridge, dev_catalog);
   bool full_colour = settings.fix(config::fix_id::kFullColour);
   bool radiosity = !settings.fix(config::fix_id::kRemoveRadiosityHalo);
+  bool radiosity_aligned = settings.fix(config::fix_id::kAlignRadiosity);
   std::unique_ptr<devmenu::DevMenu> dev_menu;
   if (display_open) {
     devmenu::Host host;
@@ -552,6 +553,9 @@ int main(int argc, char** argv) {
                             [&](bool on) { kernel.gs().set_full_colour(full_colour = on); }});
     host.toggles.push_back({"PS2 radiosity glow", "The game's bloom-like radiosity pass (fix remove_radiosity_halo off).",
                             [&] { return radiosity; }, [&](bool on) { kernel.gs().set_radiosity(radiosity = on); }});
+    host.toggles.push_back({"Centre the radiosity glow", "Removes the glow's ghost up and left of edges (fix align_radiosity).",
+                            [&] { return radiosity_aligned; },
+                            [&](bool on) { kernel.gs().set_radiosity_aligned(radiosity_aligned = on); }});
     host.toggles.push_back({"Widescreen", "The game's 16:9 mode with a wider view (fix widescreen).",
                             [&] { return widescreen.enabled(); }, [&](bool on) { widescreen.set_enabled(on); }});
     if (hlr_frames)
@@ -802,6 +806,7 @@ int main(int argc, char** argv) {
   }
   kernel.gs().set_full_colour(settings.fix(config::fix_id::kFullColour));
   kernel.gs().set_radiosity(!settings.fix(config::fix_id::kRemoveRadiosityHalo));
+  kernel.gs().set_radiosity_aligned(settings.fix(config::fix_id::kAlignRadiosity));
 
   iop::install_hle_servers(kernel.sif(), disc.image, [&kernel] { return kernel.guest_ms(); },
                            audio_open || wav ? &mixer : nullptr);
