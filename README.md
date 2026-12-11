@@ -35,7 +35,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | Window and input (SDL3 + Vulkan, keyboard and gamepad) | `src/host/`, `src/iop/pad.*` | done |
 | PC controls: keys per job and context, mouse camera | `src/input/`, `src/game/player_view.*`, `docs/CONTROLS.md` | done; the mouse turns the camera directly, both ways |
 | IOP services in HLE (disc, module loading, pads; memory cards answer "no card") | `src/iop/hle_servers.*` | partial |
-| Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks (every channel of a track, so the car radio plays), software mixer | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
+| Audio driver HLE (IOPAUDIO): sound banks, streamed radio/speech/cutscene tracks (every channel of a track, so the car radio plays), software mixer with band-limited resampling | `src/iop/audio_driver.*`, `src/audio/`, `src/host/audio_out.*` | done; overall volume still to tune |
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
 | Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
 | In-game developer menu (F1): time, weather, vehicles, teleport, missions, cutscenes, weapons, cheats, console | `src/devmenu/`, `src/game/dev_tools.*`, `src/game/script_bridge.*`, `docs/GAMEPLAY_MAP.md` | done; runs its actions as scripts in the game's own script engine |
