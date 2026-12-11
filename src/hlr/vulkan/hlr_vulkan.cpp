@@ -1330,9 +1330,27 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
     const VkPipeline p = d.immediate_pipeline(key);
     if (!p) continue;
     const uint32_t base = uint32_t(imm_vertices.size());
+    // Shadows (the game batch's triangles) lie a hair above the ground. The
+    // depth bias alone is far too small against a float depth buffer at a
+    // distance, so they flickered in and out of the ground: they are also
+    // moved towards the camera by a little more than the depth precision
+    // there, a few centimetres plus a small share of the distance.
+    const bool lift = after_world && b.source == 9 && b.primitive == ImmediateBatch::kTriangles;
     for (const ImmediateVertex& v : b.vertices) {
       GpuVertex gv{};
       std::memcpy(gv.pos, v.pos, sizeof gv.pos);
+      if (lift) {
+        float to[3], dist = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+          to[k] = frame.camera.pos[k] - v.pos[k];
+          dist += to[k] * to[k];
+        }
+        dist = std::sqrt(dist);
+        if (dist > 1e-3f) {
+          const float shift = std::min(0.03f + 0.002f * dist, 0.5f * dist) / dist;
+          for (int k = 0; k < 3; ++k) gv.pos[k] += to[k] * shift;
+        }
+      }
       gv.uv[0] = v.uv[0];
       gv.uv[1] = v.uv[1];
       for (int k = 0; k < 4; ++k) gv.colour[k] = uint8_t((((v.colour >> (8 * k)) & 0xFF) + 1) >> 1);  // 0x80 is 1.0

@@ -406,7 +406,10 @@ would cover it: those batches are drawn first, without depth, writing a GS
 depth so the merge takes their pixels. After the world point the game
 batch's sprites and triangles (shadows, particles) are taken too: drawn
 after the opaque atomics and before translucent ones, depth tested against
-the world with a small bias towards the camera, without depth writes, and
+the world with a small bias towards the camera (the shadows, which lie a
+hair above the ground, are also moved a few centimetres plus 0.2% of
+their distance towards it, or they flicker against the ground in a float
+depth buffer), without depth writes, and
 leaving the GS depth as the world wrote it. Im3D after the world point
 and everything after the frame function stays with the game for now.
 
