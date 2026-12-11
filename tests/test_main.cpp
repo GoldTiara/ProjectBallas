@@ -19,6 +19,7 @@
 #include "config/settings.h"
 #include "mods/mods.h"
 #include "iop/memcard.h"
+#include "hlr/vulkan/range_allocator.h"
 #include "iop/pad.h"
 #include "launcher/model.h"
 #include "elf/mwo3.h"
@@ -1655,6 +1656,23 @@ struct TestCpu {
 
 // The memory card as the game uses it: find the card, make a save's folder,
 // write a file, list and read it back, rename and delete it.
+static void test_range_allocator() {
+  hlr::RangeAllocator a(1024);
+  uint64_t x = 0, y = 0, z = 0, w = 0;
+  CHECK(a.allocate(100, 1, x) && x == 0);
+  CHECK(a.allocate(100, 256, y) && y == 256);
+  CHECK(a.allocate(100, 1, z) && z == 100);  // first fit: the gap before y
+  CHECK(!a.allocate(800, 1, w));
+  a.release(y);
+  a.release(z);
+  CHECK(a.free_ranges() == 1);  // merged back with the tail
+  CHECK(a.allocate(900, 4, w) && w == 100);
+  a.release(x);
+  a.release(w);
+  CHECK(a.empty() && a.free_ranges() == 1);
+  CHECK(a.allocate(1024, 1, x) && x == 0);
+}
+
 static void test_memory_card() {
   namespace fs = std::filesystem;
   TestCpu t;
@@ -2150,6 +2168,7 @@ int main() {
   test_vu_simd_matches_scalar();
   test_memory_mirrors();
   test_memory_card();
+  test_range_allocator();
   test_vu0_micro();
   test_vif_unpack();
   test_hlr();

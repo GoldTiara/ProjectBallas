@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hlr/vulkan/hlr_vulkan.h"
+#include "hlr/vulkan/range_allocator.h"
 
 #include <vulkan/vulkan.h>
 
@@ -71,10 +72,93 @@ constexpr uint32_t kGlobalsBlock = 0;
 constexpr uint32_t kUnlitBlock = 3;
 static_assert(kUnlitBlock == kGlobalsBlock + 3, "the globals are three vec4s");
 
+// A range of one of the heap's blocks (block < 0: none).
+struct Placement {
+  int block = -1;
+  VkDeviceSize offset = 0;
+};
+
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;  // its own allocation, or null when placed in the heap
+  Placement placed;
   void* mapped = nullptr;
+};
+
+// Device memory in large blocks, handed out in ranges (RangeAllocator):
+// allocating memory for every model, texture and staging buffer cost up to
+// tens of milliseconds a frame when the game streamed a new area in.
+// Buffers and images get blocks of their own, so the device's
+// bufferImageGranularity never matters; requests over a quarter of a block
+// get their own allocation.
+class MemoryHeap {
+ public:
+  static constexpr VkDeviceSize kBlockSize = VkDeviceSize(64) << 20;
+
+  void init(VkDevice device) { device_ = device; }
+
+  // Places `req` in a block of memory type `type`; `mapped` gets the host
+  // address when the type is host visible (`host`). False: allocate it
+  // separately.
+  bool place(const VkMemoryRequirements& req, uint32_t type, bool image, bool host, Placement& out,
+             VkDeviceMemory& memory, VkDeviceSize& offset, void** mapped) {
+    if (req.size > kBlockSize / 4) return false;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (size_t i = 0; i < blocks_.size(); ++i) {
+        Block& b = blocks_[i];
+        if (b.type != type || b.image != image || !b.memory) continue;
+        VkDeviceSize at = 0;
+        if (!b.ranges.allocate(req.size, req.alignment, at)) continue;
+        out.block = int(i);
+        out.offset = at;
+        memory = b.memory;
+        offset = at;
+        if (mapped) *mapped = b.mapped ? static_cast<uint8_t*>(b.mapped) + at : nullptr;
+        return true;
+      }
+      if (pass == 0 && !grow(type, image, host)) return false;
+    }
+    return false;
+  }
+
+  void release(Placement& p) {
+    if (p.block >= 0 && size_t(p.block) < blocks_.size()) blocks_[size_t(p.block)].ranges.release(p.offset);
+    p = Placement();
+  }
+
+  void destroy() {
+    for (Block& b : blocks_)
+      if (b.memory) vkFreeMemory(device_, b.memory, nullptr);
+    blocks_.clear();
+  }
+
+ private:
+  struct Block {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t type = 0;
+    bool image = false;
+    void* mapped = nullptr;
+    RangeAllocator ranges;
+  };
+  bool grow(uint32_t type, bool image, bool host) {
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = kBlockSize;
+    mai.memoryTypeIndex = type;
+    Block b;
+    if (vkAllocateMemory(device_, &mai, nullptr, &b.memory) != VK_SUCCESS) return false;
+    if (host && vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped) != VK_SUCCESS) {
+      vkFreeMemory(device_, b.memory, nullptr);
+      return false;
+    }
+    b.type = type;
+    b.image = image;
+    b.ranges = RangeAllocator(kBlockSize);
+    blocks_.push_back(std::move(b));
+    return true;
+  }
+
+  VkDevice device_ = VK_NULL_HANDLE;
+  std::vector<Block> blocks_;
 };
 
 struct GpuMesh {
@@ -95,7 +179,8 @@ struct GpuGeometry {
 
 struct GpuTexture {
   VkImage image = VK_NULL_HANDLE;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;  // its own allocation, or null when placed in the heap
+  Placement placed;
   VkImageView view = VK_NULL_HANDLE;
   VkDescriptorSet set = VK_NULL_HANDLE;
   bool alpha = false;  // has texels that are not opaque
@@ -158,31 +243,59 @@ Mat4 view_projection(const CameraInfo& cam) {
 
 // Gives transparent texels the colour of their opaque neighbours, so that
 // filtering and mipmaps do not pull the (usually black) colour of cut-out
-// areas into the edges of foliage and fences.
+// areas into the edges of foliage and fences. Pull-push: the opaque texels
+// are averaged down a pyramid of halved levels, then every transparent
+// texel takes the colour of the nearest level above that has one. Linear
+// in the texel count; the earlier dilation, eight passes over the whole
+// texture, took tens of milliseconds for the PC release's large textures.
 void bleed_transparent(std::vector<uint32_t>& px, uint32_t w, uint32_t h) {
-  std::vector<uint8_t> known(px.size());
-  for (size_t i = 0; i < px.size(); ++i) known[i] = (px[i] >> 24) >= 0x80;
-  for (int pass = 0; pass < 8; ++pass) {
-    std::vector<std::pair<size_t, uint32_t>> fill;
-    for (uint32_t y = 0; y < h; ++y)
-      for (uint32_t x = 0; x < w; ++x) {
-        const size_t i = size_t(y) * w + x;
-        if (known[i]) continue;
-        uint32_t r = 0, g = 0, b = 0, n = 0;
-        for (int dy = -1; dy <= 1; ++dy)
-          for (int dx = -1; dx <= 1; ++dx) {
-            const uint32_t nx = (x + w + dx) % w, ny = (y + h + dy) % h;  // textures repeat
-            const size_t j = size_t(ny) * w + nx;
-            if (!known[j]) continue;
-            r += px[j] & 0xFF, g += (px[j] >> 8) & 0xFF, b += (px[j] >> 16) & 0xFF, ++n;
-          }
-        if (n) fill.push_back({i, (r / n) | ((g / n) << 8) | ((b / n) << 16)});
-      }
-    if (fill.empty()) break;
-    for (const auto& [i, c] : fill) {
-      px[i] = (px[i] & 0xFF000000u) | c;
-      known[i] = 1;
+  struct Texel {
+    float r = 0, g = 0, b = 0, n = 0;  // colour sums of n opaque texels
+  };
+  struct Level {
+    uint32_t w, h;
+    std::vector<Texel> t;
+  };
+  std::vector<Level> levels;
+  levels.push_back({w, h, std::vector<Texel>(px.size())});
+  bool any = false, all = true;
+  for (size_t i = 0; i < px.size(); ++i)
+    if ((px[i] >> 24) >= 0x80) {
+      levels[0].t[i] = {float(px[i] & 0xFF), float((px[i] >> 8) & 0xFF), float((px[i] >> 16) & 0xFF), 1.0f};
+      any = true;
+    } else {
+      all = false;
     }
+  if (!any || all) return;
+  while (levels.back().w > 1 || levels.back().h > 1) {
+    const Level& a = levels.back();
+    Level b{std::max(1u, (a.w + 1) / 2), std::max(1u, (a.h + 1) / 2), {}};
+    b.t.resize(size_t(b.w) * b.h);
+    for (uint32_t y = 0; y < a.h; ++y)
+      for (uint32_t x = 0; x < a.w; ++x) {
+        const Texel& s = a.t[size_t(y) * a.w + x];
+        Texel& d = b.t[size_t(y / 2) * b.w + x / 2];
+        d.r += s.r, d.g += s.g, d.b += s.b, d.n += s.n;
+      }
+    levels.push_back(std::move(b));
+  }
+  // Push: a level's empty texels take their parent's average.
+  for (size_t l = levels.size() - 1; l-- > 0;) {
+    Level& a = levels[l];
+    const Level& up = levels[l + 1];
+    for (uint32_t y = 0; y < a.h; ++y)
+      for (uint32_t x = 0; x < a.w; ++x) {
+        Texel& t = a.t[size_t(y) * a.w + x];
+        if (t.n > 0) continue;
+        const Texel& p = up.t[size_t(y / 2) * up.w + x / 2];
+        t = {p.r / p.n, p.g / p.n, p.b / p.n, 1.0f};
+      }
+  }
+  for (size_t i = 0; i < px.size(); ++i) {
+    if ((px[i] >> 24) >= 0x80) continue;
+    const Texel& t = levels[0].t[i];
+    const uint32_t r = uint32_t(t.r / t.n + 0.5f), g = uint32_t(t.g / t.n + 0.5f), b = uint32_t(t.b / t.n + 0.5f);
+    px[i] = (px[i] & 0xFF000000u) | std::min(r, 255u) | (std::min(g, 255u) << 8) | (std::min(b, 255u) << 16);
   }
 }
 
@@ -194,6 +307,7 @@ struct VulkanRenderer::Impl {
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice gpu = VK_NULL_HANDLE;
   VkPhysicalDeviceMemoryProperties mem_props{};
+  MemoryHeap heap;
   VkDevice device = VK_NULL_HANDLE;
   uint32_t queue_family = 0;
   VkQueue queue = VK_NULL_HANDLE;
@@ -290,6 +404,7 @@ struct VulkanRenderer::Impl {
       for (VkDeviceMemory m : {colour_mem, depth_mem, resolve_mem, gs_depth_mem}) vkFreeMemory(device, m, nullptr);
       vkDestroyFence(device, fence, nullptr);
       vkDestroyCommandPool(device, pool, nullptr);
+      heap.destroy();
     }
   }
 
@@ -312,6 +427,14 @@ struct VulkanRenderer::Impl {
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memory_type(req.memoryTypeBits, want);
     if (mai.memoryTypeIndex == ~0u) mai.memoryTypeIndex = memory_type(req.memoryTypeBits, 0);
+    const bool mappable =
+        host && (mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    if (heap.place(req, mai.memoryTypeIndex, false, mappable, out.placed, mem, offset, &out.mapped)) {
+      vkBindBufferMemory(device, out.buffer, mem, offset);
+      return true;
+    }
     if (vkAllocateMemory(device, &mai, nullptr, &out.memory) != VK_SUCCESS) return false;
     vkBindBufferMemory(device, out.buffer, out.memory, 0);
     if (host) vkMapMemory(device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped);
@@ -321,12 +444,13 @@ struct VulkanRenderer::Impl {
   void free_buffer(Buffer& b) {
     if (b.buffer) vkDestroyBuffer(device, b.buffer, nullptr);
     if (b.memory) vkFreeMemory(device, b.memory, nullptr);
+    heap.release(b.placed);
     b = Buffer();
   }
 
   bool make_image(uint32_t w, uint32_t h, uint32_t mips, VkFormat format, VkSampleCountFlagBits s,
                   VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage& image, VkDeviceMemory& mem,
-                  VkImageView& view) {
+                  VkImageView& view, Placement* placed = nullptr) {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = format;
@@ -343,8 +467,14 @@ struct VulkanRenderer::Impl {
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(device, &mai, nullptr, &mem) != VK_SUCCESS) return false;
-    vkBindImageMemory(device, image, mem, 0);
+    VkDeviceMemory block = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    if (placed && heap.place(req, mai.memoryTypeIndex, true, false, *placed, block, offset, nullptr)) {
+      vkBindImageMemory(device, image, block, offset);
+    } else {
+      if (vkAllocateMemory(device, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+      vkBindImageMemory(device, image, mem, 0);
+    }
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -358,6 +488,7 @@ struct VulkanRenderer::Impl {
     if (t.view) vkDestroyImageView(device, t.view, nullptr);
     if (t.image) vkDestroyImage(device, t.image, nullptr);
     if (t.memory) vkFreeMemory(device, t.memory, nullptr);
+    heap.release(t.placed);
     t = GpuTexture();
   }
 
@@ -386,7 +517,7 @@ struct VulkanRenderer::Impl {
     while ((std::max(w, h) >> mips) > 0) ++mips;
     if (!make_image(w, h, mips, kColourFormat, VK_SAMPLE_COUNT_1_BIT,
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT, t.image, t.memory, t.view))
+                    VK_IMAGE_ASPECT_COLOR_BIT, t.image, t.memory, t.view, &t.placed))
       return false;
     Buffer stage;
     const VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
@@ -521,6 +652,7 @@ struct VulkanRenderer::Impl {
     instance = dev->instance();
     gpu = dev->gpu();
     device = dev->device();
+    heap.init(device);
     queue = dev->queue();
     queue_family = dev->queue_family();
     mem_props = dev->memory_properties();
