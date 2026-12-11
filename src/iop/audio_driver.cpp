@@ -20,8 +20,8 @@ namespace {
 // then 400 x {uint32 offset, int32 loop offset, uint16 rate, int16
 // headroom}}, followed by `size` bytes of SPU ADPCM.
 constexpr size_t kPakName = 52, kLookup = 12, kHeader = 4804, kEntry = 12, kMaxSounds = 400;
-constexpr size_t kStreamPakName = 16, kTrackHeader = 8068, kTrackInterleave = 0x10000,
-                 kTrackChunk = 2 * kTrackInterleave + 0x1000;
+constexpr size_t kStreamPakName = 16, kTrackHeader = 8068, kTrackChannelTable = 8000, kTrackChannels = 8,
+                 kTrackInterleave = 0x10000, kTrackChunk = 2 * kTrackInterleave + 0x1000;
 
 template <typename T>
 T get(const uint8_t* p) {
@@ -67,9 +67,14 @@ AudioDriver::AudioDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(di
 // Streamed tracks: AUDIO/STREAMS/<name>.PAK (names in STRMPAKS.DAT, 16-byte
 // records), located by TRAKLKUP.DAT records laid out like BANKLKUP's. A track
 // is an 8068-byte header (beat markers, then at 8000 up to 8 {length in
-// bytes, rate} channel records) and SPU ADPCM in 132 KB chunks: 64 KB of the
-// left channel, 64 KB of the right one, then 4 KB of the 750 Hz channels
-// some tracks have (zeros in the others). The audio is the 24 kHz pair.
+// bytes, rate} channel records) and SPU ADPCM in 132 KB chunks. Each chunk
+// holds 64 KB of every full-rate channel (24 kHz), in channel order, then
+// the slower channels (750 Hz), each with as many bytes as its rate gives
+// for the same time (2 KB); the rest of the chunk is padding.
+// Cutscene and ambience tracks are two 24 kHz channels (0 left, 1 right).
+// Radio tracks have four: two 750 Hz channels first, then the music pair as
+// channels 2 and 3. Sound <n> of bank slot 0 is channel <n>: the EE plays
+// the radio as sounds 2 and 3 (and 0 and 1 at zero volume).
 std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, uint32_t* length_ms) {
   *length_ms = 0;
   if (track < 0 || size_t(track) >= tracks_.size() || tracks_[size_t(track)].pak >= stream_paks_.size()) return nullptr;
@@ -78,40 +83,47 @@ std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, 
   if (!pak || l.size <= kTrackHeader) return nullptr;
   std::vector<uint8_t> data(l.size);
   if (!disc_.read(*pak, l.offset, data)) return nullptr;
-  int main = -1;
-  uint32_t rate = 0;
-  for (int k = 0; k < 4; ++k) {
-    const uint32_t size = get<uint32_t>(data, 8000 + size_t(k) * 16), r = get<uint32_t>(data, 8004 + size_t(k) * 16);
-    if (!size || !r) break;
-    if (r > rate) {
-      rate = r;
-      main = k;
-    }
+  struct Channel {
+    uint32_t bytes, rate;
+    size_t at = 0, interleave = 0;  // place and size of its part of a chunk
+  };
+  std::vector<Channel> chans;
+  uint32_t top = 0;
+  for (size_t k = 0; k < kTrackChannels; ++k) {
+    const uint32_t bytes = get<uint32_t>(data, kTrackChannelTable + k * 8), rate = get<uint32_t>(data, kTrackChannelTable + k * 8 + 4);
+    if (!bytes || !rate) break;
+    chans.push_back({bytes, rate});
+    top = std::max(top, rate);
   }
-  if (main < 0) return nullptr;
-  const size_t channel_bytes = get<uint32_t>(data, 8000 + size_t(main) * 16);
-  std::vector<uint8_t> ch[2];
-  for (size_t at = kTrackHeader; ch[0].size() < channel_bytes && at < data.size(); at += kTrackChunk) {
-    const size_t n = std::min(kTrackInterleave, channel_bytes - ch[0].size());
-    for (int c = 0; c < 2; ++c) {
-      const size_t from = std::min(data.size(), at + size_t(c) * kTrackInterleave);
-      const size_t to = std::min(data.size(), from + n);
-      ch[c].insert(ch[c].end(), data.begin() + long(from), data.begin() + long(to));
-    }
-  }
+  if (chans.empty()) return nullptr;
+  size_t at = 0;
+  for (const bool full : {true, false})
+    for (Channel& c : chans)
+      if ((c.rate == top) == full) {
+        c.interleave = size_t(uint64_t(kTrackInterleave) * c.rate / top) / 16 * 16;
+        c.at = at;
+        at += c.interleave;
+      }
+  if (at > kTrackChunk) return nullptr;
   auto out = std::make_shared<Bank>();
-  for (int c = 0; c < 2; ++c) {
-    const size_t length = std::min<size_t>(channel_bytes, ch[c].size());
+  for (const Channel& c : chans) {
+    std::vector<uint8_t> adpcm;
+    adpcm.reserve(c.bytes);
+    for (size_t chunk = kTrackHeader; adpcm.size() < c.bytes && c.interleave && chunk + c.at < data.size(); chunk += kTrackChunk) {
+      const size_t from = chunk + c.at;
+      const size_t to = std::min({data.size(), from + c.interleave, from + (c.bytes - adpcm.size())});
+      adpcm.insert(adpcm.end(), data.begin() + long(from), data.begin() + long(to));
+    }
     auto s = std::make_shared<audio::Sound>();
     // Every frame carries loop flags (the SPU plays a ring buffer): decode
     // them all, up to the channel's length.
-    s->pcm.resize(length / 16 * 28);
+    s->pcm.resize(adpcm.size() / 16 * 28);
     audio::AdpcmState st;
-    for (size_t f = 0; f < length / 16; ++f) audio::decode_adpcm_frame(ch[c].data() + f * 16, s->pcm.data() + f * 28, st);
-    s->rate = rate;
+    for (size_t f = 0; f < adpcm.size() / 16; ++f) audio::decode_adpcm_frame(adpcm.data() + f * 16, s->pcm.data() + f * 28, st);
+    s->rate = c.rate;
+    *length_ms = std::max(*length_ms, uint32_t(uint64_t(s->pcm.size()) * 1000 / c.rate));
     out->sounds.push_back(std::move(s));
   }
-  *length_ms = uint32_t(uint64_t(out->sounds[0]->pcm.size()) * 1000 / rate);
   return out;
 }
 

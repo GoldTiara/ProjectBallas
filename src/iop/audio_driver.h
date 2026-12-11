@@ -15,8 +15,9 @@
 //   0x654 int16[48]  sound within the slot
 //   0x6B4 uint8[48]  per-voice flag (set for one-shot sounds too; not used)
 //   0xA04 stream section (0xC4 bytes), see exchange_stream()
-// Bank slot 0 holds the streamed track: sound 0 is its left channel, sound 1
-// its right one, played by voices the EE starts like any other.
+// Bank slot 0 holds the streamed track: sound <n> is its channel <n> (0 left
+// and 1 right for cutscenes; the radio's music is 2 and 3), played by voices
+// the EE starts like any other.
 // The EE side (CAEAudioHardware) turns the game's channels, 3D positions and
 // dB volumes into these per-voice values.
 #pragma once
