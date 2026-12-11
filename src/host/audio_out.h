@@ -24,12 +24,15 @@ class AudioOut {
   // *error.
   bool open(std::string* error);
 
-  // Queues interleaved stereo frames. Sound queued too far ahead of the
-  // device (the guest ran ahead of the host clock) is trimmed.
+  // Queues interleaved stereo frames, keeping the queue (the sound's delay
+  // behind the picture) near 50 ms.
   void push(const float* frames, int count);
 
  private:
   SDL_AudioStream* stream_ = nullptr;
+  double level_ = 0;  // average queue, in frames
+  uint64_t pushes_ = 0;
+  bool trace_ = false;
 };
 
 }  // namespace ballas::host

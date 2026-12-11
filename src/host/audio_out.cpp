@@ -4,6 +4,8 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace ballas::host {
@@ -13,6 +15,9 @@ AudioOut::~AudioOut() {
 }
 
 bool AudioOut::open(std::string* error) {
+  // A small device buffer (~10 ms): what the device holds adds to the delay
+  // between the picture and its sound.
+  SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     if (error) *error = std::string("SDL audio: ") + SDL_GetError();
     return false;
@@ -23,27 +28,44 @@ bool AudioOut::open(std::string* error) {
     if (error) *error = std::string("SDL audio device: ") + SDL_GetError();
     return false;
   }
+  trace_ = std::getenv("BALLAS_TRACE_AUDIO") != nullptr;
   SDL_ResumeAudioStreamDevice(stream_);
   return true;
 }
 
+// The queue between the game and the device is the sound's delay behind the
+// picture, so it is held near a small target. The game delivers a vblank's
+// worth (~17 ms) at a time, and its clock and the device's drift apart: the
+// playback rate is nudged (at most 0.5%, inaudible) to steer the queue back
+// to the target. Only far off it does the queue jump: after an underrun it
+// is padded with silence up to the target, and sound queued far ahead (the
+// game caught up after a stall) is dropped down to it. Before, the queue was
+// only kept between 25 and 300 ms, so after a stall the sound could stay
+// a quarter of a second behind the picture.
 void AudioOut::push(const float* frames, int count) {
   if (!stream_ || count <= 0) return;
   constexpr int kBytesPerFrame = 2 * int(sizeof(float));
-  // The device pulls in chunks of tens of milliseconds while the game
-  // delivers a vblank's worth (~17 ms) at a time: keep ~100 ms queued. When
-  // the queue runs low (start-up, or the game stalled), pad it with silence
-  // once rather than letting every pull come up short; when the game ran
-  // ahead, drop the oldest sound.
-  constexpr int kTarget = audio::kOutputRate / 10, kLow = audio::kOutputRate / 40, kHigh = audio::kOutputRate * 3 / 10;
+  constexpr double kTarget = audio::kOutputRate * 0.050, kLow = audio::kOutputRate * 0.008,
+                   kHigh = audio::kOutputRate * 0.200, kMaxNudge = 0.005;
   const int queued = SDL_GetAudioStreamQueued(stream_) / kBytesPerFrame;
   if (queued < kLow) {
     const std::vector<float> silence(size_t(kTarget - queued) * 2, 0.0f);
     SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)));
+    level_ = kTarget;
   } else if (queued > kHigh) {
     std::vector<float> junk(size_t(queued - kTarget) * 2);
     SDL_GetAudioStreamData(stream_, junk.data(), int(junk.size() * sizeof(float)));
+    level_ = kTarget;
+  } else {
+    // The level read here swings by a device pull (~10 ms): steer on its
+    // average.
+    level_ += (double(queued) - level_) * 0.05;
   }
+  const double nudge = std::clamp((level_ - kTarget) / kTarget * kMaxNudge, -kMaxNudge, kMaxNudge);
+  SDL_SetAudioStreamFrequencyRatio(stream_, float(1.0 + nudge));
+  if (trace_ && ++pushes_ % 300 == 0)
+    std::fprintf(stderr, "[audio] output queue %.0f ms (average %.0f ms), rate %+.2f%%\n", queued * 1000.0 / audio::kOutputRate,
+                 level_ * 1000.0 / audio::kOutputRate, nudge * 100);
   std::vector<float> clamped(frames, frames + size_t(count) * 2);
   for (float& x : clamped) x = std::clamp(x, -1.0f, 1.0f);
   SDL_PutAudioStreamData(stream_, clamped.data(), int(clamped.size() * sizeof(float)));
