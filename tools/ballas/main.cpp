@@ -446,6 +446,7 @@ int main(int argc, char** argv) {
       hlr_frames->set_replace(hlr_replace);
       if (settings.pc_textures && !settings.pc_game_dir.empty()) {
         pc_textures = std::make_unique<hlr::PcTextureSource>();
+        pc_textures->set_synchronous(deterministic);
         std::string perr;
         if (pc_textures->open(settings.pc_game_dir, perr)) {
           std::fprintf(stderr, "[hlr] PC textures: %zu dictionaries in %s\n", pc_textures->dictionaries(),

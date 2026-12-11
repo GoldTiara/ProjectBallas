@@ -594,12 +594,30 @@ const TextureEntry& SceneCache::texture(const Guest& g, uint32_t raster, uint64_
       const uint32_t key = texture_dictionary_key(g, tex->second);
       char name[33] = {};
       for (uint32_t k = 0; k < 32; ++k) name[k] = char(g.u8(tex->second + off::kTextureName + k));
-      if (key && source_->find(key, name, e.image)) {
-        e.ok = true;
-        e.replaced = true;
+      if (key) {
+        const auto r = source_->find(key, name, e.image);
+        if (r == TextureSource::Lookup::kFound) {
+          e.ok = true;
+          e.replaced = true;
+        } else if (r == TextureSource::Lookup::kPending) {
+          e.pending = true;
+          e.source_key = key;
+          e.source_name = name;
+        }
       }
     }
     if (!e.ok) e.ok = decoder_.decode(g, raster, e.image, e.error);
+  } else if (e.pending) {
+    Image image;
+    const auto r = source_ ? source_->find(e.source_key, e.source_name, image) : TextureSource::Lookup::kMissing;
+    if (r != TextureSource::Lookup::kPending) e.pending = false;
+    if (r == TextureSource::Lookup::kFound) {
+      // A new id: the GPU copy of the game's image is not used again.
+      e.image = std::move(image);
+      e.ok = e.replaced = true;
+      e.error.clear();
+      e.id = next_id_++;
+    }
   }
   e.last_used = frame;
   return e;

@@ -243,6 +243,11 @@ struct TextureEntry {
   std::string error;
   Image image;
   bool replaced = false;  // the image came from the texture source
+  // The texture source is still loading this texture: the game's image is
+  // used meanwhile, and the source is asked again on later frames.
+  bool pending = false;
+  uint32_t source_key = 0;
+  std::string source_name;
   uint64_t last_used = 0;
 };
 
@@ -250,8 +255,11 @@ struct TextureEntry {
 // the dictionary the game loaded a texture from and the texture's own name.
 class TextureSource {
  public:
+  enum class Lookup { kFound, kMissing, kPending };
   virtual ~TextureSource() = default;
-  virtual bool find(uint32_t txd_key, std::string_view name, Image& out) = 0;
+  // kPending: the source is loading it (off the game's thread); ask again
+  // on a later frame.
+  virtual Lookup find(uint32_t txd_key, std::string_view name, Image& out) = 0;
 };
 
 // The key of the dictionary a texture was loaded into, from the game's
