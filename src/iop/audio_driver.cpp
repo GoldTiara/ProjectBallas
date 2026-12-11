@@ -68,9 +68,11 @@ AudioDriver::AudioDriver(const iso::Image& disc, audio::Mixer* mixer) : disc_(di
 // records), located by TRAKLKUP.DAT records laid out like BANKLKUP's. A track
 // is an 8068-byte header (beat markers, then at 8000 up to 8 {length in
 // bytes, rate} channel records) and SPU ADPCM in 132 KB chunks. Each chunk
-// holds 64 KB of every full-rate channel (24 kHz), in channel order, then
-// the slower channels (750 Hz), each with as many bytes as its rate gives
-// for the same time (2 KB); the rest of the chunk is padding.
+// holds a part of every channel, in channel order: 64 KB of a 24 kHz
+// channel, and of a slower one as many bytes as its rate gives for the same
+// time (2 KB at 750 Hz). The rest of the chunk is padding. (Reading the
+// radio's music from the start of the chunk played 4 KB of its 750 Hz
+// channels as music every 2.7 s, heard as a short, high, fast sound.)
 // Cutscene and ambience tracks are two 24 kHz channels (0 left, 1 right).
 // Radio tracks have four: two 750 Hz channels first, then the music pair as
 // channels 2 and 3. Sound <n> of bank slot 0 is channel <n>: the EE plays
@@ -97,13 +99,11 @@ std::shared_ptr<const AudioDriver::Bank> AudioDriver::load_track(int32_t track, 
   }
   if (chans.empty()) return nullptr;
   size_t at = 0;
-  for (const bool full : {true, false})
-    for (Channel& c : chans)
-      if ((c.rate == top) == full) {
-        c.interleave = size_t(uint64_t(kTrackInterleave) * c.rate / top) / 16 * 16;
-        c.at = at;
-        at += c.interleave;
-      }
+  for (Channel& c : chans) {
+    c.interleave = size_t(uint64_t(kTrackInterleave) * c.rate / top) / 16 * 16;
+    c.at = at;
+    at += c.interleave;
+  }
   if (at > kTrackChunk) return nullptr;
   auto out = std::make_shared<Bank>();
   for (const Channel& c : chans) {
