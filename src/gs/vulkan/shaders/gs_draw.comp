@@ -4,7 +4,8 @@
 // software reference rasterizer (Gs::draw_*, shade, sample, texel in
 // src/gs/gs.cpp).
 //
-// One workgroup owns a tile of tile x tile pixels. Each pixel has one
+// One workgroup owns a tile of pixels (one column more than rows at most,
+// as many as fit 256 invocations). Each pixel has one
 // invocation per sub-sample of the high-resolution shadow (see
 // gs_hires.glsl) and one more that draws the pixel itself into local memory
 // exactly as the GS does, so guest-visible memory does not depend on the
@@ -78,7 +79,7 @@ layout(push_constant) uniform Params {
   int origin_x, origin_y;  // pixel at the corner of workgroup (0, 0)
   uint first, count;
   uint sx, sy;             // sub-samples per pixel along x and y
-  uint tile;               // pixels per workgroup along each axis
+  uint tile;               // pixels per workgroup: across | down << 16
   uint zused;              // some primitive of the run tests or writes depth
   uint per;                // invocations per pixel: sx * sy sub-samples + 1, or 1 without them
 } pc;
@@ -563,7 +564,8 @@ void main() {
   for (uint i = tid; i < kMaxPrims / 32u; i += 256u) covered[i] = 0u;
   barrier();
 
-  int nx = int(pc.sx), ny = int(pc.sy), tile = int(pc.tile), per = int(pc.per);
+  int nx = int(pc.sx), ny = int(pc.sy), per = int(pc.per);
+  ivec2 tile = ivec2(pc.tile & 0xFFFFu, pc.tile >> 16);
   int grow = nx * ny > 1 ? 1 : 0;
   ivec2 t0 = ivec2(pc.origin_x, pc.origin_y) + ivec2(gl_WorkGroupID.xy) * tile;
   ivec2 t1 = t0 + tile - 1;
@@ -586,8 +588,8 @@ void main() {
   int pidx = int(tid) / per, k = int(tid) % per;
   bool native = k == per - 1;
   ivec2 sub = ivec2(k % nx, k / nx);
-  ivec2 pix = t0 + ivec2(pidx % tile, pidx / tile);
-  bool used = pidx < tile * tile && pix.x >= 0 && pix.y >= 0 && pix.x < 2048 && pix.y < 2048;
+  ivec2 pix = t0 + ivec2(pidx % tile.x, pidx / tile.x);
+  bool used = pidx < tile.x * tile.y && pix.x >= 0 && pix.y >= 0 && pix.x < 2048 && pix.y < 2048;
   int g = native ? 0 : grow;
 
   bool touched = false;

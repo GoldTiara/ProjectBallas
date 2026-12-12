@@ -184,15 +184,15 @@ struct VulkanBackend::Impl {
   // on first use: see close_run.
   std::map<uint32_t, VkPipeline> sprite_pipes;
   VkPipeline fill_pipe = VK_NULL_HANDLE;  // gs_draw with kFill: see close_run
-  VkPipeline sprite_pipe(uint32_t fpsm, uint32_t tpsm, bool tris) {
-    const uint32_t key = uint32_t(tris) << 16 | fpsm << 8 | tpsm;
+  VkPipeline sprite_pipe(uint32_t fpsm, uint32_t tpsm, bool tris, bool sprites = true) {
+    const uint32_t key = uint32_t(sprites) << 17 | uint32_t(tris) << 16 | fpsm << 8 | tpsm;
     auto it = sprite_pipes.find(key);
     if (it != sprite_pipes.end()) return it->second;
     struct {
       VkBool32 sprites;
       uint32_t fpsm, tpsm;
       VkBool32 tris;
-    } data{VK_TRUE, fpsm, tpsm, tris ? VK_TRUE : VK_FALSE};
+    } data{sprites ? VK_TRUE : VK_FALSE, fpsm, tpsm, tris ? VK_TRUE : VK_FALSE};
     const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
     const VkSpecializationInfo spec{4, entries, sizeof data, &data};
     // Null when it fails: the general shader draws the run then.
@@ -621,13 +621,22 @@ struct VulkanBackend::Impl {
     const bool uniform = shadow && sx * sy > 1 && run_uniform && fill_pipe;
     const uint32_t per = shadow && !uniform ? sx * sy + 1 : 1;
     // The largest square tile whose invocations fit a workgroup.
-    uint32_t t = 1;
-    while ((t + 1) * (t + 1) * per <= 256) ++t;
-    c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, sx, sy, t, run_zused ? 1u : 0u, per};
-    c.groups_x = uint32_t(run_maxx - ox) / t + 1;
-    c.groups_y = uint32_t(run_maxy - oy) / t + 1;
+    // Of the tiles whose invocations fit a workgroup, the one that leaves
+    // the fewest idle (at 21 a pixel, 4x3 uses 252 of 256 where 3x3 used
+    // 189), the squarer of equals.
+    uint32_t tw = 1, th = 1;
+    for (uint32_t h = 1; h * per <= 256; ++h)
+      for (uint32_t w = h; w <= h + 1 && w * h * per <= 256; ++w)
+        if (w * h > tw * th) tw = w, th = h;
+    c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, sx, sy, tw | th << 16, run_zused ? 1u : 0u, per};
+    c.groups_x = uint32_t(run_maxx - ox) / tw + 1;
+    c.groups_y = uint32_t(run_maxy - oy) / th + 1;
     if (uniform) c.pipe = fill_pipe;
     else if (run_sprites) c.pipe = sprite_pipe(fpsm, run_tex_psm == kNoTexPsm ? kMixedPsm : run_tex_psm, run_tris);
+    // Large runs drawn at every sub-sample (the full-screen effects) also
+    // get the general shader specialised for their formats.
+    else if (per > 1 && uint64_t(c.groups_x) * c.groups_y >= 1024)
+      c.pipe = sprite_pipe(fpsm, run_tex_psm == kNoTexPsm ? kMixedPsm : run_tex_psm, true, false);
     cmds.push_back(c);
   }
 
