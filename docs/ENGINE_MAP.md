@@ -40,6 +40,7 @@ The layouts match RenderWare 3.x on PS2. Offsets are in `sa::off`.
 | `RwResEntry` | 24-byte header (link, size, owner, owner ref, destroy notify) followed by the PS2 instance data: the mesh count, a zero, then a pointer to each mesh's DMA template. |
 | `RpMaterial` | texture at +0x00, colour at +0x04, pipeline at +0x08. |
 | `RwTexture` | raster at +0x00, name at +0x10, mask name at +0x30, filter and addressing at +0x50. |
+| `RwFrame` | parent frame at +0x04, private flags at +0x03 (0x04: this subtree's LTMs are stale), modelling matrix at +0x10, LTM at +0x50. RenderWare syncs LTMs lazily: the 3D markers (`C3dMarker`) scale their frame just before drawing, so at the render callback the LTM is still the unscaled one; the high-level renderer works it out from the modelling matrices when stale. |
 | `RwRaster` | pixels at +0x04, palette at +0x08, width, height, depth and stride at +0x0C-0x18; world textures are mostly 128x128 at 4 or 8 bits with a palette. |
 
 ## Frame
