@@ -167,6 +167,7 @@ struct GpuMesh {
   uint32_t raster = 0, colour = 0;
   bool vertex_colours = false;
   bool night_colours = false;  // a day/night prelight pair
+  uint8_t min_alpha = 0xFF;    // the lowest vertex colour alpha, day or night
 };
 
 struct GpuGeometry {
@@ -599,6 +600,9 @@ struct VulkanRenderer::Impl {
       gm.colour = e.colours[k];
       gm.vertex_colours = (m.attrs & kAttrColour) != 0;
       gm.night_colours = gm.vertex_colours && (m.attrs & kAttrNightColour) != 0;
+      if (gm.vertex_colours)
+        for (const Vertex& v : m.vertices)
+          gm.min_alpha = std::min({gm.min_alpha, v.colour[3], gm.night_colours ? v.night[3] : uint8_t(0xFF)});
       out.meshes.push_back(gm);
       for (const Vertex& v : m.vertices) {
         GpuVertex g;
@@ -1464,7 +1468,12 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
           env = t->set;
           env_coefficient = item.materials[k].env_coefficient;
         }
-      const bool translucent = (colour >> 24) < 0xFF && d.blend_pipeline;
+      // Blended: a material alpha below 255, or vertex alphas below full
+      // (255 in the building pipeline's formula, 128 elsewhere), as on the
+      // light beams of floodlights, which fade out along the cone.
+      const bool building = a.pipeline == game::sa::pipe::kBuilding || a.pipeline == game::sa::pipe::kBuilding2;
+      const bool vertex_alpha = m.vertex_colours && m.min_alpha < (building ? 0xFF : 0x80);
+      const bool translucent = ((colour >> 24) < 0xFF || vertex_alpha) && d.blend_pipeline;
       draws.push_back({&it->second, &m, set, alpha, raster != 0, colour, world, block, env, env_coefficient,
                        translucent, live ? item.materials[k].ambient : 1.0f,
                        a.pipeline == game::sa::pipe::kBuilding || a.pipeline == game::sa::pipe::kBuilding2, skinned});
