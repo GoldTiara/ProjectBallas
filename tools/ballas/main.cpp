@@ -405,6 +405,9 @@ int main(int argc, char** argv) {
     o.scale = unsigned(settings.scale);
     o.aa = settings.anti_aliasing ? 2 : 1;
     o.horizontal = settings.fix(config::fix_id::kWidescreen) ? 4.0f / 3.0f : 1.0f;
+    // The screen's height (headless: the window's size in the settings).
+    const int screen = window_made ? display.screen_height() : 0;
+    o.output_height = unsigned(std::max(screen > 0 ? screen : settings.window_height, 0));
     return o;
   };
   // Draw distance ([video] draw_distance, --draw-distance): the camera's far plane and fog scaled.

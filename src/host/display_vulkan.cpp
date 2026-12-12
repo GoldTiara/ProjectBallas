@@ -143,6 +143,14 @@ struct Display::Impl {
     return true;
   }
 
+  int screen_height() const {
+    if (!window) return 0;
+    const SDL_DisplayID id = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode* mode = id ? SDL_GetDesktopDisplayMode(id) : nullptr;
+    if (!mode) return 0;
+    return int(float(mode->h) * (mode->pixel_density > 0 ? mode->pixel_density : 1.0f) + 0.5f);
+  }
+
   bool vulkan_target(gpu::VulkanDevice::Window& out, std::string* error) {
     Uint32 ext_count = 0;
     const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
@@ -843,6 +851,8 @@ bool Display::open(const std::string& title, int width, int height, std::string*
 }
 
 bool Display::present(const uint32_t* rgba, int width, int height) { return impl_->present(rgba, width, height); }
+
+int Display::screen_height() const { return impl_->screen_height(); }
 
 bool Display::open_window(const std::string& title, int width, int height, std::string* error) {
   return impl_->open_window(title, width, height, error);

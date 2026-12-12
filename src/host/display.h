@@ -31,6 +31,9 @@ class Display {
   // vulkan_target() for creating the device, then attach() it.
   bool open_window(const std::string& title, int width, int height, std::string* error);
   bool vulkan_target(gpu::VulkanDevice::Window& out, std::string* error);
+  // The height in pixels of the screen the window is on (the largest it can
+  // be shown at), or 0 before a window is open or when unknown.
+  int screen_height() const;
   bool attach(std::shared_ptr<gpu::VulkanDevice> device, std::string* error);
 
   // Shows a width x height RGBA8 frame (R in the low byte). Returns false

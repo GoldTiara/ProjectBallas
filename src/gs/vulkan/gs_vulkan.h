@@ -28,6 +28,12 @@ class VulkanBackend final : public Backend {
     // across than down, for frames the display stretches wider than 4:3
     // (4/3 for the game's 16:9 mode). Rounded to whole sub-samples.
     float horizontal = 1.0f;
+    // The height in pixels the frame can end up shown at (the screen's), or
+    // 0 when unknown. Sub-samples are capped at two per screen pixel along
+    // each axis: more cost GPU time for nothing (scale 3 with anti-aliasing
+    // is 2688 rows for a 1080-row screen), so anti-aliasing then adds only
+    // as many as fit.
+    unsigned output_height = 0;
     // The Vulkan device to run on (shared with the high-level renderer);
     // null creates one.
     std::shared_ptr<gpu::VulkanDevice> device;

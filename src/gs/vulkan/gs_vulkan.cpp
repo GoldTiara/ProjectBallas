@@ -141,7 +141,8 @@ struct VulkanBackend::Impl {
   // device (bound per flush).
   Buffer vram, clut, temp, stamps, hires, stamps_snap, hires_snap, disp;
   uint32_t sx = 1, sy = 1;  // sub-samples per pixel along x and y
-  uint32_t aa = 1;          // of which this many per output pixel along each axis
+  uint32_t aa = 1;          // samples per output pixel along each axis the display takes
+  uint32_t out_scale = 1;   // the displayed image's height as a multiple of the PS2's
   VkDeviceSize hires_size() const { return kStampSize * sx * sy; }
 
   // Submissions alternate between slots, so the CPU records the next batch
@@ -365,7 +366,8 @@ struct VulkanBackend::Impl {
 
     // Descriptors and pipelines.
     VulkanBackend::samples(opts, sx, sy);
-    aa = std::clamp(opts.aa, 1u, 2u);
+    out_scale = std::clamp(opts.scale, 1u, 4u);
+    aa = sy > out_scale ? 2 : 1;
     VkDescriptorSetLayoutBinding binds[kBindings];
     for (uint32_t i = 0; i < kBindings; ++i) {
       binds[i] = {};
@@ -1090,9 +1092,11 @@ struct VulkanBackend::Impl {
   // Records building the image of `f` and copying it to the current slot.
   // The slot must be idle. Returns false when out of memory.
   bool record_display(Slot& s, const DisplayFrame& f, bool full, DisplayRequest& req, bool on_device) {
-    // aa sub-samples a pixel along each axis are averaged into one.
+    // Shown at out_scale (wider by sx / sy), each output pixel averaging aa
+    // by aa sub-samples spread over it.
     req.params = {f.fbp, f.fbw, f.psm, f.dbx, f.dby, uint32_t(f.width), uint32_t(f.height), sx, sy,
-                  (uint32_t(f.width) * sx + aa - 1) / aa, uint32_t(f.height) * sy / aa, aa, full ? 1u : 0u};
+                  (uint32_t(f.width) * sx * out_scale + sy - 1) / sy, uint32_t(f.height) * out_scale, aa,
+                  full ? 1u : 0u};
     const VkDeviceSize bytes = VkDeviceSize(req.params.out_w) * req.params.out_h * 4;
     if (disp.size < bytes) {
       // The display buffer is bound in every slot's set: grow it when idle.
@@ -1344,10 +1348,14 @@ bool VulkanBackend::display_on_device(const DisplayRegs& regs, bool full_colour,
   return buffer != 0;
 }
 
-int VulkanBackend::scale() const { return int(impl_->sy / impl_->aa); }
+int VulkanBackend::scale() const { return int(impl_->out_scale); }
 
 void VulkanBackend::samples(const Options& o, uint32_t& x, uint32_t& y) {
-  y = std::clamp(o.scale, 1u, 4u) * std::clamp(o.aa, 1u, 2u);
+  const uint32_t scale = std::clamp(o.scale, 1u, 4u);
+  y = scale * std::clamp(o.aa, 1u, 2u);
+  // Two sub-samples per screen pixel at most (448 rows a frame), never
+  // fewer than the scale asks for.
+  if (o.output_height) y = std::min(y, std::max(scale, 2 * o.output_height / 448));
   const float h = std::isfinite(o.horizontal) ? std::clamp(o.horizontal, 1.0f, 2.0f) : 1.0f;
   x = std::max<uint32_t>(y, uint32_t(std::lround(float(y) * h)));
   // The shadow holds x * y words a slot (and a snapshot of it): no more than
