@@ -420,9 +420,9 @@ struct Ui {
     ImGui::InputInt("Window height", &s.window_height, 48, 192);
     s.window_width = std::clamp(s.window_width, 320, 7680);
     s.window_height = std::clamp(s.window_height, 240, 4320);
-    ImGui::BeginDisabled();
-    ImGui::Checkbox("Fullscreen (not available yet)", &s.fullscreen);
-    ImGui::EndDisabled();
+    ImGui::Checkbox("Fullscreen", &s.fullscreen);
+    ImGui::SameLine();
+    ImGui::TextColored(kDim, "F11 switches in game");
     {
       const char* keys[] = {"off", "fps", "compact", "full"};
       const char* names[] = {"Off", "FPS only", "Compact", "Full (with frame-time graph)"};

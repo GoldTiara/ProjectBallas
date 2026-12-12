@@ -39,6 +39,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
 | Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
 | In-game developer menu (F1): time, weather, vehicles, teleport, missions, cutscenes, weapons, cheats, console | `src/devmenu/`, `src/game/dev_tools.*`, `src/game/script_bridge.*`, `docs/GAMEPLAY_MAP.md` | done; runs its actions as scripts in the game's own script engine |
+| Fullscreen (borderless at the desktop resolution; launcher option and `[video] fullscreen`, F11 switches in game) | `src/host/display_vulkan.cpp` | done |
 | Performance overlay (F3): FPS, 1% and 0.1% lows, frame-time graph, CPU, RAM, GPU, VRAM, where each frame's time goes | `src/perf/`, `src/devmenu/perf_overlay.*` | done; GPU use and sensors on drivers that report DRM fdinfo and hwmon (xe, i915, amdgpu) |
 | Video playback (IPU) | | not started (intro movies are skipped) |
 | Saves (memory card in slot 1, a folder on the PC) | `src/iop/memcard.*` | done |

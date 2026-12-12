@@ -532,6 +532,7 @@ int main(int argc, char** argv) {
     if (!display_open && window_made)
       display_open = display.open("ProjectBallas", settings.window_width, settings.window_height, &derr);
     if (display_open) {
+      if (settings.fullscreen) display.set_fullscreen(true);
       auto window_keys = [&] {
         if (hlr_frames && display.take_function_key(2)) {
           if (hlr_merge) {

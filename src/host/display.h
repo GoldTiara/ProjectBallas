@@ -34,6 +34,9 @@ class Display {
   // The height in pixels of the screen the window is on (the largest it can
   // be shown at), or 0 before a window is open or when unknown.
   int screen_height() const;
+  // Shows the window over the whole screen (borderless, at the desktop's
+  // resolution) or back as a window. F11 switches it too.
+  void set_fullscreen(bool on);
   bool attach(std::shared_ptr<gpu::VulkanDevice> device, std::string* error);
 
   // Shows a width x height RGBA8 frame (R in the low byte). Returns false

@@ -143,6 +143,13 @@ struct Display::Impl {
     return true;
   }
 
+  void set_fullscreen(bool on) {
+    if (window) SDL_SetWindowFullscreen(window, on);
+  }
+  void toggle_fullscreen() {
+    if (window) set_fullscreen(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+  }
+
   int screen_height() const {
     if (!window) return 0;
     const SDL_DisplayID id = SDL_GetDisplayForWindow(window);
@@ -703,6 +710,7 @@ struct Display::Impl {
       if (overlay_key) set_overlay_open(!overlay_open);
       if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closed = true;
       if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) swap_dirty = true;
+      if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F11) toggle_fullscreen();
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
           e.key.scancode <= SDL_SCANCODE_F12)
         function_keys |= 1u << (e.key.scancode - SDL_SCANCODE_F1 + 1);
@@ -853,6 +861,7 @@ bool Display::open(const std::string& title, int width, int height, std::string*
 bool Display::present(const uint32_t* rgba, int width, int height) { return impl_->present(rgba, width, height); }
 
 int Display::screen_height() const { return impl_->screen_height(); }
+void Display::set_fullscreen(bool on) { impl_->set_fullscreen(on); }
 
 bool Display::open_window(const std::string& title, int width, int height, std::string* error) {
   return impl_->open_window(title, width, height, error);
