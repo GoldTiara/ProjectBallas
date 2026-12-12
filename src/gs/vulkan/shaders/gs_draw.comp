@@ -19,12 +19,18 @@
 
 layout(local_size_x = 256) in;
 
-// A run the backend found to be only sprites, without fog, mipmaps or any
-// depth test or write (most 2D: the HUD, text, full-screen effects). The
-// same code with those paths compiled out: the general shader is large, and
-// these runs, often the whole screen at every sub-sample, are much faster
-// without it.
+// A run the backend found to be only sprites (and triangles with
+// kTriangles), without fog, mipmaps or any depth test or write (most 2D:
+// the HUD, text, full-screen effects). The same code with those paths
+// compiled out: the general shader is large, and these runs, often the
+// whole screen at every sub-sample, are much faster without it.
 layout(constant_id = 0) const bool kSprites = false;
+layout(constant_id = 3) const bool kTriangles = true;
+// A run the backend found to fill whole pixels with values that do not
+// depend on what is under them: every sub-sample of a pixel would come out
+// as the pixel, so it draws the pixels alone (per 1) and marks the shadows
+// it writes stale, so they read as the pixel.
+layout(constant_id = 4) const bool kFill = false;
 // The run's frame format, and the texture format all its textured
 // primitives share, when the backend specialises for them (kAnyPsm: read
 // from the registers). Each memory access then compiles to one format's
@@ -470,6 +476,33 @@ int64_t edge(Vtx p0, Vtx p1, int64_t nx, int64_t ny, int64_t px, int64_t py) {
   return int64_t(p1.x - p0.x) * nx * (py - int64_t(p0.y) * ny) - int64_t(p1.y - p0.y) * ny * (px - int64_t(p0.x) * nx);
 }
 
+// What a fragment of alpha a of a primitive of state st writes: colour
+// (1), depth (2). For runs that fill whole pixels (no texture, depth test
+// or destination alpha test).
+uint prim_writes(State st, int a) {
+  bool pass = true;
+  uint afail = 0u;
+  if (bits(st.test, 0, 1) != 0u) {
+    int aref = int(bits(st.test, 4, 8));
+    switch (bits(st.test, 1, 3)) {
+      case 0u: pass = false; break;
+      case 1u: pass = true; break;
+      case 2u: pass = a < aref; break;
+      case 3u: pass = a <= aref; break;
+      case 4u: pass = a == aref; break;
+      case 5u: pass = a >= aref; break;
+      case 6u: pass = a > aref; break;
+      default: pass = a != aref; break;
+    }
+    afail = bits(st.test, 12, 2);
+  }
+  uint fpsm = frame_psm(st.frame);
+  uint used = fpsm == PSMCT24 || fpsm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+  bool colour = (uint(st.frame >> 32) & used) != used && (pass || afail == 1u || afail == 3u);
+  bool depth = bits(st.zbuf, 32, 1) == 0u && (pass || afail == 2u);
+  return (colour ? 1u : 0u) | (depth ? 2u : 0u);
+}
+
 // Fragment of primitive p at the sample (px, py), given in 12.4 units of a
 // grid n.x by n.y times finer than GS pixels (1, 1: the pixel itself).
 // Returns false when the primitive does not cover the sample. Points cover
@@ -479,7 +512,7 @@ bool prim_frag(Prim p, ivec2 n, int px, int py, out Frag f) {
     f = vertex_frag(p.v[0]);
     return true;
   }
-  if (kSprites || p.type == TYPE_SPRITE) {
+  if ((kSprites && !kTriangles) || p.type == TYPE_SPRITE) {
     Vtx tl = p.v[0], br = p.v[1];
     if (px < tl.x * n.x || px > br.x * n.x - 1 || py < tl.y * n.y || py > br.y * n.y - 1) return false;
     float dx = float(br.x - tl.x) * float(n.x), dy = float(br.y - tl.y) * float(n.y);
@@ -598,6 +631,7 @@ void main() {
   // The pixel samples at its own position; a sub-sample on a grid nx by ny
   // times finer.
   ivec2 sn = native ? ivec2(1) : ivec2(nx, ny);
+  uint drew = 0u;  // kFill: wrote colour (1), depth (2)
   int hx = native ? pix.x * 16 : (pix.x * nx + sub.x) * 16, hy = native ? pix.y * 16 : (pix.y * ny + sub.y) * 16;
   for (uint w = 0u; w < words; ++w) {
     uint m = covered[w];
@@ -610,6 +644,7 @@ void main() {
       if (!prim_frag(p, sn, hx, hy, f)) continue;
       f.x = pix.x;
       f.y = pix.y;
+      if (kFill) drew |= prim_writes(states[p.state], f.a);
       shade(states[p.state], f, !native, hc, hz);
     }
   }
@@ -618,7 +653,12 @@ void main() {
   // memory may hold a colour buffer drawn earlier (the radiosity glow is
   // drawn in the depth buffer), whose shadow stays valid.
   bool zwrite = zslot != kNoSlot && bits(s0.zbuf, 32, 1) == 0u;
-  if (native) {
+  if (kFill) {
+    uint fs = (drew & 1u) != 0u ? slot_of(fpsm, fbp, fbw, x, y) : kNoSlot;
+    uint zs = (drew & 2u) != 0u ? slot_of(zpsm, zbp, fbw, x, y) : kNoSlot;
+    if (fs != kNoSlot) stamp_stale(fs, fpsm);
+    if (zs != kNoSlot) stamp_stale(zs, zpsm);
+  } else if (native) {
     if (fslot != kNoSlot) stamp_write(fslot, fpsm, mem_read(fpsm, fbp, fbw, x, y), kKindColour);
     if (zwrite) stamp_write(zslot, zpsm, mem_read(zpsm, zbp, fbw, x, y), kKindDepth);
   } else {

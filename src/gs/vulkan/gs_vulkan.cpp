@@ -176,19 +176,22 @@ struct VulkanBackend::Impl {
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
-  // gs_draw specialised for sprite runs (kSprites) and their frame and
-  // texture formats, made on first use: see close_run.
+  // gs_draw specialised for runs without fog, mipmaps or depth (kSprites),
+  // whether they hold triangles, and their frame and texture formats, made
+  // on first use: see close_run.
   std::map<uint32_t, VkPipeline> sprite_pipes;
-  VkPipeline sprite_pipe(uint32_t fpsm, uint32_t tpsm) {
-    const uint32_t key = fpsm << 8 | tpsm;
+  VkPipeline fill_pipe = VK_NULL_HANDLE;  // gs_draw with kFill: see close_run
+  VkPipeline sprite_pipe(uint32_t fpsm, uint32_t tpsm, bool tris) {
+    const uint32_t key = uint32_t(tris) << 16 | fpsm << 8 | tpsm;
     auto it = sprite_pipes.find(key);
     if (it != sprite_pipes.end()) return it->second;
     struct {
       VkBool32 sprites;
       uint32_t fpsm, tpsm;
-    } data{VK_TRUE, fpsm, tpsm};
-    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    const VkSpecializationInfo spec{3, entries, sizeof data, &data};
+      VkBool32 tris;
+    } data{VK_TRUE, fpsm, tpsm, tris ? VK_TRUE : VK_FALSE};
+    const VkSpecializationMapEntry entries[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    const VkSpecializationInfo spec{4, entries, sizeof data, &data};
     // Null when it fails: the general shader draws the run then.
     return sprite_pipes[key] = make_pipeline(kDrawSpv, sizeof kDrawSpv, &spec);
   }
@@ -206,7 +209,12 @@ struct VulkanBackend::Impl {
   bool run_open = false;
   uint32_t run_frame = 0, run_zbuf = 0;
   bool run_zused = false;
-  bool run_sprites = true;  // only sprites, no fog, mipmaps or depth (the fast shader can draw it)
+  bool run_sprites = true;  // sprites and triangles without fog, mipmaps or depth (the fast shader draws it)
+  bool run_tris = false;    // ... of which some are triangles
+  // Every primitive fills whole pixels with one colour and depth that do
+  // not depend on what is under them, so all sub-samples of a pixel come
+  // out equal.
+  bool run_uniform = true;
   uint32_t run_tex_psm = kNoTexPsm;  // the texture format of its textured primitives, kMixedPsm when several
   static constexpr uint32_t kNoTexPsm = 0xFE, kMixedPsm = 0xFF;
   uint32_t clut_slot = 0;   // CLUT copy that primitives recorded now read
@@ -389,6 +397,12 @@ struct VulkanBackend::Impl {
     plci.pPushConstantRanges = &pcr;
     vkCreatePipelineLayout(device, &plci, nullptr, &layout);
     draw_pipe = make_pipeline(kDrawSpv, sizeof kDrawSpv);
+    {
+      const VkBool32 on = VK_TRUE;
+      const VkSpecializationMapEntry entry{4, 0, sizeof on};
+      const VkSpecializationInfo spec{1, &entry, sizeof on, &on};
+      fill_pipe = make_pipeline(kDrawSpv, sizeof kDrawSpv, &spec);  // optional: see close_run
+    }
     upload_pipe = make_pipeline(kUploadSpv, sizeof kUploadSpv);
     copy_pipe = make_pipeline(kCopySpv, sizeof kCopySpv);
     clut_pipe = make_pipeline(kClutSpv, sizeof kClutSpv);
@@ -446,7 +460,7 @@ struct VulkanBackend::Impl {
         for (Buffer* b : {&s.prims, &s.states, &s.data, &s.readback, &s.shown}) free_buffer(*b);
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
-      for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe, snapshot_pipe})
+      for (VkPipeline p : {draw_pipe, fill_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe, snapshot_pipe})
         if (p) vkDestroyPipeline(device, p, nullptr);
       for (auto& [key, p] : sprite_pipes)
         if (p) vkDestroyPipeline(device, p, nullptr);
@@ -590,14 +604,19 @@ struct VulkanBackend::Impl {
     // full colour in it.
     const uint32_t fpsm = bits(run_frame, 24, 6);
     const bool shadow = sx * sy > 1 || fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
-    const uint32_t per = shadow ? sx * sy + 1 : 1;
+    // A run that fills whole pixels with one value gives every sub-sample
+    // the pixel's value: it draws the pixels alone and marks their shadows
+    // stale, so they read as the pixel (gs_hires.glsl).
+    const bool uniform = shadow && sx * sy > 1 && run_uniform && fill_pipe;
+    const uint32_t per = shadow && !uniform ? sx * sy + 1 : 1;
     // The largest square tile whose invocations fit a workgroup.
     uint32_t t = 1;
     while ((t + 1) * (t + 1) * per <= 256) ++t;
     c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, sx, sy, t, run_zused ? 1u : 0u, per};
     c.groups_x = uint32_t(run_maxx - ox) / t + 1;
     c.groups_y = uint32_t(run_maxy - oy) / t + 1;
-    if (run_sprites) c.pipe = sprite_pipe(fpsm, run_tex_psm == kNoTexPsm ? kMixedPsm : run_tex_psm);
+    if (uniform) c.pipe = fill_pipe;
+    else if (run_sprites) c.pipe = sprite_pipe(fpsm, run_tex_psm == kNoTexPsm ? kMixedPsm : run_tex_psm, run_tris);
     cmds.push_back(c);
   }
 
@@ -783,12 +802,75 @@ struct VulkanBackend::Impl {
     run_depth.clear();
     run_zused = false;
     run_sprites = true;
+    run_tris = false;
+    run_uniform = true;
     run_tex_psm = kNoTexPsm;
     run_snapshot = kNoSnapshot;
   }
 
+  // What a primitive writes, as far as its registers tell. alpha: its
+  // alpha test passes everywhere (1), fails everywhere (0) or depends on
+  // the pixel (-1), as an untextured sprite's colour is constant.
+  struct Writes {
+    int alpha;
+    bool colour, colour_full;  // may write colour; all of its bits
+    bool depth;                // may write depth
+  };
+  static Writes writes(const DrawState& s, const DrawPrim& p) {
+    Writes w{1, false, false, false};
+    uint32_t keep = 0;  // bits of colour an alpha failure keeps (when the failure lets colour through)
+    if (bits(s.test, 0, 1)) {
+      const uint32_t atst = bits(s.test, 1, 3), aref = bits(s.test, 4, 8);
+      if (atst == 0) {
+        w.alpha = 0;
+      } else if (atst != 1) {
+        if (p.type != DrawPrim::kSprite || (s.flags & kFlagTme)) {
+          w.alpha = -1;
+        } else {
+          const uint32_t a = p.v[1].rgba >> 24;
+          w.alpha = (atst == 2 && a < aref) || (atst == 3 && a <= aref) || (atst == 4 && a == aref) ||
+                    (atst == 5 && a >= aref) || (atst == 6 && a > aref) || (atst == 7 && a != aref);
+        }
+      }
+    }
+    const uint32_t afail = bits(s.test, 12, 2);  // 0 keep, 1 frame only, 2 depth only, 3 colour without alpha
+    const bool fail_colour = afail == 1 || afail == 3, fail_depth = afail == 2;
+    if (afail == 3) keep = 0xFF000000u;
+    const bool cpass = w.alpha != 0, cfail = w.alpha != 1;
+    const uint32_t fpsm = bits(s.frame, 24, 6);
+    const bool f24 = fpsm == kPsmCt24 || fpsm == kPsmZ24;
+    const uint32_t used = f24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+    const uint32_t fbmsk = uint32_t(s.frame >> 32) & used;
+    w.colour = fbmsk != used && (cpass || (cfail && fail_colour));
+    w.colour_full = fbmsk == 0 && !(cfail && (keep & used));
+    w.depth = !bits(s.zbuf, 32, 1) && (cpass || (cfail && fail_depth));
+    return w;
+  }
+
   void draw(const DrawState& state, DrawPrim p) {
+    // One that can write nothing is left out (a full-screen pass of these,
+    // with its frame masked and its alpha test failing, costs as much as
+    // any other).
+    const Writes w = writes(state, p);
+    if (!w.colour && !w.depth) return;
     DrawState s = state;
+    // Whether it fills whole pixels with one value (see run_uniform).
+    bool uniform;
+    {
+      const uint32_t fpsm = bits(s.frame, 24, 6);
+      const bool f16 = fpsm == kPsmCt16 || fpsm == kPsmCt16S || fpsm == kPsmZ16 || fpsm == kPsmZ16S;
+      const bool ztest = bits(s.test, 16, 1) && bits(s.test, 17, 2) != 1;
+      auto aligned = [](int32_t c) { return (c & 15) == 0; };
+      uniform = p.type == DrawPrim::kSprite && !(s.flags & (kFlagTme | kFlagAbe | kFlagFge)) && !ztest &&
+                !bits(s.test, 14, 1) && w.alpha >= 0 && aligned(p.v[0].x) && aligned(p.v[0].y) &&
+                aligned(p.v[1].x) && aligned(p.v[1].y) &&
+                // A partly masked write keeps the rest of the sub-samples; a
+                // 16-bit frame's keep more colour than the pixel.
+                (!w.colour || (w.colour_full && !f16));
+    }
+    // A run of fills is drawn without sub-samples: one that is not a fill
+    // starts another (the game's depth clears end with a triangle).
+    if (run_open && run_uniform && !uniform && sx * sy > 1) close_run();
     const uint32_t frame = uint32_t(s.frame), zbuf = uint32_t(s.zbuf);
     const uint32_t fbw = bits(s.frame, 16, 6);
     const BlockRange fb = buffer_blocks(bits(s.frame, 0, 9) * 32, fbw, bits(s.frame, 24, 6), 0, uint32_t(p.maxy) + 1);
@@ -881,7 +963,9 @@ struct VulkanBackend::Impl {
       const uint32_t mmin = bits(s.tex1, 6, 3);
       // Depth always passing and masked does nothing (the GS wants ZTE on).
       const bool no_depth = bits(s.zbuf, 32, 1) && (!bits(s.test, 16, 1) || bits(s.test, 17, 2) == 1);
-      run_sprites = run_sprites && p.type == DrawPrim::kSprite && no_depth && !(s.flags & kFlagFge) &&
+      run_tris = run_tris || p.type == DrawPrim::kTriangle;
+      run_uniform = run_uniform && uniform;
+      run_sprites = run_sprites && p.type != DrawPrim::kPoint && no_depth && !(s.flags & kFlagFge) &&
                     !((s.flags & kFlagTme) && mmin >= 2 && mmin <= 5);
       if (s.flags & kFlagTme) {
         const uint32_t tpsm = bits(s.tex0, 20, 6);

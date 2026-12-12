@@ -50,6 +50,12 @@ void stamp_write(uint s, uint psm, uint v, uint kind) {
   }
 }
 
+// Marks slot `s` stale: its sub-samples read as the pixel.
+void stamp_stale(uint s, uint psm) {
+  if (psm_is16(psm)) stamps[s] = 0u;
+  else stamps[s + 1u] = 0u;
+}
+
 // Sub-sample value standing for memory value v when no shadow is valid.
 uint hires_expand(uint psm, uint v, uint kind) {
   if (psm_is16(psm) && kind == kKindColour)
