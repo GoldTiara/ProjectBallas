@@ -34,6 +34,7 @@ struct Host {
   };
   std::vector<Choice> choices;
   std::function<std::string()> stats;   // lines for the Debug tab
+  std::function<void()> performance_tab; // draws the Performance tab (perf_overlay.h); empty: no tab
   std::string bookmarks_path;           // saved teleport spots ("x y z name" lines); empty: not saved
 };
 

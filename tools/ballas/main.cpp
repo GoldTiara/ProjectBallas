@@ -28,6 +28,7 @@
 #include "config/fixes.h"
 #include "config/settings.h"
 #include "devmenu/dev_menu.h"
+#include "devmenu/perf_overlay.h"
 #include "ee/kernel.h"
 #include "gs/vulkan/gs_vulkan.h"
 #include "host/audio_out.h"
@@ -52,6 +53,7 @@
 #include "launcher/model.h"
 #include "launcher/ui.h"
 #include "mods/mods.h"
+#include "perf/perf_monitor.h"
 #include "runtime/context.h"
 #include "runtime/dispatch.h"
 #include "vu/vu_micro.h"
@@ -99,7 +101,7 @@ constexpr const char* kUsage =
     "              [--pad-script <first>-<last>:<inputs>,...]\n"
     "              [--vu-capture <dir>] [--vu-check] [--vu-interp] [--stats] [--no-realtime] [--deterministic]\n"
     "              [--trace-frame <vblank>[+<count>] <dir>] [--dump-ram <vblank>,... <dir>] [--hlr] [--hlr-view] [--hlr-ab]\n"
-    "              [--dev <vblank>:<command>]... [--hlr-debug <view>] [--hlr-wireframe]\n";
+    "              [--dev <vblank>:<command>]... [--hlr-debug <view>] [--hlr-wireframe] [--perf off|fps|compact|full]\n";
 
 namespace {
 
@@ -147,6 +149,7 @@ int main(int argc, char** argv) {
   int draw_distance_override = 0;  // --draw-distance: percent of the game's own
   std::string pc_textures_override;  // --pc-textures: the PC game folder
   int aa_override = -1;
+  std::string perf_override;  // --perf: the performance overlay's mode
 
   std::string iso;
   bool trace = false, trace_sif = false;
@@ -244,6 +247,7 @@ int main(int argc, char** argv) {
     else if (a == "--vu-check") vu_check = true;
     else if (a == "--vu-interp") vu_interp = true;
     else if (a == "--stats") print_stats = true;
+    else if (a == "--perf" && i + 1 < argc) perf_override = argv[++i];
     else if (a == "--no-realtime") realtime = false;
     else if (a == "--deterministic") deterministic = true;
     else if (iso.empty() && a[0] != '-') iso = a;
@@ -259,6 +263,7 @@ int main(int argc, char** argv) {
     if (draw_distance_override) settings.draw_distance = draw_distance_override;
     if (aa_override >= 0) settings.anti_aliasing = aa_override != 0;
     if (!pc_textures_override.empty()) settings.pc_textures = true, settings.pc_game_dir = pc_textures_override;
+    if (!perf_override.empty()) settings.performance_overlay = perf_override;
   };
   if (iso.empty() && !headless && !no_launcher && !want_list_fixes && !want_list_mods) {
     launcher::Model model;
@@ -467,6 +472,53 @@ int main(int argc, char** argv) {
     return f && hlr_renderer->render(guest, *f, hlr_cache, hlr_image, w, h);
   };
 
+  // Performance overlay (F3): every frame the window shows is timed, with
+  // where its time went; CPU, memory and GPU use are sampled twice a second.
+  auto perf_frames = std::make_unique<perf::FrameHistory>();
+  std::unique_ptr<perf::SystemSampler> perf_system;  // made on this thread: the one that runs the game
+  std::unique_ptr<devmenu::PerfOverlay> perf_overlay;
+  struct {
+    std::chrono::steady_clock::time_point last{};
+    bool started = false;
+    uint64_t vu1_ns = 0, idle_ns = 0, gs_prims = 0;
+    double gs_gpu_ms = 0, gs_wait_ms = 0;
+    int width = 0, height = 0;
+  } perf_prev;
+  // Shows a frame through `present`, timing it.
+  auto timed_present = [&](int w, int h, auto&& present) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = present();
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t vu1_ns = vu::run_ns(1), idle_ns = kernel.idle_sleep_ns(), prims = kernel.gs().stats().prims;
+    const double gs_ms = gs_gpu ? gs_gpu->gpu_ms() : -1.0, gs_wait = gs_gpu ? gs_gpu->wait_ms() : -1.0;
+    if (perf_prev.started) {
+      perf::FrameSample f;
+      f.frame_ms = float(std::chrono::duration<double, std::milli>(t0 - perf_prev.last).count());
+      f.present_ms = float(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      f.vu1_ms = float(double(vu1_ns - perf_prev.vu1_ns) / 1e6);
+      f.idle_ms = realtime && !deterministic ? float(double(idle_ns - perf_prev.idle_ns) / 1e6) : -1.0f;
+      f.gs_gpu_ms = gs_ms >= 0 ? float(gs_ms - perf_prev.gs_gpu_ms) : -1.0f;
+      f.gs_wait_ms = gs_wait >= 0 ? float(gs_wait - perf_prev.gs_wait_ms) : -1.0f;
+      f.gs_prims = uint32_t(prims - perf_prev.gs_prims);
+      if (hlr_renderer && hlr_replace) {
+        const auto& hs = hlr_renderer->stats();
+        f.hlr_cpu_ms = float(hs.cpu_ms);
+        f.hlr_gpu_ms = float(hs.gpu_wait_ms);
+        f.hlr_draws = hs.draws;
+        f.hlr_triangles = hs.triangles;
+      }
+      f.vblank = kernel.stats().vblanks;
+      perf_frames->push(f);
+    }
+    perf_prev.started = true;
+    perf_prev.last = t0;
+    perf_prev.vu1_ns = vu1_ns, perf_prev.idle_ns = idle_ns, perf_prev.gs_prims = prims;
+    perf_prev.gs_gpu_ms = gs_ms, perf_prev.gs_wait_ms = gs_wait;
+    perf_prev.width = w, perf_prev.height = h;
+    if (perf_system) perf_system->update(0.5);
+    return ok;
+  };
+
   // The window shows every second vblank (30 updates per second of game time).
   bool display_open = false;
   bool display_on_device = false;  // presenting from vk_device
@@ -488,14 +540,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[hlr] showing the %s renderer\n", hlr_view ? "high-level" : "PS2");
           }
         }
+        if (display.take_function_key(3) && perf_overlay) perf_overlay->cycle_mode();
         display.set_aspect(widescreen.aspect());
       };
       kernel.set_frame_sink(
           [&, window_keys](const uint32_t* rgba, int w, int h) {
             window_keys();
             int hw = 0, hh = 0;
-            if (hlr_view && hlr_render(hw, hh)) return display.present(hlr_image.data(), hw, hh);
-            return display.present(rgba, w, h);
+            if (hlr_view && hlr_render(hw, hh))
+              return timed_present(hw, hh, [&] { return display.present(hlr_image.data(), hw, hh); });
+            return timed_present(w, h, [&] { return display.present(rgba, w, h); });
           },
           2);
       // The Vulkan GS's frame, straight from the GPU (the high-level
@@ -504,7 +558,7 @@ int main(int argc, char** argv) {
         kernel.set_device_frame_sink([&, window_keys](uint64_t buffer, int w, int h) {
           if (hlr_view) return -1;
           window_keys();
-          return display.present_buffer(VkBuffer(buffer), w, h) ? 1 : 0;
+          return timed_present(w, h, [&] { return display.present_buffer(VkBuffer(buffer), w, h); }) ? 1 : 0;
         });
     } else {
       std::fprintf(stderr, "[ballas] no window (%s): running headless\n", derr.c_str());
@@ -602,6 +656,41 @@ int main(int argc, char** argv) {
       }
       return s;
     };
+    // The performance overlay: its mode and corner are saved back to the
+    // settings file when changed in game (only those two keys).
+    perf_system = std::make_unique<perf::SystemSampler>();
+    devmenu::PerfOverlay::Info pinfo;
+    if (vk_device) {
+      pinfo.gpu_name = vk_device->properties().deviceName;
+      const auto& mp = vk_device->memory_properties();
+      for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
+        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+          pinfo.vram_total = std::max<uint64_t>(pinfo.vram_total, mp.memoryHeaps[i].size);
+    }
+    pinfo.renderer = settings.renderer == "vulkan" ? "Vulkan GS " + std::to_string(settings.scale) + "x" : "software GS";
+    if (settings.renderer == "vulkan" && settings.anti_aliasing) pinfo.renderer += ", anti-aliasing";
+    if (hlr_renderer) pinfo.renderer += ", high-level renderer";
+    pinfo.resolution = [&] {
+      std::string r = std::to_string(perf_prev.width) + "x" + std::to_string(perf_prev.height) + " frame";
+      if (hlr_renderer && hlr_replace)
+        r += ", world " + std::to_string(hlr_renderer->width()) + "x" + std::to_string(hlr_renderer->height());
+      return r;
+    };
+    perf_overlay = std::make_unique<devmenu::PerfOverlay>(*perf_frames, *perf_system, std::move(pinfo));
+    perf_overlay->set_mode(devmenu::PerfOverlay::mode_from_key(settings.performance_overlay));
+    perf_overlay->set_corner(devmenu::PerfOverlay::corner_from_key(settings.performance_corner));
+    perf_overlay->on_change([&, path = settings_path] {
+      config::Settings saved;
+      config::Ini saved_ini;
+      std::string e;
+      if (!config::load_settings(path, saved, saved_ini, &e)) return;
+      saved.performance_overlay = devmenu::PerfOverlay::mode_key(perf_overlay->mode());
+      saved.performance_corner = devmenu::PerfOverlay::corner_key(perf_overlay->corner());
+      if (!config::save_settings(path, saved, saved_ini, &e))
+        std::fprintf(stderr, "[perf] cannot save the overlay settings: %s\n", e.c_str());
+    });
+    host.performance_tab = [&] { perf_overlay->draw_tab(); };
+    display.set_hud([&] { return perf_overlay->visible(); }, [&] { perf_overlay->draw_hud(); });
     dev_menu = std::make_unique<devmenu::DevMenu>(dev_tools, dev_catalog, std::move(host));
     display.set_overlay([&] { dev_menu->draw(); });
   }

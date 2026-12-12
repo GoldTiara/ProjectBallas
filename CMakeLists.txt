@@ -74,6 +74,7 @@ add_library(ballas_core STATIC
   src/config/fixes.cpp
   src/mods/mods.cpp
   src/launcher/model.cpp
+  src/perf/perf_monitor.cpp
 )
 target_include_directories(ballas_core PUBLIC src)
 
@@ -177,7 +178,7 @@ target_link_libraries(ballas_launcher PUBLIC ballas_core imgui)
 target_compile_options(ballas_launcher PRIVATE -Wno-missing-field-initializers)
 # The in-game developer menu (F1), drawn by the display's ImGui overlay.
 target_link_libraries(ballas_display PRIVATE imgui)
-add_library(ballas_devmenu STATIC src/devmenu/dev_menu.cpp)
+add_library(ballas_devmenu STATIC src/devmenu/dev_menu.cpp src/devmenu/perf_overlay.cpp)
 target_link_libraries(ballas_devmenu PUBLIC ballas_core imgui)
 
 add_executable(ballas tools/ballas/main.cpp)
@@ -217,6 +218,10 @@ if(BALLAS_TESTS)
   add_executable(ballas_dev_tests tests/test_dev_tools.cpp)
   target_link_libraries(ballas_dev_tests PRIVATE ballas_core)
   add_test(NAME ballas_dev_tests COMMAND ballas_dev_tests)
+  # The performance monitor: frame-time figures and DRM fdinfo parsing.
+  add_executable(ballas_perf_tests tests/test_perf.cpp)
+  target_link_libraries(ballas_perf_tests PRIVATE ballas_core)
+  add_test(NAME ballas_perf_tests COMMAND ballas_perf_tests)
 
   # Differential test: synthetic program -> ballas-recomp -> C++ compiled here,
   # checked against the interpreter. Uses no game data.

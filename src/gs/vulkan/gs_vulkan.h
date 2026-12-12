@@ -49,6 +49,11 @@ class VulkanBackend final : public Backend {
                          int& height) override;
   // The displayed image's height as a multiple of the PS2's.
   int scale() const;
+  // GPU time of every batch finished so far, in ms (-1 when the GPU cannot
+  // time them). Batches count once the CPU has waited for them.
+  double gpu_ms() const;
+  // Time the CPU has spent waiting for batches to finish, in ms.
+  double wait_ms() const;
   // The sub-samples a pixel gets along x and y with these options (also the
   // size of a layer to merge, per GS pixel).
   static void samples(const Options& options, uint32_t& x, uint32_t& y);

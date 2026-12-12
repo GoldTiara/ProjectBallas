@@ -423,6 +423,17 @@ struct Ui {
     ImGui::BeginDisabled();
     ImGui::Checkbox("Fullscreen (not available yet)", &s.fullscreen);
     ImGui::EndDisabled();
+    {
+      const char* keys[] = {"off", "fps", "compact", "full"};
+      const char* names[] = {"Off", "FPS only", "Compact", "Full (with frame-time graph)"};
+      int m = 0;
+      for (int i = 0; i < 4; ++i)
+        if (s.performance_overlay == keys[i]) m = i;
+      ImGui::SetNextItemWidth(200);
+      if (ImGui::Combo("Performance overlay", &m, names, 4)) s.performance_overlay = keys[m];
+      ImGui::SameLine();
+      ImGui::TextColored(kDim, "FPS, 1%% lows, frame time, CPU, GPU and RAM; F3 cycles it in game");
+    }
     ImGui::SeparatorText("Audio");
     ImGui::Checkbox("Sound", &s.audio);
   }

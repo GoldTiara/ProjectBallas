@@ -429,7 +429,11 @@ void Kernel::poll_events(bool idle) {
         // Short sleeps: an interrupt can come sooner than the next
         // scheduled event.
         const uint64_t us = std::min<uint64_t>((next - now) * 1000000 / kHsyncPerSecond, 2000);
+        const auto slept_from = std::chrono::steady_clock::now();
         std::this_thread::sleep_for(std::chrono::microseconds(us));
+        idle_sleep_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - slept_from)
+                                       .count());
         now = now_hsync();
       } else {
         idle_hsync_ += next - now;

@@ -90,7 +90,8 @@ class VulkanRenderer {
   struct Stats {
     uint32_t draws = 0, triangles = 0, skipped = 0;
     uint32_t geometries = 0, textures = 0;  // held on the GPU
-    double cpu_ms = 0, gpu_wait_ms = 0;
+    double cpu_ms = 0;       // building and recording the frame
+    double gpu_wait_ms = 0;  // waiting for the GPU: the previous frame's work, and this one's when read back
   };
   const Stats& stats() const { return stats_; }
 

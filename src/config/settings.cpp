@@ -57,6 +57,11 @@ void Settings::read(const Ini& ini) {
   if (control_scheme != "pc" && control_scheme != "ps2") control_scheme = "pc";
   mouse_sensitivity = std::clamp(ini.get_int("controls", "mouse_sensitivity", mouse_sensitivity), 10, 400);
   invert_mouse_y = ini.get_bool("controls", "invert_mouse_y", invert_mouse_y);
+  performance_overlay = ini.get_or("overlay", "performance", performance_overlay);
+  if (performance_overlay != "off" && performance_overlay != "fps" && performance_overlay != "compact" &&
+      performance_overlay != "full")
+    performance_overlay = "off";
+  performance_corner = ini.get_or("overlay", "performance_corner", performance_corner);
   if (const Ini::Section* s = ini.section("fixes"))
     for (const auto& e : s->entries) set_fix(e.key, ini.get_bool("fixes", e.key, fix(e.key)));
   if (auto order = ini.get("mods", "order")) mods = split_list(*order);
@@ -78,6 +83,8 @@ void Settings::write(Ini& ini) const {
   ini.set("controls", "scheme", control_scheme);
   ini.set_int("controls", "mouse_sensitivity", mouse_sensitivity);
   ini.set_bool("controls", "invert_mouse_y", invert_mouse_y);
+  ini.set("overlay", "performance", performance_overlay);
+  ini.set("overlay", "performance_corner", performance_corner);
   // Every known fix is written, so the file shows what can be changed.
   for (const FixInfo& f : config::fixes()) ini.set_bool("fixes", f.id, fix(f.id));
   for (const auto& [id, on] : fixes)

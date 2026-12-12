@@ -115,6 +115,9 @@ class Kernel : public Hooks {
     uint64_t syscalls = 0, switches = 0, vblanks = 0, interrupts = 0, dma_transfers = 0;
   };
   const Stats& stats() const { return stats_; }
+  // Host time spent sleeping in real-time mode while the game waited for the
+  // PS2 clock (the headroom the performance overlay shows), in ns.
+  uint64_t idle_sleep_ns() const { return idle_sleep_ns_; }
 
   // Verbose syscall logging.
   bool trace_syscalls = false;
@@ -349,6 +352,7 @@ class Kernel : public Hooks {
   };
   int gs_clock_depth_ = 0;
   uint64_t next_vblank_ = 0;  // in hsync units
+  uint64_t idle_sleep_ns_ = 0;
   uint64_t idle_hsync_ = 0;   // time skipped while idle (fast-forward)
   // VU1 work done by the last vblank, and the last vblank after which the
   // game had drawn something in 3D: real-time runs only wait while it does.

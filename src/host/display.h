@@ -75,6 +75,12 @@ class Display {
   bool overlay_open() const;
   void set_overlay_open(bool open);
 
+  // Heads-up display: ImGui drawn over the game picture whether or not the
+  // overlay is open, taking no input (the performance overlay). `visible`
+  // is asked every frame; while it is true, `draw` makes that frame's ImGui
+  // calls before the overlay's own.
+  void set_hud(std::function<bool()> visible, std::function<void()> draw);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

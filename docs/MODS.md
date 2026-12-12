@@ -30,6 +30,10 @@ fullscreen = false                # not applied yet
 [audio]
 enabled = true
 
+[overlay]
+performance = off                 # performance overlay: off | fps | compact | full (F3 cycles it in game)
+performance_corner = top-left     # top-left | top-right | bottom-left | bottom-right
+
 [fixes]                           # see `ballas --list-fixes`
 align_radiosity = true
 full_colour = true

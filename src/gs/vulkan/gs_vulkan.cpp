@@ -156,10 +156,12 @@ struct VulkanBackend::Impl {
     int shown_w = 0, shown_h = 0;
   };
   static constexpr int kSlots = 2;
-  // BALLAS_GS_TIMING=1: GPU time of every batch (two timestamps per slot),
-  // printed about once a second of host time.
+  // GPU time of every batch (two timestamps per slot), for the performance
+  // overlay; BALLAS_GS_TIMING=1 also prints it about once a second of host time.
   VkQueryPool timing = VK_NULL_HANDLE;
-  double ns_per_tick = 1.0, gpu_ns = 0;
+  bool timing_print = false;
+  double ns_per_tick = 1.0, gpu_ns = 0, gpu_ns_total = 0;
+  double fence_wait_ns = 0;  // the CPU waiting for batches to finish
   uint64_t batches = 0, timed_runs = 0, timed_prims = 0, timed_groups = 0;
   std::chrono::steady_clock::time_point timing_since = std::chrono::steady_clock::now();
   Slot slots[kSlots];
@@ -348,13 +350,14 @@ struct VulkanBackend::Impl {
       vkCreateFence(device, &fci, nullptr, &s.fence);
     }
 
-    if (std::getenv("BALLAS_GS_TIMING")) {
+    if (props.limits.timestampComputeAndGraphics) {
       VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
       qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
       qpci.queryCount = 2 * kSlots;
       vkCreateQueryPool(device, &qpci, nullptr, &timing);
       ns_per_tick = props.limits.timestampPeriod;
-      if (std::atoi(std::getenv("BALLAS_GS_TIMING")) == 2) {
+      timing_print = std::getenv("BALLAS_GS_TIMING") != nullptr;
+      if (timing_print && std::atoi(std::getenv("BALLAS_GS_TIMING")) == 2) {
         qpci.queryCount = kCmdQ * kSlots;
         vkCreateQueryPool(device, &qpci, nullptr, &cmd_timing);
       }
@@ -477,14 +480,18 @@ struct VulkanBackend::Impl {
 
   void wait(Slot& s) {
     if (!s.busy) return;
+    const auto wait_from = std::chrono::steady_clock::now();
     vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+    fence_wait_ns += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - wait_from).count();
     vkResetFences(device, 1, &s.fence);
     s.busy = false;
     if (timing) {
       uint64_t t[2] = {};
       const uint32_t first = uint32_t(&s - slots) * 2;
-      if (vkGetQueryPoolResults(device, timing, first, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+      if (vkGetQueryPoolResults(device, timing, first, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         gpu_ns += double(t[1] - t[0]) * ns_per_tick;
+        gpu_ns_total += double(t[1] - t[0]) * ns_per_tick;
+      }
       const int si = int(&s - slots);
       if (cmd_timing && !recs[si].empty()) {
         std::vector<uint64_t> q(recs[si].size() + 1);
@@ -501,7 +508,9 @@ struct VulkanBackend::Impl {
       ++batches;
       const auto now = std::chrono::steady_clock::now();
       const double host_s = std::chrono::duration<double>(now - timing_since).count();
-      if (host_s >= 1.0) {
+      if (!timing_print) {
+        gpu_ns = 0;
+      } else if (host_s >= 1.0) {
         std::fprintf(stderr, "[gs] GPU busy %.0f ms per s of host time, %llu batches, %llu runs, %llu prims, %llu groups\n",
                      gpu_ns / 1e6 / host_s, (unsigned long long)batches, (unsigned long long)timed_runs,
                      (unsigned long long)timed_prims, (unsigned long long)timed_groups);
@@ -1314,6 +1323,9 @@ void VulkanBackend::load_clut(uint64_t tex0, uint64_t texclut) {
 }
 
 void VulkanBackend::sync(Memory& mem) { impl_->flush(&mem); }
+
+double VulkanBackend::gpu_ms() const { return impl_->timing ? impl_->gpu_ns_total / 1e6 : -1.0; }
+double VulkanBackend::wait_ms() const { return impl_->fence_wait_ns / 1e6; }
 
 bool VulkanBackend::display(const DisplayRegs& regs, bool full_colour, bool late, std::vector<uint32_t>& rgba,
                             int& width, int& height) {

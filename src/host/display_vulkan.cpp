@@ -113,6 +113,8 @@ struct Display::Impl {
   // game picture. Set up the first time it opens.
   std::function<void()> overlay_draw;
   bool overlay_open = false;
+  std::function<bool()> hud_visible;  // heads-up display, drawn without taking input
+  std::function<void()> hud_draw;
   bool imgui_ready = false;
   VkRenderPass overlay_pass = VK_NULL_HANDLE;
   std::vector<VkImageView> swap_views;
@@ -623,13 +625,21 @@ struct Display::Impl {
     blit.dstOffsets[1] = {x0 + int32_t(dw), y0 + int32_t(dh), 1};
     vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                    &blit, VK_FILTER_LINEAR);
-    if (overlay_open && imgui_ready && image < swap_framebuffers.size()) {
+    const bool hud = hud_visible && hud_draw && hud_visible() && (imgui_ready || init_imgui());
+    if ((overlay_open || hud) && imgui_ready && image < swap_framebuffers.size()) {
       // The overlay on top: an ImGui frame drawn in a render pass that
-      // leaves the image ready to present.
+      // leaves the image ready to present. The heads-up display alone
+      // leaves mouse, keyboard and the pointer to the game.
+      ImGuiIO& io = ImGui::GetIO();
+      constexpr ImGuiConfigFlags kNoInput =
+          ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
+      if (overlay_open) io.ConfigFlags &= ~kNoInput;
+      else io.ConfigFlags |= kNoInput;
       ImGui_ImplVulkan_NewFrame();
       ImGui_ImplSDL3_NewFrame();
       ImGui::NewFrame();
-      overlay_draw();
+      if (hud) hud_draw();
+      if (overlay_open) overlay_draw();
       ImGui::Render();
       barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -875,6 +885,10 @@ void Display::set_aspect(float aspect) {
 }
 
 void Display::set_overlay(std::function<void()> draw) { impl_->overlay_draw = std::move(draw); }
+void Display::set_hud(std::function<bool()> visible, std::function<void()> draw) {
+  impl_->hud_visible = std::move(visible);
+  impl_->hud_draw = std::move(draw);
+}
 
 bool Display::overlay_open() const { return impl_->overlay_open; }
 

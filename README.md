@@ -39,6 +39,7 @@ The game boots from the user's ISO, runs through recompiled EE code, and is play
 | Settings file, fix registry, mod manifests and load order | `src/config/`, `src/mods/` | done; mods are found and checked but not applied yet |
 | Launcher (pick the ISO, settings, fixes, mods), Dear ImGui on SDL3 + Vulkan | `src/launcher/` | done |
 | In-game developer menu (F1): time, weather, vehicles, teleport, missions, cutscenes, weapons, cheats, console | `src/devmenu/`, `src/game/dev_tools.*`, `src/game/script_bridge.*`, `docs/GAMEPLAY_MAP.md` | done; runs its actions as scripts in the game's own script engine |
+| Performance overlay (F3): FPS, 1% and 0.1% lows, frame-time graph, CPU, RAM, GPU, VRAM, where each frame's time goes | `src/perf/`, `src/devmenu/perf_overlay.*` | done; GPU use and sensors on drivers that report DRM fdinfo and hwmon (xe, i915, amdgpu) |
 | Video playback (IPU) | | not started (intro movies are skipped) |
 | Saves (memory card in slot 1, a folder on the PC) | `src/iop/memcard.*` | done |
 
@@ -155,6 +156,25 @@ script in MAIN.SCM's bytecode that the runner starts in the game (see
 missions start just as the game does it. `--dev <vblank>:<command>` runs the
 same commands from the command line (repeatable; for headless tests), e.g.
 `--dev "7000:time 22 0" --dev "7100:car 411"`.
+
+**Performance overlay.** F3 cycles a heads-up display in a corner of the
+window: off, FPS only, compact, and full. It shows the frame rate and frame
+time, the 1% and 0.1% lows (the frame rate of the slowest 1% / 0.1% of
+frames over the last 10 s), the game thread's CPU use (it runs the EE, VU1
+and the GS front end, so it is the one that limits the frame rate) and the
+whole process's, the game's RAM, the GPU's load, temperature, clock and
+power, VRAM in use, and in full mode a frame-time graph (green on target,
+yellow up to twice the target, red beyond), where the game thread's time
+goes each frame (recompiled code and GS front end, VU1, waiting for the GS
+on the GPU, the high-level renderer's CPU work and GPU wait, presenting,
+and sleeping ahead of the PS2 clock), the GS emulator's GPU time, draw
+counts, game speed and resolution. The F1 menu's Performance tab has every
+figure, the busiest threads and the overlay's settings (corner, graph
+length, background). The mode and corner are kept in the settings file
+(`[overlay] performance`, `performance_corner`), and the launcher's video tab
+sets the mode too; `--perf off|fps|compact|full` sets it for one run. GPU
+figures come from the kernel (DRM fdinfo and the card's hwmon sensors), so
+they appear with drivers that report them (Intel xe and i915, amdgpu).
 
 Other options:
 

@@ -99,6 +99,10 @@ void DevMenu::draw() {
       tab_cutscenes();
       ImGui::EndTabItem();
     }
+    if (host_.performance_tab && ImGui::BeginTabItem("Performance")) {
+      host_.performance_tab();
+      ImGui::EndTabItem();
+    }
     if (ImGui::BeginTabItem("Debug")) {
       tab_debug(st);
       ImGui::EndTabItem();

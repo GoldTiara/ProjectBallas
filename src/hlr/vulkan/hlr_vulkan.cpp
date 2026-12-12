@@ -1238,7 +1238,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
   const auto t0 = std::chrono::steady_clock::now();
   stats_ = Stats();
   ++d.frame;
-  d.begin();
+  d.begin();  // waits for the last frame's GPU work: counted as GPU wait, not CPU
+  const auto t_begun = std::chrono::steady_clock::now();
   if (to_layer) {
     // The GS backend may still be reading the last layer: drawing into the
     // targets and copying into the buffer waits for its compute work.
@@ -1690,8 +1691,8 @@ bool VulkanRenderer::draw(const Guest& g, const Frame& frame, SceneCache& cache,
   }
   stats_.geometries = uint32_t(d.geometries.size());
   stats_.textures = uint32_t(d.textures.size());
-  stats_.cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  stats_.gpu_wait_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  stats_.cpu_ms = std::chrono::duration<double, std::milli>(t1 - t_begun).count();
+  stats_.gpu_wait_ms = std::chrono::duration<double, std::milli>((t_begun - t0) + (t2 - t1)).count();
   return ok;
 }
 
