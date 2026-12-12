@@ -19,6 +19,22 @@
 
 layout(local_size_x = 256) in;
 
+// A run the backend found to be only sprites, without fog, mipmaps or any
+// depth test or write (most 2D: the HUD, text, full-screen effects). The
+// same code with those paths compiled out: the general shader is large, and
+// these runs, often the whole screen at every sub-sample, are much faster
+// without it.
+layout(constant_id = 0) const bool kSprites = false;
+// The run's frame format, and the texture format all its textured
+// primitives share, when the backend specialises for them (kAnyPsm: read
+// from the registers). Each memory access then compiles to one format's
+// swizzle instead of all of them.
+const uint kAnyPsm = 0xFFu;
+layout(constant_id = 1) const uint kFramePsm = kAnyPsm;
+layout(constant_id = 2) const uint kTexPsm = kAnyPsm;
+uint frame_psm(uint64_t frame) { return kFramePsm != kAnyPsm ? kFramePsm : bits(frame, 24, 6); }
+uint tex_psm(uint64_t tex0) { return kTexPsm != kAnyPsm ? kTexPsm : bits(tex0, 20, 6); }
+
 struct Vtx {
   int x, y;
   uint z, rgba;
@@ -95,7 +111,7 @@ uint stamp_tex(uint i) { return tex_snapshot ? stamps_snap[i] : stamps[i]; }
 // Texel as A8B8G8R8, alpha already expanded, of texel (u, v); with tex_hires,
 // its sub-sample (su, sv) when the texel has a valid shadow.
 uint texel(State st, uint tbp, uint tbw, int u, int v, int su, int sv) {
-  uint psm = bits(st.tex0, 20, 6);
+  uint psm = tex_psm(st.tex0);
   uint cpsm = bits(st.tex0, 51, 4), csa = bits(st.tex0, 56, 5);
   uint ta0 = bits(st.texa, 0, 8), ta1 = bits(st.texa, 32, 8);
   bool aem = bits(st.texa, 15, 1) != 0u;
@@ -177,7 +193,7 @@ uint filtered(State st, int level, float uf, float vf, bool linear) {
   int w = 1 << max(tw - level, 0), h = 1 << max(th - level, 0);
   uint tbp, tbw;
   mip_base(st, level, tbp, tbw);
-  uint psm = bits(st.tex0, 20, 6);
+  uint psm = tex_psm(st.tex0);
   bool sub = tex_hires && level == 0 && (psm_is32(psm) || psm_is16(psm));
   int nx = sub ? int(pc.sx) : 1, ny = sub ? int(pc.sy) : 1;
   uint wms = bits(st.clamp_, 0, 2), wmt = bits(st.clamp_, 2, 2);
@@ -242,7 +258,7 @@ void sample_texture(State st, Frag f, inout int r, inout int g, inout int b, ino
   bool lin;
   if (lod < 0.0) {
     lin = bits(t1, 5, 1) != 0u;
-  } else if (mmin < 2u || mmin > 5u) {
+  } else if (kSprites || mmin < 2u || mmin > 5u) {
     lin = mmin == 1u;
   } else {
     lin = mmin >= 4u;
@@ -307,14 +323,14 @@ void shade(State st, Frag f, bool hi, inout uint hc, inout uint hz) {
     tex_hires = hi;
     sample_texture(st, f, r, g, b, a);
   }
-  if ((st.flags & FLAG_FGE) != 0u) {
+  if (!kSprites && (st.flags & FLAG_FGE) != 0u) {
     int fc = f.fog;
     r = (fc * r + (255 - fc) * int(bits(st.fogcol, 0, 8))) >> 8;
     g = (fc * g + (255 - fc) * int(bits(st.fogcol, 8, 8))) >> 8;
     b = (fc * b + (255 - fc) * int(bits(st.fogcol, 16, 8))) >> 8;
   }
 
-  uint fbp = bits(st.frame, 0, 9) * 32u, fbw = bits(st.frame, 16, 6), fpsm = bits(st.frame, 24, 6);
+  uint fbp = bits(st.frame, 0, 9) * 32u, fbw = bits(st.frame, 16, 6), fpsm = frame_psm(st.frame);
   uint fbmsk = uint(st.frame >> 32);
   uint zbp = bits(st.zbuf, 0, 9) * 32u, zpsm = bits(st.zbuf, 24, 4) | 0x30u;
   bool zmsk = bits(st.zbuf, 32, 1) != 0u;
@@ -368,7 +384,7 @@ void shade(State st, Frag f, bool hi, inout uint hc, inout uint hz) {
 
   uint zmax = zpsm == PSMZ32 ? 0xFFFFFFFFu : zpsm == PSMZ24 ? 0xFFFFFFu : 0xFFFFu;
   uint z = min(f.z, zmax);
-  if (bits(st.test, 16, 1) != 0u) {
+  if (!kSprites && bits(st.test, 16, 1) != 0u) {
     uint zd = hi ? hz & zmax : mem_read(zpsm, zbp, fbw, x, y);
     switch (bits(st.test, 17, 2)) {
       case 0u: return;
@@ -429,7 +445,7 @@ void shade(State st, Frag f, bool hi, inout uint hc, inout uint hz) {
       mem_write(fpsm, fbp, fbw, x, y, o);
     }
   }
-  if (!zmsk) {
+  if (!kSprites && !zmsk) {
     if (hi) hz = z;
     else mem_write(zpsm, zbp, fbw, x, y, z);
   }
@@ -459,11 +475,11 @@ int64_t edge(Vtx p0, Vtx p1, int64_t nx, int64_t ny, int64_t px, int64_t py) {
 // Returns false when the primitive does not cover the sample. Points cover
 // their pixel.
 bool prim_frag(Prim p, ivec2 n, int px, int py, out Frag f) {
-  if (p.type == TYPE_POINT) {
+  if (!kSprites && p.type == TYPE_POINT) {
     f = vertex_frag(p.v[0]);
     return true;
   }
-  if (p.type == TYPE_SPRITE) {
+  if (kSprites || p.type == TYPE_SPRITE) {
     Vtx tl = p.v[0], br = p.v[1];
     if (px < tl.x * n.x || px > br.x * n.x - 1 || py < tl.y * n.y || py > br.y * n.y - 1) return false;
     float dx = float(br.x - tl.x) * float(n.x), dy = float(br.y - tl.y) * float(n.y);
@@ -557,14 +573,14 @@ void main() {
   // The run's frame and depth buffers. A sub-sample is loaded before any
   // invocation of the pixel draws into local memory.
   State s0 = states[prims[pc.first].state];
-  uint fbp = bits(s0.frame, 0, 9) * 32u, fbw = bits(s0.frame, 16, 6), fpsm = bits(s0.frame, 24, 6);
+  uint fbp = bits(s0.frame, 0, 9) * 32u, fbw = bits(s0.frame, 16, 6), fpsm = frame_psm(s0.frame);
   uint zbp = bits(s0.zbuf, 0, 9) * 32u, zpsm = bits(s0.zbuf, 24, 4) | 0x30u;
   uint x = uint(pix.x), y = uint(pix.y);
   uint nn = uint(nx * ny), si = uint(sub.y * nx + sub.x);
   uint fslot = kNoSlot, zslot = kNoSlot, hc = 0u, hz = 0u;
   if (touched && per > 1) {
     fslot = slot_of(fpsm, fbp, fbw, x, y);
-    if (pc.zused != 0u) zslot = slot_of(zpsm, zbp, fbw, x, y);
+    if (!kSprites && pc.zused != 0u) zslot = slot_of(zpsm, zbp, fbw, x, y);
     if (!native && fslot != kNoSlot) {
       uint v = mem_read(fpsm, fbp, fbw, x, y);
       bool valid = stamp_valid(stamps[fslot], psm_is32(fpsm) ? stamps[fslot + 1u] : 0u, fpsm, v, kKindColour);

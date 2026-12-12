@@ -69,6 +69,7 @@ struct Cmd {
   DisplayParams display{};
   uint32_t lo = 0, hi = 0;  // kSnapshot: its block numbers in the upload data (offset, count)
   VkBuffer layer = VK_NULL_HANDLE;  // kInject: the layer on the device, or null (in the upload data)
+  VkPipeline pipe = VK_NULL_HANDLE;  // kDraw: a specialised shader, or null for the general one
 };
 
 // Blocks of local memory, one bit each: exact where block ranges are too
@@ -175,6 +176,22 @@ struct VulkanBackend::Impl {
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
+  // gs_draw specialised for sprite runs (kSprites) and their frame and
+  // texture formats, made on first use: see close_run.
+  std::map<uint32_t, VkPipeline> sprite_pipes;
+  VkPipeline sprite_pipe(uint32_t fpsm, uint32_t tpsm) {
+    const uint32_t key = fpsm << 8 | tpsm;
+    auto it = sprite_pipes.find(key);
+    if (it != sprite_pipes.end()) return it->second;
+    struct {
+      VkBool32 sprites;
+      uint32_t fpsm, tpsm;
+    } data{VK_TRUE, fpsm, tpsm};
+    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    const VkSpecializationInfo spec{3, entries, sizeof data, &data};
+    // Null when it fails: the general shader draws the run then.
+    return sprite_pipes[key] = make_pipeline(kDrawSpv, sizeof kDrawSpv, &spec);
+  }
   VkPipeline draw_pipe = VK_NULL_HANDLE, upload_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE,
              clut_pipe = VK_NULL_HANDLE, display_pipe = VK_NULL_HANDLE, inject_pipe = VK_NULL_HANDLE,
              snapshot_pipe = VK_NULL_HANDLE;
@@ -189,6 +206,9 @@ struct VulkanBackend::Impl {
   bool run_open = false;
   uint32_t run_frame = 0, run_zbuf = 0;
   bool run_zused = false;
+  bool run_sprites = true;  // only sprites, no fog, mipmaps or depth (the fast shader can draw it)
+  uint32_t run_tex_psm = kNoTexPsm;  // the texture format of its textured primitives, kMixedPsm when several
+  static constexpr uint32_t kNoTexPsm = 0xFE, kMixedPsm = 0xFF;
   uint32_t clut_slot = 0;   // CLUT copy that primitives recorded now read
   uint32_t clut_loads = 0;  // loads recorded since the last flush
   int32_t run_minx = 0, run_miny = 0, run_maxx = 0, run_maxy = 0;
@@ -272,7 +292,7 @@ struct VulkanBackend::Impl {
     vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
   }
 
-  VkPipeline make_pipeline(const uint32_t* code, size_t size) {
+  VkPipeline make_pipeline(const uint32_t* code, size_t size, const VkSpecializationInfo* spec = nullptr) {
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = size;
     smci.pCode = code;
@@ -283,6 +303,7 @@ struct VulkanBackend::Impl {
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
+    cpci.stage.pSpecializationInfo = spec;
     cpci.layout = layout;
     VkPipeline p = VK_NULL_HANDLE;
     vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p);
@@ -426,6 +447,8 @@ struct VulkanBackend::Impl {
         if (s.fence) vkDestroyFence(device, s.fence, nullptr);
       }
       for (VkPipeline p : {draw_pipe, upload_pipe, copy_pipe, clut_pipe, display_pipe, inject_pipe, snapshot_pipe})
+        if (p) vkDestroyPipeline(device, p, nullptr);
+      for (auto& [key, p] : sprite_pipes)
         if (p) vkDestroyPipeline(device, p, nullptr);
       if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
@@ -574,6 +597,7 @@ struct VulkanBackend::Impl {
     c.draw = {ox, oy, run_first, uint32_t(prims.size()) - run_first, sx, sy, t, run_zused ? 1u : 0u, per};
     c.groups_x = uint32_t(run_maxx - ox) / t + 1;
     c.groups_y = uint32_t(run_maxy - oy) / t + 1;
+    if (run_sprites) c.pipe = sprite_pipe(fpsm, run_tex_psm == kNoTexPsm ? kMixedPsm : run_tex_psm);
     cmds.push_back(c);
   }
 
@@ -758,6 +782,8 @@ struct VulkanBackend::Impl {
     run_textures.clear();
     run_depth.clear();
     run_zused = false;
+    run_sprites = true;
+    run_tex_psm = kNoTexPsm;
     run_snapshot = kNoSnapshot;
   }
 
@@ -851,6 +877,17 @@ struct VulkanBackend::Impl {
     if (!run_open) open_run(frame, zbuf, p);
     if (run_snapshot != kNoSnapshot) mark_writes(s, p, run_written);
     run_zused = run_zused || ztest_or_write;
+    {
+      const uint32_t mmin = bits(s.tex1, 6, 3);
+      // Depth always passing and masked does nothing (the GS wants ZTE on).
+      const bool no_depth = bits(s.zbuf, 32, 1) && (!bits(s.test, 16, 1) || bits(s.test, 17, 2) == 1);
+      run_sprites = run_sprites && p.type == DrawPrim::kSprite && no_depth && !(s.flags & kFlagFge) &&
+                    !((s.flags & kFlagTme) && mmin >= 2 && mmin <= 5);
+      if (s.flags & kFlagTme) {
+        const uint32_t tpsm = bits(s.tex0, 20, 6);
+        run_tex_psm = run_tex_psm == kNoTexPsm || run_tex_psm == tpsm ? tpsm : kMixedPsm;
+      }
+    }
     run_targets.add(fb);
     run_targets.add(zw);
     if (zw.empty()) run_depth.add(zb);
@@ -1062,7 +1099,7 @@ struct VulkanBackend::Impl {
             timed_prims += c.draw.count;
             timed_groups += uint64_t(c.groups_x) * c.groups_y;
           }
-          use(draw_pipe);
+          use(c.pipe ? c.pipe : draw_pipe);
           vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof c.draw, &c.draw);
           vkCmdDispatch(cmd, c.groups_x, c.groups_y, 1);
           break;
