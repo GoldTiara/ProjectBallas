@@ -389,7 +389,7 @@ struct Ui {
     if (ImGui::Combo("Resolution", &sc, scales, 4)) s.scale = sc + 1;
     ImGui::Checkbox("Anti-aliasing", &s.anti_aliasing);
     ImGui::SameLine();
-    ImGui::TextColored(kDim, "draws at twice the resolution and averages it down (slower)");
+    ImGui::TextColored(kDim, "smooths edges with extra samples, up to two per screen pixel (slower)");
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(200);
     ImGui::SliderInt("Draw distance", &s.draw_distance, 100, 300, "%d%%");
