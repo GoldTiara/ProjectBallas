@@ -58,6 +58,12 @@ bool on_im3d_render(Context& c, uint32_t) {
   return true;
 }
 
+bool on_im3d_render_list(Context& c, uint32_t) {
+  if (!g_collector || !g_collector->im3d_render_list(c.gpr[4].uw[0])) return false;
+  c.gpr[2].ud[0] = 1;  // TRUE
+  return true;
+}
+
 bool on_batch_flush(Context& c, uint32_t) {
   if (!g_collector) return false;
   const uint32_t batch = c.gpr[4].uw[0];
@@ -126,7 +132,7 @@ const HookEntry kHooks[] = {
     {sa::fn::kRenderSkyBackground, on_sky_background}, {sa::fn::kSceneEnd, on_scene_end},
     {sa::fn::kIm3DTransform, on_im3d_transform},       {sa::fn::kIm3DRenderIndexed, on_im3d_render},
     {sa::fn::kBatchFlush, on_batch_flush},            {sa::fn::kQuadBatchRender, on_quad_batch_render},
-    {sa::fn::kPlantRender, on_plant_render},
+    {sa::fn::kPlantRender, on_plant_render},           {sa::fn::kIm3DRender, on_im3d_render_list},
 };
 }  // namespace
 
@@ -273,6 +279,12 @@ void FrameCollector::im3d_transform(uint32_t vertices, uint32_t count, uint32_t 
 bool FrameCollector::im3d_render(uint32_t type, uint32_t indices, uint32_t count) {
   ImmediateBatch batch;
   if (!read_im3d_primitive(g_, type, indices, count, im3d_vertices_, batch)) return false;
+  return add_immediate(std::move(batch));
+}
+
+bool FrameCollector::im3d_render_list(uint32_t type) {
+  ImmediateBatch batch;
+  if (!read_im3d_list(type, im3d_vertices_, batch)) return false;
   return add_immediate(std::move(batch));
 }
 

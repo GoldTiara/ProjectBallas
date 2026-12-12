@@ -153,6 +153,8 @@ class FrameCollector {
   void sky_begin();
   void im3d_transform(uint32_t vertices, uint32_t count, uint32_t matrix);
   bool im3d_render(uint32_t type, uint32_t indices, uint32_t count);
+  // RwIm3DRenderPrimitive: the transformed vertices in order.
+  bool im3d_render_list(uint32_t type);
   bool batch_flush(uint32_t batch);
   // The water batch at `batch` drawn with `count` elements: as batch_flush.
   bool water_flush(uint32_t batch, uint32_t count);

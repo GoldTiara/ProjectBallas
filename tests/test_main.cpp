@@ -1289,6 +1289,18 @@ void test_immediate() {
   CHECK(hlr::read_batch(r.guest(), batch, cam, b));
   CHECK(b.source == 9 && b.vertices.size() == 3 && b.vertices[2].pos[0] == 2.0f && b.vertices[2].uv[0] == 2.0f &&
         b.vertices[1].uv[1] == -0.5f && b.vertices[2].colour == 0x11223302u);
+  // RwIm3DRenderPrimitive's vertices in order: a strip keeps its winding.
+  {
+    std::vector<hlr::ImmediateVertex> v(5);
+    hlr::ImmediateBatch l;
+    CHECK(hlr::read_im3d_list(4, v, l) && l.primitive == hlr::ImmediateBatch::kTriangles &&
+          l.indices == std::vector<uint32_t>({0, 1, 2, 1, 3, 2, 2, 3, 4}));
+    CHECK(hlr::read_im3d_list(5, v, l) && l.indices == std::vector<uint32_t>({0, 1, 2, 0, 2, 3, 0, 3, 4}));
+    CHECK(hlr::read_im3d_list(3, v, l) && l.indices.size() == 3);
+    CHECK(!hlr::read_im3d_list(6, v, l));
+    v.resize(2);
+    CHECK(!hlr::read_im3d_list(3, v, l));
+  }
   r.bytes[batch + off::kBatchType] = 3;  // not understood
   CHECK(!hlr::read_batch(r.guest(), batch, cam, b));
   r.bytes[batch + off::kBatchType] = 9;
@@ -1296,13 +1308,13 @@ void test_immediate() {
   CHECK(!hlr::read_batch(r.guest(), batch, cam, b));
 
   // What the high-level renderer takes: all before the world point; after
-  // it, the game batch's sprites and triangles but not Im3D; nothing after
-  // the frame function.
+  // it, Im3D and the game batch's sprites and triangles; nothing after the
+  // frame function.
   hlr::ImmediateBatch t;
   t.phase = hlr::ImmediateBatch::kBackground;
   CHECK(hlr::immediate_taken(t));
   t.phase = hlr::ImmediateBatch::kWorld;
-  CHECK(!hlr::immediate_taken(t));
+  CHECK(hlr::immediate_taken(t));
   t.source = 9;
   CHECK(hlr::immediate_taken(t));
   t.source = 3;

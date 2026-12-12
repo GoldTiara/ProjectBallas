@@ -127,6 +127,7 @@ constexpr uint32_t kPS2AllNodeBody = 0x003912A8;        // runs the PS2All callb
 constexpr uint32_t kRenderStateSet = 0x0034FEF8;        // RwRenderStateSet(state, value)
 constexpr uint32_t kIm3DTransform = 0x0036A410;         // RwIm3DTransform(vertices, count, matrix, flags)
 constexpr uint32_t kIm3DRenderIndexed = 0x00369D28;     // RwIm3DRenderIndexedPrimitive(type, indices, count)
+constexpr uint32_t kIm3DRender = 0x00369EB8;            // RwIm3DRenderPrimitive(type): the vertices in order
 constexpr uint32_t kIm3DEnd = 0x0036A4B8;               // RwIm3DEnd()
 constexpr uint32_t kTexCacheAccessRaster = 0x00369650;  // (raster, ...): uploads to GS memory, probable
 // Immediate-mode drawing (ENGINE_MAP.md, "Immediate-mode drawing").

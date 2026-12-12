@@ -75,9 +75,41 @@ bool immediate_taken(const ImmediateBatch& b) {
     case ImmediateBatch::kWorld:
       if (b.source == kPlantSource) return true;
       if (b.source >= kWaterSource) return water_type_known(b.source - kWaterSource);
-      return b.source != 0 && batch_type_known(b.source);
+      // Im3D (lights' beams, the moving fog), the game batch's sprites
+      // and triangles (shadows, particles).
+      return b.source == 0 || batch_type_known(b.source);
     default: return false;
   }
+}
+
+bool read_im3d_list(uint32_t type, const std::vector<ImmediateVertex>& vertices, ImmediateBatch& out) {
+  const uint32_t n = uint32_t(vertices.size());
+  if (n > 0x30000) return false;
+  out.indices.clear();
+  switch (type) {
+    case 1:  // line list
+      for (uint32_t i = 0; i + 1 < n; i += 2) out.indices.insert(out.indices.end(), {i, i + 1});
+      break;
+    case 2:  // polyline
+      for (uint32_t i = 0; i + 1 < n; ++i) out.indices.insert(out.indices.end(), {i, i + 1});
+      break;
+    case 3:  // triangle list
+      for (uint32_t i = 0; i + 2 < n; i += 3) out.indices.insert(out.indices.end(), {i, i + 1, i + 2});
+      break;
+    case 4:  // strip: every other triangle turned round to keep its winding
+      for (uint32_t i = 0; i + 2 < n; ++i)
+        out.indices.insert(out.indices.end(), {i, i % 2 ? i + 2 : i + 1, i % 2 ? i + 1 : i + 2});
+      break;
+    case 5:  // fan
+      for (uint32_t i = 1; i + 1 < n; ++i) out.indices.insert(out.indices.end(), {0u, i, i + 1});
+      break;
+    default: return false;
+  }
+  if (out.indices.empty()) return false;
+  out.primitive = type <= 2 ? ImmediateBatch::kLines : ImmediateBatch::kTriangles;
+  out.vertices = vertices;
+  out.source = 0;
+  return true;
 }
 
 bool batch_type_known(uint32_t type) { return type == 1 || type == 2 || type == 8 || type == 9; }

@@ -81,8 +81,8 @@ struct ImmediateBatch {
 
 // True for the batches the high-level renderer draws itself (and, with
 // replace on, has the game skip): everything before the world point, and
-// after it the game batch's sprites and triangles (shadows, particles),
-// until the frame function returns.
+// after it Im3D and the game batch's sprites and triangles (shadows, particles,
+// lights' beams, the moving fog), until the frame function returns.
 bool immediate_taken(const ImmediateBatch& batch);
 
 // The vertices of an RwIm3DTransform call (36-byte RwIm3DVertex), moved to
@@ -95,6 +95,11 @@ bool read_im3d_vertices(const Guest& g, uint32_t vertices, uint32_t count, uint3
 // `indices` u16 into `vertices`, which are copied in.
 bool read_im3d_primitive(const Guest& g, uint32_t type, uint32_t indices, uint32_t count,
                          const std::vector<ImmediateVertex>& vertices, ImmediateBatch& out);
+
+// Turns an RwIm3DRenderPrimitive call into a batch: the transformed
+// vertices in order as a line list (1), polyline (2), triangle list (3),
+// strip (4) or fan (5), as lists. False for other types or too few vertices.
+bool read_im3d_list(uint32_t type, const std::vector<ImmediateVertex>& vertices, ImmediateBatch& out);
 
 // ImmediateBatch::source for the water batch: this plus its type.
 constexpr uint32_t kWaterSource = 0x100;

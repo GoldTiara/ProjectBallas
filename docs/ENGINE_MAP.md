@@ -359,7 +359,14 @@ with `--hlr`, takes over everything drawn before the world point.
   flags)` (36-byte vertices: position at +0x00, RGBA8 at +0x0C, u and v at
   +0x1C and +0x20; it ORs 0x18 into the flags), `0x369D28`
   `RwIm3DRenderIndexedPrimitive(type, indices, count)` (3 triangle list, 1
-  line list), `0x36A4B8` `RwIm3DEnd`. About seven batches a frame.
+  line list), `0x369EB8` `RwIm3DRenderPrimitive(type)` (the transformed
+  vertices in order; 1 line list, 2 polyline, 3 triangle list, 4 strip, 5
+  fan), `0x36A4B8` `RwIm3DEnd`. About seven batches a frame.
+- The moving fog (foggy and rainy weather) is the loop at `0x2F2098`: up to
+  350 patches, each a camera-facing quad, written six vertices at a time
+  into the temporary buffer and drawn with `RwIm3DRenderPrimitive(3)` every
+  510 vertices (`0x2F22A0`). In fog it is about 450 large, nearly
+  transparent quads a frame, which at 3x with AA cost the GS about 35 ms.
 - The sky gradient is `0x2EDD70`, called just before `0x246C00`: it fills
   the game's temporary buffer (vertices at gp + 0x1294, u16 indices at the
   pointer in gp - 0x34B4, counts at gp + 0x158 and gp + 0x154) with five
@@ -412,7 +419,8 @@ hair above the ground, are also moved a few centimetres plus 0.2% of
 their distance towards it, or they flicker against the ground in a float
 depth buffer), without depth writes, and
 leaving the GS depth as the world wrote it. Im3D after the world point
-and everything after the frame function stays with the game for now.
+(the moving fog, the headlights' beams) is taken the same way.
+Everything after the frame function stays with the game for now.
 
 ## Post effects: colour filter and radiosity
 
